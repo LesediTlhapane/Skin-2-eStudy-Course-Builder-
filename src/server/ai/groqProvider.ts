@@ -50,22 +50,71 @@ const GROQ_FALLBACK_ORDER = [
 export class GroqRateLimitError extends Error {
   status = 429;
   retryAfterSeconds: number;
-  constructor(message: string, retryAfterSeconds = 6) {
+  backupAlreadyAttempted: boolean;
+  constructor(message: string, retryAfterSeconds = 6, backupAlreadyAttempted = false) {
     super(message);
     this.name = 'GroqRateLimitError';
     this.retryAfterSeconds = retryAfterSeconds;
+    this.backupAlreadyAttempted = backupAlreadyAttempted;
   }
 }
 
-// Tracks temporary 429 cooldown windows per (apiKey + model) across concurrent/subsequent calls
+export class GroqAuthError extends Error {
+  status = 502;
+  code = 'AI_PROVIDER_AUTH_FAILED';
+  constructor(message = 'Groq API authentication failed. Please check configured Groq API keys.') {
+    super(message);
+    this.name = 'GroqAuthError';
+  }
+}
+
+const INVALID_KEY_TTL_MS = 5 * 60_000;
+const UNAVAILABLE_MODEL_TTL_MS = 10 * 60_000;
+
+// Tracks temporary 429 cooldown windows per (apiKey + model), invalid API keys, and 404/decommissioned models
 const modelKeyCooldowns = new Map<string, number>();
+const invalidKeyCooldowns = new Map<string, number>();
+const unavailableModelCooldowns = new Map<string, number>();
 
 export function clearGroqCooldownsForTest(): void {
   modelKeyCooldowns.clear();
+  invalidKeyCooldowns.clear();
+  unavailableModelCooldowns.clear();
+}
+
+function keyFingerprint(apiKey: string): string {
+  return apiKey.slice(-12);
 }
 
 function cooldownKey(apiKey: string, model: string): string {
-  return `${apiKey.slice(-10)}::${model}`;
+  return `${keyFingerprint(apiKey)}::${model}`;
+}
+
+function isKeyMarkedInvalid(apiKey: string): boolean {
+  const fp = keyFingerprint(apiKey);
+  const until = invalidKeyCooldowns.get(fp) || 0;
+  if (until <= Date.now()) {
+    if (until > 0) invalidKeyCooldowns.delete(fp);
+    return false;
+  }
+  return true;
+}
+
+function markKeyInvalid(apiKey: string): void {
+  invalidKeyCooldowns.set(keyFingerprint(apiKey), Date.now() + INVALID_KEY_TTL_MS);
+}
+
+function isModelMarkedUnavailable(model: string): boolean {
+  const until = unavailableModelCooldowns.get(model) || 0;
+  if (until <= Date.now()) {
+    if (until > 0) unavailableModelCooldowns.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelUnavailable(model: string): void {
+  unavailableModelCooldowns.set(model, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
 }
 
 function getCooldownRemainingMs(apiKey: string, model: string): number {
@@ -80,8 +129,21 @@ function getCooldownRemainingMs(apiKey: string, model: string): number {
 }
 
 function setModelKeyCooldown(apiKey: string, model: string, waitMs: number): void {
-  const clamped = Math.min(Math.max(waitMs, 3500), 35000);
+  const clamped = Math.min(Math.max(waitMs, 3500), 60000);
   modelKeyCooldowns.set(cooldownKey(apiKey, model), Date.now() + clamped);
+}
+
+function isAuthFailureError(err: any): boolean {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('invalid api key') ||
+    msg.includes('invalid_api_key') ||
+    msg.includes('authentication') ||
+    msg.includes('unauthorized')
+  );
 }
 
 function isRequestTooLargeError(err: any): boolean {
@@ -189,33 +251,49 @@ export class GroqProvider implements AIProviderAdapter {
   async execute(request: AIRequest): Promise<AIResponse> {
     const apiKeys = getGroqApiKeys();
     if (apiKeys.length === 0) {
-      throw new Error('GROQ_API_KEY is not configured in environment secrets.');
+      throw new GroqAuthError('GROQ_API_KEY is not configured in environment secrets.');
+    }
+
+    const activeKeys = apiKeys.filter(k => !isKeyMarkedInvalid(k));
+    if (activeKeys.length === 0) {
+      throw new GroqAuthError('Groq API authentication failed. Please check GROQ_API_KEY.');
     }
 
     const startTime = Date.now();
-    // Cap overall invocation under 48s so Vercel serverless functions return clean JSON before 60s 504
+    // Cap overall invocation under 45s so Vercel serverless functions return clean JSON before 60s 504
     const totalBudgetMs = Math.min(Math.max(request.timeoutMs || 45000, 10000), 48000);
     const deadline = startTime + totalBudgetMs;
 
     const primaryModel = request.model?.trim() || 'openai/gpt-oss-120b';
     const envBackupModel = String(process.env.GROQ_BACKUP_MODEL || '').trim();
-    const backupList = [
+    const rawBackupList = [
       ...(envBackupModel ? [envBackupModel] : []),
       ...GROQ_BACKUP_MODELS,
     ];
-    const modelsToTry = Array.from(
+
+    const excludedPrimary = request.failedPrimaryModel?.trim();
+    const candidateModels = Array.from(
       new Set(
         request.preferBackupModel
-          ? [...backupList, primaryModel]
-          : [primaryModel, ...backupList, ...GROQ_FALLBACK_ORDER]
+          ? [
+              primaryModel,
+              ...rawBackupList,
+              ...GROQ_FALLBACK_ORDER,
+            ].filter(m => !excludedPrimary || m !== excludedPrimary)
+          : [primaryModel, ...rawBackupList, ...GROQ_FALLBACK_ORDER]
       )
     );
+    const modelsToTry = candidateModels.filter(m => !isModelMarkedUnavailable(m));
+    const effectiveModelsToTry =
+      modelsToTry.length > 0
+        ? modelsToTry
+        : candidateModels.slice(0, 1);
 
     // When explicit backup failover is requested and a secondary API key is configured, rotate backup key first
     const orderedKeys =
-      request.preferBackupModel && apiKeys.length > 1
-        ? [...apiKeys.slice(1), apiKeys[0]]
-        : apiKeys;
+      request.preferBackupModel && activeKeys.length > 1
+        ? [...activeKeys.slice(1), activeKeys[0]]
+        : activeKeys;
 
     const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
     if (request.systemInstruction) {
@@ -228,7 +306,9 @@ export class GroqProvider implements AIProviderAdapter {
 
     let lastError: any = null;
     let sawRateLimit = false;
+    let sawAuthError = false;
     let minSuggestedWaitMs = Number.POSITIVE_INFINITY;
+    const triedModels = new Set<string>();
 
     const runCall = async (
       apiKey: string,
@@ -237,7 +317,8 @@ export class GroqProvider implements AIProviderAdapter {
       attemptTimeoutMs: number,
       isBackupAttempt: boolean,
       maxTokensOverride?: number
-    ) => {
+    ): Promise<AIResponse> => {
+      triedModels.add(model);
       const groq = new Groq({ apiKey });
       const callPromise = groq.chat.completions.create({
         model,
@@ -264,6 +345,7 @@ export class GroqProvider implements AIProviderAdapter {
         provider: 'groq' as const,
         model,
         failoverUsed: isBackupAttempt,
+        triedModels: Array.from(triedModels),
         durationMs: Date.now() - startTime,
         usage: completion.usage
           ? {
@@ -279,9 +361,9 @@ export class GroqProvider implements AIProviderAdapter {
 
     // Build ordered (model, key) candidate pairs, prioritizing pairs NOT currently in 429 cooldown
     const allPairs: Array<{ model: string; apiKey: string; mIdx: number; kIdx: number }> = [];
-    for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    for (let mIdx = 0; mIdx < effectiveModelsToTry.length; mIdx++) {
       for (let kIdx = 0; kIdx < orderedKeys.length; kIdx++) {
-        allPairs.push({ model: modelsToTry[mIdx], apiKey: orderedKeys[kIdx], mIdx, kIdx });
+        allPairs.push({ model: effectiveModelsToTry[mIdx], apiKey: orderedKeys[kIdx], mIdx, kIdx });
       }
     }
 
@@ -293,16 +375,23 @@ export class GroqProvider implements AIProviderAdapter {
           getCooldownRemainingMs(a.apiKey, a.model) - getCooldownRemainingMs(b.apiKey, b.model)
       );
 
-    // If every pair is already in short cooldown from an earlier call, wait briefly for the soonest one
+    // If every pair is already in short cooldown from an earlier call, ONLY wait when Retry-After fits comfortably in budget
     if (readyPairs.length === 0 && cooledPairs.length > 0) {
       const soonestCooldownMs = getCooldownRemainingMs(cooledPairs[0].apiKey, cooledPairs[0].model);
       const rem = deadline - Date.now();
-      if (soonestCooldownMs > 0 && rem > soonestCooldownMs + 5000 && soonestCooldownMs <= 14000) {
-        await new Promise(resolve => setTimeout(resolve, soonestCooldownMs + 250));
+      if (soonestCooldownMs > 0 && soonestCooldownMs <= 8000 && rem > soonestCooldownMs + 5000) {
+        await new Promise(resolve => setTimeout(resolve, soonestCooldownMs + 200));
+      } else if (soonestCooldownMs > 8000 || rem <= soonestCooldownMs + 5000) {
+        const retrySec = Math.min(Math.max(Math.ceil(soonestCooldownMs / 1000), 3), 30);
+        throw new GroqRateLimitError(
+          `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
+          retrySec,
+          true
+        );
       }
     }
 
-    const executionPairs = readyPairs.length > 0 ? readyPairs : cooledPairs;
+    const executionPairs = readyPairs.length > 0 ? readyPairs : cooledPairs.slice(0, 2);
 
     for (let idx = 0; idx < executionPairs.length; idx++) {
       const { model, apiKey, kIdx } = executionPairs[idx];
@@ -314,20 +403,25 @@ export class GroqProvider implements AIProviderAdapter {
       const hasRemainingCandidates = idx < executionPairs.length - 1;
       const maxPerAttempt = hasRemainingCandidates ? 15000 : 22000;
       const perModelTimeout = Math.min(maxPerAttempt, remaining - 500);
-      const isBackupAttempt = Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
+      const isBackupAttempt =
+        Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
       const effectiveMaxTokens =
-        sawRateLimit && requestedMaxTokens > 2400 ? Math.min(requestedMaxTokens, 2400) : requestedMaxTokens;
+        sawRateLimit && requestedMaxTokens > 2200
+          ? Math.min(requestedMaxTokens, 2200)
+          : requestedMaxTokens;
 
       try {
         return await runCall(apiKey, model, true, perModelTimeout, isBackupAttempt, effectiveMaxTokens);
       } catch (err: any) {
         lastError = err;
-        if (/401|403|invalid api key|authentication/i.test(String(err?.message || '')) || err?.status === 401) {
+        if (isAuthFailureError(err)) {
+          sawAuthError = true;
           deadKeys.add(apiKey);
+          markKeyInvalid(apiKey);
           continue;
         }
 
-        // If strict JSON mode rejected, retry immediately without response_format
+        // If strict JSON mode rejected, retry once without response_format
         if (isJsonValidationError(err)) {
           const remAfter = deadline - Date.now();
           if (remAfter > 4000) {
@@ -342,6 +436,11 @@ export class GroqProvider implements AIProviderAdapter {
               );
             } catch (err2: any) {
               lastError = err2;
+              if (isAuthFailureError(err2)) {
+                sawAuthError = true;
+                deadKeys.add(apiKey);
+                markKeyInvalid(apiKey);
+              }
             }
           }
           continue;
@@ -349,6 +448,7 @@ export class GroqProvider implements AIProviderAdapter {
 
         if (isModelUnavailableError(err)) {
           unavailableModels.add(model);
+          markModelUnavailable(model);
           continue;
         }
 
@@ -405,42 +505,50 @@ export class GroqProvider implements AIProviderAdapter {
       }
     }
 
-    // Second-pass backoff if all tried models hit 429 and a cooldown reset fits inside our request budget
+    // Controlled second-pass retry ONLY when provider gave a short Retry-After <= 8s that fits comfortably within deadline
     const liveKeys = orderedKeys.filter(k => !deadKeys.has(k));
-    const liveBackupModels = backupList.filter(m => !unavailableModels.has(m));
-    if (sawRateLimit && liveKeys.length > 0 && liveBackupModels.length > 0) {
-      const suggestedWait = Number.isFinite(minSuggestedWaitMs) ? minSuggestedWaitMs : 4000;
-      const waitMs = Math.min(Math.max(suggestedWait + 400, 3000), 15000);
+    const liveBackupModels = rawBackupList.filter(
+      m => !unavailableModels.has(m) && !isModelMarkedUnavailable(m)
+    );
+    if (
+      sawRateLimit &&
+      liveKeys.length > 0 &&
+      liveBackupModels.length > 0 &&
+      Number.isFinite(minSuggestedWaitMs) &&
+      minSuggestedWaitMs <= 8000
+    ) {
+      const waitMs = Math.max(minSuggestedWaitMs + 250, 2000);
       const remaining = deadline - Date.now();
-      if (remaining > waitMs + 4500) {
+      if (remaining > waitMs + 5000) {
         await new Promise(resolve => setTimeout(resolve, waitMs));
-        const compactRetryMaxTokens = Math.min(requestedMaxTokens, 2000);
-        for (const fallbackModel of liveBackupModels) {
-          for (const key of liveKeys) {
-            const rem = deadline - Date.now();
-            if (rem < 4000) break;
-            try {
-              return await runCall(
-                key,
-                fallbackModel,
-                true,
-                Math.min(15000, rem - 300),
-                true,
-                compactRetryMaxTokens
-              );
-            } catch (retryErr: any) {
-              lastError = retryErr;
-              if (isModelUnavailableError(retryErr)) {
-                unavailableModels.add(fallbackModel);
-                break;
+        const compactRetryMaxTokens = Math.min(requestedMaxTokens, 1800);
+        for (const fallbackModel of liveBackupModels.slice(0, 2)) {
+          const key = liveKeys[0];
+          const rem = deadline - Date.now();
+          if (rem < 4000) break;
+          try {
+            return await runCall(
+              key,
+              fallbackModel,
+              true,
+              Math.min(15000, rem - 300),
+              true,
+              compactRetryMaxTokens
+            );
+          } catch (retryErr: any) {
+            lastError = retryErr;
+            if (isAuthFailureError(retryErr)) {
+              deadKeys.add(key);
+              markKeyInvalid(key);
+            } else if (isModelUnavailableError(retryErr)) {
+              unavailableModels.add(fallbackModel);
+              markModelUnavailable(fallbackModel);
+            } else if (isRateLimitOrSizeError(retryErr)) {
+              const retryHint = parseRetryDelayMs(retryErr);
+              if (retryHint > 0) {
+                minSuggestedWaitMs = Math.min(minSuggestedWaitMs, retryHint);
               }
-              if (isRateLimitOrSizeError(retryErr)) {
-                const retryHint = parseRetryDelayMs(retryErr);
-                if (retryHint > 0) {
-                  minSuggestedWaitMs = Math.min(minSuggestedWaitMs, retryHint);
-                }
-                setModelKeyCooldown(key, fallbackModel, retryHint || 8000);
-              }
+              setModelKeyCooldown(key, fallbackModel, retryHint || 10000);
             }
           }
         }
@@ -448,16 +556,20 @@ export class GroqProvider implements AIProviderAdapter {
     }
 
     const msg = lastError?.message || 'Unknown Groq API error';
-    if (/401|403|invalid api key|authentication/i.test(msg)) {
-      throw new Error('Groq API authentication failed. Please check GROQ_API_KEY.');
+    if (deadKeys.size >= orderedKeys.length || (sawAuthError && !sawRateLimit)) {
+      throw new GroqAuthError('Groq API authentication failed. Please check GROQ_API_KEY.');
     }
     if (sawRateLimit || isRateLimitOrSizeError(lastError)) {
       const retryAfterSec = Number.isFinite(minSuggestedWaitMs)
-        ? Math.min(Math.max(Math.ceil(minSuggestedWaitMs / 1000), 3), 25)
+        ? Math.min(Math.max(Math.ceil(minSuggestedWaitMs / 1000), 3), 30)
         : 6;
+      const backupAlreadyAttempted = triedModels.size > 1 || Boolean(request.preferBackupModel);
       throw new GroqRateLimitError(
-        `Groq Cloud rate limit reached. Please retry in ${retryAfterSec}s.`,
-        retryAfterSec
+        backupAlreadyAttempted
+          ? `Groq Cloud rate limit reached across primary and backup models. Please retry in ${retryAfterSec}s.`
+          : `Groq Cloud rate limit reached. Please retry in ${retryAfterSec}s.`,
+        retryAfterSec,
+        backupAlreadyAttempted
       );
     }
     throw new Error(`Groq error: ${msg}`);

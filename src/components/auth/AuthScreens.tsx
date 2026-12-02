@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -196,6 +196,12 @@ export const AuthScreens: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(authError);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (authError) {
+      setErrorMsg(authError);
+    }
+  }, [authError]);
   const [motionIntensity, setMotionIntensity] = useState<number>(() =>
     readStoredMotionIntensity()
   );

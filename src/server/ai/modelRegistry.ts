@@ -75,12 +75,23 @@ export function getDefaultModelForProvider(_provider: AIProvider): string {
   return match ? match.id : 'openai/gpt-oss-120b';
 }
 
-export function getBackupModelForProvider(_provider: AIProvider): string {
+export function getBackupModelForProvider(_provider: AIProvider, excludeModel?: string): string {
   const configuredBackup = String(process.env.GROQ_BACKUP_MODEL || '').trim();
-  if (configuredBackup) {
-    return configuredBackup;
+  const candidates = [
+    ...(configuredBackup ? [configuredBackup] : []),
+    'llama-3.3-70b-versatile',
+    'meta-llama/llama-4-scout-17b-16e-instruct',
+    'qwen/qwen3-32b',
+    'openai/gpt-oss-20b',
+    'llama-3.1-8b-instant',
+    'openai/gpt-oss-120b',
+  ];
+  const excluded = excludeModel?.trim();
+  if (excluded) {
+    const distinct = candidates.find(candidate => candidate !== excluded);
+    if (distinct) return distinct;
   }
-  return 'llama-3.3-70b-versatile';
+  return candidates[0];
 }
 
 export function checkKeysConfigured() {

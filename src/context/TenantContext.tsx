@@ -7,7 +7,14 @@ import type {
   GovernanceRole,
   UserProfile,
 } from '../types';
-import { getSupabaseClient, isSupabaseClientConfigured } from '../lib/supabaseClient';
+import {
+  bootstrapSupabaseSession,
+  clearCorruptSupabaseStorage,
+  clearLocalSupabaseSession,
+  getSupabaseClient,
+  isInvalidRefreshTokenError,
+  isSupabaseClientConfigured,
+} from '../lib/supabaseClient';
 import { parseApiJson, setApiAuthContext } from '../utils/apiClient';
 import {
   applyBrandThemeToDocument,
@@ -77,6 +84,8 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const tokenRef = useRef<string | null>(null);
   const companyIdRef = useRef<string | null>(null);
   const refreshSeqRef = useRef<number>(0);
+  const inFlightRefreshRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const manualSignOutRef = useRef<boolean>(false);
 
   useEffect(() => {
     tokenRef.current = session?.access_token || null;
@@ -145,20 +154,43 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       .catch(() => {});
   }, []);
 
+  const clearActiveCompanyStorage = useCallback(() => {
+    try {
+      localStorage.removeItem(ACTIVE_COMPANY_STORAGE_KEY);
+    } catch {
+      /* ignore storage unavailable */
+    }
+  }, []);
+
+  const resetUnauthenticatedState = useCallback(
+    (message?: string | null) => {
+      refreshSeqRef.current++;
+      inFlightRefreshRef.current = null;
+      setSession(null);
+      setProfile(null);
+      setMemberships([]);
+      setActiveCompany(null);
+      setActiveRole(null);
+      setActiveGovernanceRoles([]);
+      setIsPasswordRecoveryMode(false);
+      setIsPasswordSetupMode(false);
+      tokenRef.current = null;
+      companyIdRef.current = null;
+      if (message !== undefined) {
+        setAuthError(message);
+      }
+    },
+    []
+  );
+
   const refreshTenantContext = useCallback(
     async (overrideToken?: string, preferredCompanyId?: string) => {
-      const seq = ++refreshSeqRef.current;
       const token = overrideToken || tokenRef.current;
       if (!token) {
-        setProfile(null);
-        setMemberships([]);
-        setActiveCompany(null);
-        setActiveRole(null);
-        setActiveGovernanceRoles([]);
+        resetUnauthenticatedState();
         return;
       }
 
-      setAuthError(null);
       const savedCompanyId =
         preferredCompanyId ||
         companyIdRef.current ||
@@ -170,70 +202,91 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
         })();
 
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${token}`,
-      };
-      if (savedCompanyId) {
-        headers['X-Company-Id'] = savedCompanyId;
+      const dedupeKey = `${token}::${savedCompanyId || ''}`;
+      if (inFlightRefreshRef.current && inFlightRefreshRef.current.key === dedupeKey) {
+        return inFlightRefreshRef.current.promise;
       }
 
-      let res = await fetch('/api/v2/tenant/me', { headers });
-      if (seq !== refreshSeqRef.current) return;
+      const run = (async () => {
+        const seq = ++refreshSeqRef.current;
+        setAuthError(null);
 
-      if (res.status === 403 && savedCompanyId) {
-        // Stored company may belong to another previous user; clear and retry cleanly
-        try {
-          localStorage.removeItem(ACTIVE_COMPANY_STORAGE_KEY);
-        } catch {
-          /* ignore storage unavailable */
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+        };
+        if (savedCompanyId) {
+          headers['X-Company-Id'] = savedCompanyId;
         }
-        res = await fetch('/api/v2/tenant/me', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+
+        let res = await fetch('/api/v2/tenant/me', { headers });
         if (seq !== refreshSeqRef.current) return;
-      }
 
-      const data = await parseApiJson<any>(res);
-      if (seq !== refreshSeqRef.current) return;
-
-      if (res.status === 403 && data?.code === 'EMAIL_NOT_VERIFIED') {
-        const msg =
-          data.error ||
-          'Please verify your email address via the confirmation link sent to your inbox before signing in.';
-        setAuthError(msg);
-        throw new Error(msg);
-      }
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to load tenant workspace profile.');
-      }
-
-      const nextMemberships: CompanyMembership[] = Array.isArray(data.memberships)
-        ? data.memberships
-        : [];
-      const nextCompany: CompanyWorkspace | null = data.activeCompany || null;
-      const nextRole: CompanyRole | null = data.activeRole || null;
-      const nextGovernanceRoles: GovernanceRole[] = Array.isArray(data.activeGovernanceRoles)
-        ? data.activeGovernanceRoles
-        : [];
-
-      setProfile(data.profile || null);
-      setMemberships(nextMemberships);
-      setActiveCompany(nextCompany);
-      setActiveRole(nextRole);
-      setActiveGovernanceRoles(nextGovernanceRoles);
-
-      if (nextCompany?.id) {
-        companyIdRef.current = nextCompany.id;
-        try {
-          localStorage.setItem(ACTIVE_COMPANY_STORAGE_KEY, nextCompany.id);
-        } catch {
-          /* ignore storage unavailable */
+        if (res.status === 403 && savedCompanyId) {
+          // Stored company may belong to another previous user; clear and retry cleanly
+          clearActiveCompanyStorage();
+          res = await fetch('/api/v2/tenant/me', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (seq !== refreshSeqRef.current) return;
         }
-      } else {
-        companyIdRef.current = null;
+
+        const data = await parseApiJson<any>(res);
+        if (seq !== refreshSeqRef.current) return;
+
+        if (res.status === 403 && data?.code === 'EMAIL_NOT_VERIFIED') {
+          const msg =
+            data.error ||
+            'Please verify your email address via the confirmation link sent to your inbox before signing in.';
+          setAuthError(msg);
+          const err: any = new Error(msg);
+          err.status = 403;
+          err.code = 'EMAIL_NOT_VERIFIED';
+          throw err;
+        }
+        if (!res.ok || !data.success) {
+          const err: any = new Error(data.error || 'Failed to load tenant workspace profile.');
+          err.status = res.status;
+          err.code = data?.code;
+          throw err;
+        }
+
+        const nextMemberships: CompanyMembership[] = Array.isArray(data.memberships)
+          ? data.memberships
+          : [];
+        const nextCompany: CompanyWorkspace | null = data.activeCompany || null;
+        const nextRole: CompanyRole | null = data.activeRole || null;
+        const nextGovernanceRoles: GovernanceRole[] = Array.isArray(data.activeGovernanceRoles)
+          ? data.activeGovernanceRoles
+          : [];
+
+        setProfile(data.profile || null);
+        setMemberships(nextMemberships);
+        setActiveCompany(nextCompany);
+        setActiveRole(nextRole);
+        setActiveGovernanceRoles(nextGovernanceRoles);
+
+        if (nextCompany?.id) {
+          companyIdRef.current = nextCompany.id;
+          try {
+            localStorage.setItem(ACTIVE_COMPANY_STORAGE_KEY, nextCompany.id);
+          } catch {
+            /* ignore storage unavailable */
+          }
+        } else {
+          companyIdRef.current = null;
+        }
+      })();
+
+      inFlightRefreshRef.current = { key: dedupeKey, promise: run };
+      try {
+        await run;
+      } finally {
+        if (inFlightRefreshRef.current?.promise === run) {
+          inFlightRefreshRef.current = null;
+        }
       }
     },
-    []
+    [clearActiveCompanyStorage, resetUnauthenticatedState]
   );
 
   const acceptPendingInvitations = useCallback(
@@ -257,7 +310,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [refreshTenantContext]
   );
 
-  // Initialize Supabase session & listen for auth changes (including password recovery and team invitations)
+  // Initialize Supabase session once & listen for auth changes (including password recovery and team invitations)
   useEffect(() => {
     const client = getSupabaseClient();
     if (!client) {
@@ -276,21 +329,35 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     let mounted = true;
+    let bootstrapDone = false;
+
     (async () => {
       try {
-        const { data } = await client.auth.getSession();
+        const result = await bootstrapSupabaseSession({
+          client,
+          loadTenantContext: accessToken => refreshTenantContext(accessToken),
+          clearActiveCompanyStorage,
+        });
         if (!mounted) return;
-        const currentSession = data?.session || null;
-        setSession(currentSession);
-        tokenRef.current = currentSession?.access_token || null;
-        if (currentSession?.access_token) {
-          await refreshTenantContext(currentSession.access_token);
+        if (result.status === 'restored' && result.session) {
+          setSession(result.session);
+          tokenRef.current = result.session.access_token;
+        } else if (result.status === 'cleared_invalid_session') {
+          resetUnauthenticatedState(result.notice || 'Your session expired. Please sign in again.');
+        } else if (result.status === 'transient_error') {
+          setSession(result.session);
+          tokenRef.current = result.session?.access_token || null;
+          setAuthError((result.error as any)?.message || 'Could not restore authentication session.');
+        } else {
+          setSession(null);
+          tokenRef.current = null;
         }
       } catch (err: any) {
         if (mounted) {
           setAuthError(err?.message || 'Could not restore authentication session.');
         }
       } finally {
+        bootstrapDone = true;
         if (mounted) setIsInitializing(false);
       }
     })();
@@ -307,23 +374,51 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ) {
         setIsPasswordSetupMode(true);
       }
+
+      // Skip INITIAL_SESSION duplicate so getSession() handles initial hydration + error cleanup once
+      if (event === 'INITIAL_SESSION') {
+        return;
+      }
+
+      if (event === 'SIGNED_OUT' || !nextSession) {
+        const wasSignedIn = Boolean(tokenRef.current);
+        const wasManual = manualSignOutRef.current;
+        manualSignOutRef.current = false;
+        clearCorruptSupabaseStorage();
+        if (wasSignedIn && !wasManual) {
+          clearActiveCompanyStorage();
+          resetUnauthenticatedState('Your session expired. Please sign in again.');
+        } else {
+          resetUnauthenticatedState();
+        }
+        return;
+      }
+
+      const nextToken = nextSession.access_token || null;
+      const previousToken = tokenRef.current;
       setSession(nextSession);
-      tokenRef.current = nextSession?.access_token || null;
-      if (nextSession?.access_token) {
-        void refreshTenantContext(
-          nextSession.access_token,
-          companyIdRef.current || undefined
-        ).catch(err => {
+      tokenRef.current = nextToken;
+
+      if (nextToken) {
+        // On background token refresh, preserve active workspace state unless profile hasn't loaded yet
+        if (event === 'TOKEN_REFRESHED' && companyIdRef.current && previousToken) {
+          return;
+        }
+        if (!bootstrapDone && nextToken === previousToken) {
+          return;
+        }
+        void refreshTenantContext(nextToken, companyIdRef.current || undefined).catch(async err => {
+          if (!mounted) return;
+          if (err?.status === 401 || isInvalidRefreshTokenError(err)) {
+            await clearLocalSupabaseSession(client);
+            clearActiveCompanyStorage();
+            if (mounted) {
+              resetUnauthenticatedState('Your session expired or is no longer valid. Please sign in again.');
+            }
+            return;
+          }
           setAuthError(err?.message || 'Unable to load workspace profile.');
         });
-      } else {
-        refreshSeqRef.current++;
-        setProfile(null);
-        setMemberships([]);
-        setActiveCompany(null);
-        setActiveRole(null);
-        setActiveGovernanceRoles([]);
-        companyIdRef.current = null;
       }
     });
 
@@ -331,7 +426,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       mounted = false;
       subscription?.subscription.unsubscribe();
     };
-  }, [refreshTenantContext]);
+  }, [clearActiveCompanyStorage, refreshTenantContext, resetUnauthenticatedState]);
 
   const setActiveCompanyId = useCallback(
     async (companyId: string) => {
@@ -415,26 +510,12 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const signOut = useCallback(async () => {
+    manualSignOutRef.current = true;
     const client = getSupabaseClient();
-    if (client) {
-      await client.auth.signOut().catch(() => {});
-    }
-    setSession(null);
-    setProfile(null);
-    setMemberships([]);
-    setActiveCompany(null);
-    setActiveRole(null);
-    setActiveGovernanceRoles([]);
-    setIsPasswordRecoveryMode(false);
-    setIsPasswordSetupMode(false);
-    tokenRef.current = null;
-    companyIdRef.current = null;
-    try {
-      localStorage.removeItem(ACTIVE_COMPANY_STORAGE_KEY);
-    } catch {
-      /* ignore storage unavailable */
-    }
-  }, []);
+    await clearLocalSupabaseSession(client);
+    clearActiveCompanyStorage();
+    resetUnauthenticatedState(null);
+  }, [clearActiveCompanyStorage, resetUnauthenticatedState]);
 
   const updateLocalActiveCompany = useCallback((company: CompanyWorkspace) => {
     setActiveCompany(company);

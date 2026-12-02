@@ -230,36 +230,68 @@ export async function evaluateCourseQAWithAI(params: {
     ? params.project.curriculum.modules
     : [];
 
-  // Substantive course payload (up to 800 chars/lesson + activities/case studies/assessments)
-  // so the AI auditor can evaluate real accuracy, audience alignment, and tone without blind truncation.
+  const compactExcerpt = (value: unknown, limit: number): string => {
+    const clean = String(value || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= limit) return clean;
+    if (limit < 60) return clean.slice(0, limit);
+    const headLen = Math.floor(limit * 0.7);
+    const tailLen = Math.max(0, limit - headLen - 5);
+    return `${clean.slice(0, headLen)} ... ${clean.slice(clean.length - tailLen)}`;
+  };
+
+  const totalLessonCount = safeContentModules.reduce(
+    (sum, mod) => sum + (Array.isArray(mod.lessons) ? mod.lessons.length : 0),
+    0
+  );
+  const explanationLimit = totalLessonCount <= 6 ? 440 : totalLessonCount <= 12 ? 320 : 210;
+  const compactWeights = params.weights.map(w => ({
+    id: w.id,
+    label: w.label,
+    weight: w.weight,
+  }));
+  const intro = params.project?.content?.courseIntroduction;
+  const compactIntro = intro
+    ? {
+        whyThisMattersExcerpt: compactExcerpt(intro.whyThisMatters, 200),
+        intendedLearnersExcerpt: compactExcerpt(intro.intendedLearners, 140),
+        populatedFieldCount: [
+          intro.whyThisMatters,
+          intro.intendedLearners,
+          intro.prerequisitesSummary,
+          intro.outcomesOverview,
+          intro.structureRoadmap,
+          intro.assessmentOverview,
+        ].filter(v => Boolean(String(v || '').trim())).length,
+      }
+    : null;
+
+  // Substantive yet token-disciplined payload covering all 12 QA dimensions without overflowing Groq TPM limits
   const compactCourseForAudit = {
     brief: {
       title: params.project?.brief?.title || '',
       code: params.project?.brief?.code || '',
       domain: params.project?.brief?.industryDomain || '',
-      purpose: String(params.project?.brief?.purpose || '').slice(0, 350),
-      workplaceProblem: String(
+      purpose: compactExcerpt(params.project?.brief?.purpose, 240),
+      workplaceProblem: compactExcerpt(
         params.project?.brief?.workplaceProblem ||
-          params.project?.brief?.templateFieldValues?.problemStatement ||
-          ''
-      ).slice(0, 400),
-      rootCauses: String(
-        params.project?.brief?.templateFieldValues?.rootCauses || ''
-      ).slice(0, 300),
+          params.project?.brief?.templateFieldValues?.problemStatement,
+        240
+      ),
+      rootCauses: compactExcerpt(params.project?.brief?.templateFieldValues?.rootCauses, 180),
       audience: params.project?.brief?.targetAudience || '',
       jobRoles: params.project?.brief?.targetJobRoles || '',
       level: params.project?.brief?.experienceLevel || '',
-      prerequisites: String(params.project?.brief?.prerequisites || '').slice(0, 250),
-      digitalReadiness: String(
+      prerequisites: compactExcerpt(params.project?.brief?.prerequisites, 150),
+      digitalReadiness: compactExcerpt(
         params.project?.brief?.templateFieldValues?.digitalReadinessLevel ||
-          params.project?.brief?.templateFieldValues?.aiFamiliarityLevel ||
-          ''
-      ).slice(0, 200),
+          params.project?.brief?.templateFieldValues?.aiFamiliarityLevel,
+        140
+      ),
       duration: params.project?.brief?.estimatedDuration || '',
       language: params.project?.brief?.language || '',
-      learningRequirements: String(params.project?.brief?.learningRequirements || '').slice(0, 250),
+      learningRequirements: compactExcerpt(params.project?.brief?.learningRequirements, 160),
       aiMode: params.project?.brief?.aiIntegrationMode || 'optional',
-      aiRequirements: String(params.project?.brief?.aiIntegrationRequirements || '').slice(0, 250),
+      aiRequirements: compactExcerpt(params.project?.brief?.aiIntegrationRequirements, 140),
       hasPreCourseDiagnostics: Boolean(
         params.project?.brief?.templateFieldValues?.preCourseDiagnosticQuestions?.trim()
       ),
@@ -269,13 +301,23 @@ export async function evaluateCourseQAWithAI(params: {
         r => `${r.label}: ${formatFieldStatusLabel(r.status)}`
       ),
     },
-    durationValidation: structuralAudit.durationValidation,
-    assessmentValidation: structuralAudit.assessmentValidation,
+    durationValidation: {
+      status: structuralAudit.durationValidation.status,
+      summary: compactExcerpt(structuralAudit.durationValidation.summary, 160),
+    },
+    assessmentValidation: {
+      status: structuralAudit.assessmentValidation.status,
+      declaredKnowledgeWeight: structuralAudit.assessmentValidation.declaredKnowledgeWeight,
+      declaredPracticalWeight: structuralAudit.assessmentValidation.declaredPracticalWeight,
+      totalItemWeight: structuralAudit.assessmentValidation.totalItemWeight,
+      passRequirementPercent: structuralAudit.assessmentValidation.passRequirementPercent,
+      issues: structuralAudit.assessmentValidation.issues.slice(0, 6),
+    },
     sourcesCount: safeSources.length,
-    sources: safeSources.map(s => ({
+    sources: safeSources.slice(0, 10).map(s => ({
       title: s.title,
       authorOrOrg: s.authorOrOrganisation,
-      ref: s.referenceOrUrl,
+      ref: compactExcerpt(s.referenceOrUrl, 80),
       status: s.verificationStatus,
       verifiedBy: s.verifiedBy || null,
     })),
@@ -284,10 +326,10 @@ export async function evaluateCourseQAWithAI(params: {
       scope: o.scope,
       verb: o.actionVerb,
       bloom: o.bloomLevel,
-      statement: String(o.statement || '').slice(0, 140),
+      statement: compactExcerpt(o.statement, 110),
     })),
     assessmentsSummary: {
-      strategySummary: String(params.project?.assessments?.strategySummary || '').slice(0, 350),
+      strategySummary: compactExcerpt(params.project?.assessments?.strategySummary, 220),
       passMark: params.project?.assessments?.passRequirementPercent ?? 70,
       declaredKnowledgeWeight: params.project?.assessments?.knowledgeWeightPercent ?? 40,
       declaredPracticalWeight: params.project?.assessments?.practicalWeightPercent ?? 60,
@@ -298,7 +340,7 @@ export async function evaluateCourseQAWithAI(params: {
         domain: a.assessmentDomain,
         weight: a.weightingPercent,
         durationMinutes: a.durationMinutes || null,
-        promptExcerpt: String(a.promptOrQuestion || '').slice(0, 260),
+        promptExcerpt: compactExcerpt(a.promptOrQuestion, 140),
         optionsCount: Array.isArray(a.options) ? a.options.length : 0,
         hasGiveawayDistractor:
           Array.isArray(a.options) &&
@@ -308,7 +350,7 @@ export async function evaluateCourseQAWithAI(params: {
         rubricCount: a.rubric?.length || 0,
       })),
     },
-    courseIntroduction: params.project?.content?.courseIntroduction || null,
+    courseIntroduction: compactIntro,
     alignmentSummary: {
       scorePercent: alignmentReport.scorePercent,
       untaughtOutcomes: alignmentReport.flags
@@ -323,32 +365,36 @@ export async function evaluateCourseQAWithAI(params: {
       avgSentenceWords: accessibilityAudit.averageSentenceWords,
       issues: accessibilityAudit.checks
         .filter(c => c.status !== 'pass')
-        .map(c => ({ label: c.label, status: c.status, details: c.details })),
+        .map(c => ({ label: c.label, status: c.status, details: compactExcerpt(c.details, 140) })),
     },
     contentModules: safeContentModules.map(m => ({
       mod: m.moduleNumber,
       title: m.title,
-      introExcerpt: String(m.introduction || '').slice(0, 240),
-      summaryExcerpt: String(m.summary || '').slice(0, 200),
+      introExcerpt: compactExcerpt(m.introduction, 160),
+      summaryExcerpt: compactExcerpt(m.summary, 140),
       lessons: (m.lessons || []).map(l => ({
         title: l.title,
         durationMinutes: l.durationMinutes,
-        explanationExcerpt: String(l.explanation || '').slice(0, 750),
-        activityExcerpt: String(l.guidedActivity || '').slice(0, 220),
-        practicalExcerpt: String(l.practicalApplication || '').slice(0, 220),
+        explanationExcerpt: compactExcerpt(l.explanation, explanationLimit),
+        activityExcerpt: compactExcerpt(l.guidedActivity, 130),
+        practicalExcerpt: compactExcerpt(l.practicalApplication, 130),
         workedExamplesCount: l.workedExamples?.length || 0,
-        workedExampleExcerpt: String(l.workedExamples?.[0] || '').slice(0, 220),
+        workedExampleExcerpt: compactExcerpt(l.workedExamples?.[0], 120),
         keyTermsCount: l.keyTerminology?.length || 0,
-        sourceClaims: (l.sourceClaims || []).slice(0, 4),
+        sourceClaims: (l.sourceClaims || []).slice(0, 2).map(c => ({
+          status: c.status,
+          claim: compactExcerpt(c.claim, 95),
+          sourceRef: c.sourceId || null,
+        })),
       })),
       caseStudies: (m.workplaceCaseStudies || []).map(c => ({
         title: c.title,
-        backgroundExcerpt: String(c.background || '').slice(0, 380),
+        backgroundExcerpt: compactExcerpt(c.background, 180),
         hasFacilitatorNotes: Boolean(c.facilitatorNotes?.trim()),
       })),
       scenarios: (m.scenarios || []).map(s => ({
         title: s.title,
-        situationExcerpt: String(s.situation || '').slice(0, 240),
+        situationExcerpt: compactExcerpt(s.situation, 130),
         hasModelDebrief: Boolean(s.modelDebrief?.trim()),
       })),
       knowledgeChecksCount: (m.knowledgeChecks || []).length,
@@ -357,13 +403,13 @@ export async function evaluateCourseQAWithAI(params: {
       rule: e.rule,
       prioritySeverity: e.prioritySeverity || 'critical',
       affectedSection: e.affectedSection,
-      description: e.description,
+      description: compactExcerpt(e.description, 150),
     })),
     deterministicWarnings: structuralAudit.warnings.map(w => ({
       rule: w.rule,
       prioritySeverity: w.prioritySeverity || 'medium',
       affectedSection: w.affectedSection,
-      description: w.description,
+      description: compactExcerpt(w.description, 150),
     })),
   };
 
@@ -372,8 +418,8 @@ export async function evaluateCourseQAWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     temperature: 0.15,
-    maxTokens: 2800,
-    timeoutMs: 40000,
+    maxTokens: 1950,
+    timeoutMs: 38000,
     systemInstruction: `You are an independent Principal Quality Assurance Auditor for eStudy South Africa.
 Evaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.
 CRITICAL RULES:
@@ -381,9 +427,9 @@ CRITICAL RULES:
 2. Honour deterministicBlockingErrors, deterministicWarnings, durationValidation, and assessmentValidation as verified automated facts. Never contradict them or hallucinate missing modules/outcomes when they exist.
 3. Explicitly distinguish verification origin: never claim external statutory or empirical verification unless the Source Register shows VERIFIED status.
 4. Only add aiAdditionalCriticalFailures if you detect a severe defect NOT already listed in deterministicBlockingErrors. Include prioritySeverity ("critical"|"high"), verificationOrigin ("automated"|"unverified"|"expert_review_required"), and exampleExcerpt.
-Return ONLY valid JSON.`,
+Keep per-dimension arrays concise (1-2 specific, actionable items per array) and return ONLY valid JSON.`,
     prompt: `Audit this course against ALL ${params.weights.length} QA dimensions and weights:
-WEIGHTS: ${JSON.stringify(params.weights)}
+WEIGHTS: ${JSON.stringify(compactWeights)}
 
 COURSE DATA & DETERMINISTIC AUDIT FINDINGS:
 ${JSON.stringify(compactCourseForAudit)}
@@ -396,15 +442,15 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
       "label": "${params.weights[0]?.label || 'Curriculum structure'}",
       "weight": ${params.weights[0]?.weight || 10},
       "score": 82,
-      "findings": ["Concrete finding"],
-      "supportingEvidence": ["Verified strength from course"],
+      "findings": ["Concise verified finding"],
+      "supportingEvidence": ["Verified strength"],
       "weaknesses": ["Concrete weakness if any"],
       "affectedSections": ["Module 1"],
-      "recommendedCorrections": ["Specific remediation action"]
+      "recommendedCorrections": ["Specific fix"]
     }
   ],
   "aiAdditionalCriticalFailures": [],
-  "verdictExplanation": "Balanced executive summary covering strengths, critical/high findings, duration/assessment reconciliation, and human review obligations"
+  "verdictExplanation": "Concise executive summary covering strengths, critical/high findings, duration/assessment reconciliation, and human review obligations"
 }`,
   });
 

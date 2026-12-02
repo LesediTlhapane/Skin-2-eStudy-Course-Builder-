@@ -59,6 +59,7 @@ export type AiFailureCategory =
   | 'auth_service_unavailable'
   | 'concurrency_limit'
   | 'app_rate_limit'
+  | 'ai_provider_auth'
   | 'provider_capacity'
   | 'timeout'
   | 'auth_or_permission'
@@ -73,6 +74,9 @@ export function classifyAiFailure(
   if (code === 'RATE_LIMIT_UNAVAILABLE') return 'rate_limit_store_unavailable';
   if (code === 'AUTH_SERVICE_UNAVAILABLE') return 'auth_service_unavailable';
   if (code === 'AI_CONCURRENCY_LIMIT') return 'concurrency_limit';
+  if (code === 'AI_PROVIDER_AUTH_FAILED') return 'ai_provider_auth';
+  if (code === 'APP_RATE_LIMIT') return 'app_rate_limit';
+  if (code === 'AI_PROVIDER_RATE_LIMIT') return 'provider_capacity';
   if (!res) return 'provider_capacity';
   if (res.status === 401 || res.status === 403) return 'auth_or_permission';
   if (res.status === 400 || res.status === 404 || res.status === 409 || res.status === 413) {
@@ -106,10 +110,22 @@ export function formatAiErrorMessage(
       'Authentication verification is temporarily unavailable. Your course content is safe — please retry shortly.'
     );
   }
+  if (category === 'ai_provider_auth') {
+    return (
+      rawError ||
+      'AI provider authentication failed. Verify the configured Groq API keys on the server. Existing course content was preserved.'
+    );
+  }
   if (category === 'concurrency_limit') {
     return (
       rawError ||
       'An AI generation request is already in progress. Please wait for it to finish before retrying.'
+    );
+  }
+  if (category === 'app_rate_limit') {
+    return (
+      rawError ||
+      `Application request rate limit reached. Please wait ${data?.retryAfterSeconds || 10}s and retry. Existing course content was preserved.`
     );
   }
   if (category === 'timeout') {
@@ -117,10 +133,10 @@ export function formatAiErrorMessage(
       ? 'Primary and backup AI models timed out. Your existing course content was preserved — please retry.'
       : 'The AI request timed out. Your existing course content was preserved — please retry.';
   }
-  if (usedBackupModel && (!res || !res.ok)) {
+  if ((usedBackupModel || data?.backupAlreadyAttempted) && (!res || !res.ok)) {
     return rawError
-      ? `${rawError} (Backup AI model also failed; existing course content preserved.)`
-      : 'Primary and backup AI models were temporarily unavailable. Existing course content preserved.';
+      ? `${rawError} Existing course content was preserved.`
+      : 'Primary and backup AI models reached capacity. Existing course content was preserved.';
   }
   return rawError || fallback;
 }
@@ -163,12 +179,20 @@ export async function apiFetchWithAiBackup<T = any>(
     ? 'provider_capacity'
     : classifyAiFailure(firstRes, firstData);
 
-  // Never mask infrastructure failures (rate-limiter outage, auth outage, concurrency gate,
-  // client/validation/conflict errors) as AI model failures requiring backup model failover.
+  const serverAlreadyExhaustedBackup = Boolean(firstData?.backupAlreadyAttempted);
+  const retryWaitTooLong =
+    firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
+
+  // Never trigger backup model failover when:
+  // - Infra gates (rate limiter, auth outage, concurrency gate, bad Groq key, validation/409) rejected the call
+  // - The server already exhausted both primary and backup Groq models within this request
+  // - The provider Retry-After exceeds immediate retry budget (>15s)
   const shouldFailoverToBackupModel =
-    Boolean(firstNetworkErr) ||
-    failureCategory === 'provider_capacity' ||
-    failureCategory === 'timeout';
+    !serverAlreadyExhaustedBackup &&
+    !retryWaitTooLong &&
+    (Boolean(firstNetworkErr) ||
+      failureCategory === 'provider_capacity' ||
+      failureCategory === 'timeout');
 
   if (!firstNetworkErr && !shouldFailoverToBackupModel) {
     return {

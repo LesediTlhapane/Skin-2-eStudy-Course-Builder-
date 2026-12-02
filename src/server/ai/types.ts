@@ -4,6 +4,7 @@ export interface AIRequest {
   provider?: AIProvider;
   model?: string;
   preferBackupModel?: boolean;
+  failedPrimaryModel?: string;
   systemInstruction?: string;
   prompt: string;
   responseFormat?: 'json' | 'text';
@@ -17,6 +18,7 @@ export interface AIResponse {
   provider: AIProvider;
   model: string;
   failoverUsed?: boolean;
+  triedModels?: string[];
   durationMs: number;
   usage?: {
     inputTokens?: number;

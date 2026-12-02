@@ -54,18 +54,28 @@ export function sanitizeErrorMessage(err: any, fallback = 'Request processing fa
 }
 
 function resolveErrorStatus(err: any): number {
+  if (typeof err?.status === 'number' && err.status >= 400 && err.status <= 599) {
+    return err.status;
+  }
   const msg = String(err?.message || '').toLowerCase();
   if (msg.includes('exceeds the 4.5 mb') || msg.includes('payload too large')) return 413;
   if (msg.includes('missing') || msg.includes('invalid request') || msg.includes('unsupported file')) return 400;
-  if (msg.includes('401') || msg.includes('403') || msg.includes('authentication') || msg.includes('api key')) return 401;
   if (msg.includes('429') || msg.includes('rate limit') || msg.includes('quota') || msg.includes('tpm')) return 429;
   if (msg.includes('timed out') || msg.includes('timeout')) return 504;
   if (msg.includes('503') || msg.includes('overloaded') || msg.includes('temporarily unavailable')) return 503;
+  if (msg.includes('401') || msg.includes('403') || msg.includes('authentication') || msg.includes('api key')) return 502;
   return 502;
 }
 
 function sendAiError(res: express.Response, err: any, fallbackMessage: string) {
   const status = resolveErrorStatus(err);
+  if (err?.name === 'GroqAuthError' || err?.code === 'AI_PROVIDER_AUTH_FAILED') {
+    return res.status(502).json({
+      success: false,
+      code: 'AI_PROVIDER_AUTH_FAILED',
+      error: sanitizeErrorMessage(err, 'AI provider authentication failed. Please check configured Groq API keys.'),
+    });
+  }
   const retryAfterRaw = Number(err?.retryAfterSeconds);
   if (status === 429 || err?.name === 'GroqRateLimitError') {
     const providerRetryAfterSeconds =
@@ -77,6 +87,7 @@ function sendAiError(res: express.Response, err: any, fallbackMessage: string) {
       success: false,
       code: 'AI_PROVIDER_RATE_LIMIT',
       providerRetryAfterSeconds,
+      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted),
       error: sanitizeErrorMessage(err, fallbackMessage),
     });
   }
@@ -432,6 +443,7 @@ async function enforceRateLimitBucket(
       res.setHeader('Retry-After', String(result.retryAfterSeconds));
       res.status(429).json({
         success: false,
+        code: 'APP_RATE_LIMIT',
         error: `Too many requests (${maxRequests}/min limit). Please wait ${result.retryAfterSeconds}s and retry.`,
         retryAfterSeconds: result.retryAfterSeconds,
       });
@@ -691,6 +703,7 @@ export function createApiRouter(options?: {
   const requireEditorRole = requireCompanyRole(['company_admin', 'author', 'reviewer']);
   const requireAuthorOrAdminRole = requireCompanyRole(['company_admin', 'author']);
   const requireAiConcurrencySlot = createAiConcurrencyLimiter(options?.aiConcurrency);
+  const qaInFlightKeys = new Set<string>();
 
   // Tenant-authenticated AI authoring, QA, Copilot, Source analysis, and Template round-trip endpoints
   router.post(
@@ -1149,17 +1162,43 @@ export function createApiRouter(options?: {
     requireEditorRole,
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
+      const { project, weights, provider, model } = req.body || {};
+      if (!project || typeof project !== 'object' || !Array.isArray(weights) || weights.length === 0) {
+        return res.status(400).json({ success: false, error: 'Missing project or weights array.' });
+      }
+      const qaKey = req.tenantAuth
+        ? `${req.tenantAuth.companyId}:${req.tenantAuth.userId}:${String(project.id || 'default')}`
+        : null;
+      if (qaKey && qaInFlightKeys.has(qaKey)) {
+        res.setHeader('Retry-After', '5');
+        return res.status(429).json({
+          success: false,
+          code: 'AI_CONCURRENCY_LIMIT',
+          scope: 'qa_duplicate',
+          retryAfterSeconds: 5,
+          error: 'A Quality Assurance evaluation is already in progress for this course. Please wait for it to finish.',
+        });
+      }
+      if (qaKey) {
+        qaInFlightKeys.add(qaKey);
+      }
+      let released = false;
+      const releaseQa = () => {
+        if (released || !qaKey) return;
+        released = true;
+        qaInFlightKeys.delete(qaKey);
+      };
+      res.once('close', releaseQa);
+
       try {
-        const { project, weights, provider, model } = req.body || {};
-        if (!project || typeof project !== 'object' || !Array.isArray(weights) || weights.length === 0) {
-          return res.status(400).json({ success: false, error: 'Missing project or weights array.' });
-        }
         const report = await runWithAiTelemetry(req, 'qa.evaluate', () =>
           evaluateCourseQAWithAI({ project, weights, provider, model })
         );
         return res.json({ success: true, report });
       } catch (err: any) {
         return sendAiError(res, err, 'QA evaluation failed.');
+      } finally {
+        releaseQa();
       }
     }
   );

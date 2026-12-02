@@ -685,8 +685,8 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
             <button
               type="button"
               onClick={handleRunQA}
-              disabled={isRunning || totalWeight !== 100}
-              className="px-3 py-1 rounded bg-primary text-primary-contrast font-bold cursor-pointer"
+              disabled={isRunning || isRemediating || totalWeight !== 100}
+              className="px-3 py-1 rounded bg-primary text-primary-contrast font-bold cursor-pointer disabled:opacity-60"
             >
               Re-run QA Now
             </button>
@@ -713,9 +713,9 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           </div>
           <button
             type="button"
-            disabled={isRunning || totalWeight !== 100}
+            disabled={isRunning || isRemediating || totalWeight !== 100}
             onClick={handleRunQA}
-            className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent font-bold shrink-0 cursor-pointer"
+            className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent font-bold shrink-0 cursor-pointer disabled:opacity-60"
           >
             Re-run QA Now
           </button>

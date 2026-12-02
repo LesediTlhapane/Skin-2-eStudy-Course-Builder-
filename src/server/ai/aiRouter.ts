@@ -34,15 +34,18 @@ class AIRouter {
     const adapter = this.getAdapter(provider);
     const validModelIds = new Set(getRegisteredModels(provider).map(m => m.id));
     const requestedModel = request.model?.trim();
+    const resolvedPrimaryModel =
+      requestedModel && validModelIds.has(requestedModel)
+        ? requestedModel
+        : getDefaultModelForProvider(provider);
     const model = preferBackupModel
-      ? getBackupModelForProvider(provider)
-      : requestedModel && validModelIds.has(requestedModel)
-      ? requestedModel
-      : getDefaultModelForProvider(provider);
+      ? getBackupModelForProvider(provider, resolvedPrimaryModel)
+      : resolvedPrimaryModel;
 
     const response = await adapter.execute({
       ...request,
       preferBackupModel,
+      failedPrimaryModel: preferBackupModel ? resolvedPrimaryModel : request.failedPrimaryModel,
       provider,
       model,
     });
