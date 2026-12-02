@@ -809,6 +809,174 @@ export function runStructuralAndConsistencyAudit(project: CourseProject): Struct
     }
   }
 
+  // 10b. Section 1.4 Methodology Completeness Advisories (Non-Blocking & Non-Duplicative)
+  if (currModules.length > 0 || genModules.length > 0) {
+    const tfv = project.brief.templateFieldValues || {};
+
+    // Methodology Stage 1: Workplace Need
+    if (!project.brief.workplaceProblem?.trim() && !tfv.problemStatement?.trim()) {
+      warnings.push({
+        id: 'warn-missing-workplace-need',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Workplace Need Definition (Methodology Stage 1)',
+        description:
+          'No Workplace Problem / Development Need is documented in Stage 1 to anchor why the training is needed.',
+        stage: 1,
+        affectedSection: 'Stage 1 · Workplace Problem / Development Need',
+        field: 'workplaceProblem',
+        recommendedFix:
+          'Document the specific workplace performance gap or operational risk in Stage 1.',
+      });
+    }
+
+    // Methodology Stage 2: Root-Cause Analysis (when Master v9.0 template is active)
+    if (project.templateId === 'tpl-estudy-master-v9' && !tfv.rootCauses?.trim()) {
+      warnings.push({
+        id: 'warn-missing-root-cause-analysis',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Problem & Root-Cause Analysis (Methodology Stage 2)',
+        description:
+          'Template field 1.2 Root Causes of the Problem is empty; investigating underlying causes prevents symptom-only training.',
+        stage: 1,
+        affectedSection: 'Stage 1 · Root Causes',
+        field: 'rootCauses',
+        recommendedFix:
+          'Complete field 1.2 Root Causes of the Problem in Stage 1 (or record verified process/skill drivers).',
+      });
+    }
+
+    // Methodology Stage 4: Target Audience Readiness & AI Familiarity
+    if (!project.brief.prerequisites?.trim() && !tfv.digitalReadinessLevel?.trim()) {
+      warnings.push({
+        id: 'warn-missing-audience-readiness',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Target Audience Readiness & Prerequisites (Methodology Stage 4)',
+        description:
+          'Existing Knowledge & Prerequisites is blank; documenting learner baseline readiness prevents pitching content too high or too low.',
+        stage: 1,
+        affectedSection: 'Stage 1 · Prerequisites & Learner Readiness',
+        field: 'prerequisites',
+        recommendedFix:
+          'Specify prior knowledge, digital readiness, or "No prior prerequisites required" in Stage 1.',
+      });
+    }
+
+    if (
+      project.brief.aiIntegrationMode !== 'none' &&
+      !project.brief.aiIntegrationRequirements?.trim() &&
+      !tfv.aiFamiliarityLevel?.trim() &&
+      !tfv.digitalReadinessLevel?.trim()
+    ) {
+      warnings.push({
+        id: 'warn-missing-ai-readiness',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Audience AI & Digital Readiness Baseline (Methodology Stage 4)',
+        description: `AI integration is enabled (${project.brief.aiIntegrationMode}), but assumed AI familiarity and AI requirements have not been specified.`,
+        stage: 1,
+        affectedSection: 'Stage 1 · AI Integration & Readiness',
+        field: 'aiIntegrationRequirements',
+        recommendedFix:
+          'Specify learner AI familiarity level, approved workflow scope, and AI governance requirements in Stage 1.',
+      });
+    }
+
+    // Methodology Stage 8: Knowledge Checks & Pre-Course Diagnostics
+    if (
+      genModules.length > 0 &&
+      genModules.every(gm => (gm.knowledgeChecks?.length || 0) === 0)
+    ) {
+      warnings.push({
+        id: 'warn-missing-knowledge-checks',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Module Formative Knowledge Checks (Methodology Stage 8)',
+        description:
+          'None of the generated Stage 5 modules include learner Knowledge Checks to confirm understanding before summative assessment.',
+        stage: 5,
+        affectedSection: 'Stage 5 · Module Knowledge Checks',
+        recommendedFix:
+          'Add or generate formative Knowledge Check questions with answer rationales in Stage 5.',
+      });
+    }
+
+    const hasPreCourseDiagnostics = Boolean(tfv.preCourseDiagnosticQuestions?.trim());
+    const hasFormativeDiagnosticItem = items.some(
+      it => it.classification === 'formative' || /\bdiagnostic\b/i.test(`${it.title} ${it.objective}`)
+    );
+    if (!hasPreCourseDiagnostics && !hasFormativeDiagnosticItem) {
+      warnings.push({
+        id: 'warn-missing-diagnostics',
+        severity: 'warning',
+        prioritySeverity: 'low',
+        verificationOrigin: 'automated',
+        rule: 'Pre-Course Diagnostics & Readiness Check (Methodology Stage 8)',
+        description:
+          'No pre-course diagnostic questions or formative diagnostic assessment item was found to baseline learner readiness prior to summative grading.',
+        stage: 4,
+        affectedSection: 'Stage 1 Diagnostics / Stage 4 Formative Checks',
+        recommendedFix:
+          'Add pre-course diagnostic questions (Template 3.8) or include a formative diagnostic item in Stage 4.',
+      });
+    }
+
+    // Methodology Stage 12: LMS-Ready Package Metadata
+    const missingLmsBriefFields: string[] = [];
+    const codeVal = (project.brief.code || '').trim();
+    if (!codeVal || /^(code\s*tbc|tbc)$/i.test(codeVal)) {
+      missingLmsBriefFields.push('Course Code / ID');
+    }
+    if (!project.brief.language?.trim()) {
+      missingLmsBriefFields.push('Delivery Language');
+    }
+    if (!project.brief.estimatedDuration?.trim()) {
+      missingLmsBriefFields.push('Estimated Duration');
+    }
+
+    const missingLessonDurations =
+      currModules.some(m => (m.lessons || []).some(l => !l.durationMinutes || l.durationMinutes <= 0)) ||
+      genModules.some(m => (m.lessons || []).some(l => !l.durationMinutes || l.durationMinutes <= 0));
+    const missingModuleObjectives = genModules.some(
+      m => (m.learningObjectives?.length || 0) === 0
+    );
+
+    if (missingLmsBriefFields.length > 0 || missingLessonDurations || missingModuleObjectives) {
+      const details: string[] = [];
+      if (missingLmsBriefFields.length > 0) {
+        details.push(`missing ${missingLmsBriefFields.join(', ')}`);
+      }
+      if (missingLessonDurations) {
+        details.push('lesson durationMinutes must be > 0');
+      }
+      if (missingModuleObjectives) {
+        details.push('module learningObjectives missing');
+      }
+      warnings.push({
+        id: 'warn-lms-output-readiness',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'LMS-Ready Package Metadata (Methodology Stage 12)',
+        description: `LMS/SCORM export packaging metadata is incomplete (${details.join('; ')}).`,
+        stage: missingLmsBriefFields.length > 0 ? 1 : 5,
+        affectedSection:
+          missingLmsBriefFields.length > 0
+            ? 'Stage 1 · LMS Manifest Metadata'
+            : 'Stage 5 · Module Structure & Timings',
+        recommendedFix:
+          'Ensure Course Code/ID, Delivery Language, Estimated Duration, module objectives, and positive lesson timings are set before SCORM/LMS export.',
+      });
+    }
+  }
+
   // 11. Informational Feedback
   informationalFeedback.push({
     id: 'info-metrics',

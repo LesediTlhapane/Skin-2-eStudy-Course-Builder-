@@ -237,11 +237,32 @@ export async function evaluateCourseQAWithAI(params: {
       title: params.project?.brief?.title || '',
       code: params.project?.brief?.code || '',
       domain: params.project?.brief?.industryDomain || '',
+      purpose: String(params.project?.brief?.purpose || '').slice(0, 350),
+      workplaceProblem: String(
+        params.project?.brief?.workplaceProblem ||
+          params.project?.brief?.templateFieldValues?.problemStatement ||
+          ''
+      ).slice(0, 400),
+      rootCauses: String(
+        params.project?.brief?.templateFieldValues?.rootCauses || ''
+      ).slice(0, 300),
       audience: params.project?.brief?.targetAudience || '',
       jobRoles: params.project?.brief?.targetJobRoles || '',
       level: params.project?.brief?.experienceLevel || '',
+      prerequisites: String(params.project?.brief?.prerequisites || '').slice(0, 250),
+      digitalReadiness: String(
+        params.project?.brief?.templateFieldValues?.digitalReadinessLevel ||
+          params.project?.brief?.templateFieldValues?.aiFamiliarityLevel ||
+          ''
+      ).slice(0, 200),
       duration: params.project?.brief?.estimatedDuration || '',
+      language: params.project?.brief?.language || '',
+      learningRequirements: String(params.project?.brief?.learningRequirements || '').slice(0, 250),
       aiMode: params.project?.brief?.aiIntegrationMode || 'optional',
+      aiRequirements: String(params.project?.brief?.aiIntegrationRequirements || '').slice(0, 250),
+      hasPreCourseDiagnostics: Boolean(
+        params.project?.brief?.templateFieldValues?.preCourseDiagnosticQuestions?.trim()
+      ),
       saComplianceEnabled: Boolean(params.project?.brief?.saCompliance?.enabled),
       nqfLevel: params.project?.brief?.saCompliance?.nqfLevel || 'Unspecified',
       unresolvedComplianceRequirements: getUnresolvedComplianceRequirements(params.project).map(
@@ -351,8 +372,8 @@ export async function evaluateCourseQAWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     temperature: 0.15,
-    maxTokens: 3400,
-    timeoutMs: 42000,
+    maxTokens: 2800,
+    timeoutMs: 40000,
     systemInstruction: `You are an independent Principal Quality Assurance Auditor for eStudy South Africa.
 Evaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.
 CRITICAL RULES:
@@ -752,8 +773,8 @@ export async function remediateCourseQualityWithAI(params: {
       model: params.model,
       responseFormat: 'json',
       temperature: 0.15,
-      maxTokens: 5500,
-      timeoutMs: 45000,
+      maxTokens: 3400,
+      timeoutMs: 40000,
       systemInstruction: `You are performing a surgical Quality & Compliance Remediation on Module ${mod.moduleNumber} of "${nextProject.brief.title}".
 PRESERVATION RULES:
 - DO NOT remove, rename, or replace lessons, case studies, or scenarios. Retain all valid content.
@@ -778,10 +799,10 @@ ${JSON.stringify({
   lessons: (mod.lessons || []).map(l => ({
     id: l.id,
     title: l.title,
-    explanation: l.explanation,
-    practicalApplication: l.practicalApplication,
-    guidedActivity: l.guidedActivity,
-    workedExamples: l.workedExamples,
+    explanation: String(l.explanation || '').slice(0, 1600),
+    practicalApplication: String(l.practicalApplication || '').slice(0, 450),
+    guidedActivity: String(l.guidedActivity || '').slice(0, 450),
+    workedExamples: (l.workedExamples || []).slice(0, 2).map(w => String(w || '').slice(0, 400)),
   })),
   workplaceCaseStudies: (mod.workplaceCaseStudies || []).map(c => ({
     id: c.id,

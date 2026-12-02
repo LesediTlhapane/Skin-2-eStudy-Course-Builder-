@@ -572,6 +572,94 @@ export function buildMasterV9TemplateDocxDocument(
     '[INSERT: TARGET READING LEVEL]'
   );
 
+  // Resolve Section 3.3-9 fields when prefillProject is supplied (retaining placeholders when empty)
+  const aiEraRelVal = resolveField(prefillProject, 'aiEraRelevance', '[INSERT: AI-ERA RELEVANCE]');
+  const jobPerfImpactVal = resolveField(prefillProject, 'jobPerformanceImpact', '[INSERT: PERFORMANCE LINK]');
+  const benefitsRowsResolved: Array<Array<{ text: string; isPlaceholder?: boolean }>> = (() => {
+    const rawBenefits = prefillProject?.brief?.templateFieldValues?.benefitsSummary?.trim();
+    if (!rawBenefits) {
+      return [
+        [
+          { text: '[INSERT: ORGANISATIONAL BENEFIT 1]', isPlaceholder: true },
+          { text: '[INSERT: EMPLOYEE BENEFIT 1]', isPlaceholder: true },
+          { text: '[INSERT: RISK REDUCTION OUTCOME 1]', isPlaceholder: true },
+        ],
+        [
+          { text: '[INSERT: ORGANISATIONAL BENEFIT 2]', isPlaceholder: true },
+          { text: '[INSERT: EMPLOYEE BENEFIT 2]', isPlaceholder: true },
+          { text: '[INSERT: RISK REDUCTION OUTCOME 2]', isPlaceholder: true },
+        ],
+      ];
+    }
+    const lines = rawBenefits.split('\n').map(l => l.trim()).filter(Boolean);
+    const parsedRows = lines.map(line => {
+      const org = line.match(/Organisational:\s*([^|]+)/i)?.[1]?.trim() || line;
+      const emp = line.match(/Employee:\s*([^|]+)/i)?.[1]?.trim() || 'Improved workplace capability';
+      const risk = line.match(/Risk Reduction:\s*([^|]+)/i)?.[1]?.trim() || 'Reduced operational error risk';
+      return [
+        { text: org, isPlaceholder: false },
+        { text: emp, isPlaceholder: false },
+        { text: risk, isPlaceholder: false },
+      ];
+    });
+    return parsedRows.length > 0 ? parsedRows : [
+      [
+        { text: rawBenefits, isPlaceholder: false },
+        { text: rawBenefits, isPlaceholder: false },
+        { text: rawBenefits, isPlaceholder: false },
+      ],
+    ];
+  })();
+
+  const courseDescScopeVal = resolveField(prefillProject, 'courseScopeDescription', '[INSERT: SCOPE]');
+  const keyCompVal = resolveField(prefillProject, 'keyCompetenciesDeveloped', '[INSERT: KEY COMPETENCIES]');
+  const realAppVal = resolveField(prefillProject, 'realWorkplaceApplication', '[INSERT: REAL WORLD APPLICATION]');
+  const aiSkillsVal = resolveField(prefillProject, 'aiSpecificSkillsBuilt', '[INSERT: AI SKILLS DEVELOPED]');
+
+  const prereqExpVal = resolveField(prefillProject, 'prerequisiteExperience', '[INSERT: PREREQUISITE EXPERIENCE]');
+  const prereqToolsVal = resolveField(prefillProject, 'prerequisiteToolsSystems', '[INSERT: TOOLS / SYSTEMS]');
+  const digitalLitVal = resolveField(prefillProject, 'digitalLiteracyMinimum', '[INSERT: DIGITAL LITERACY LEVEL]');
+
+  const pedApproachVal = resolveField(prefillProject, 'pedagogicalApproach', '');
+  const scenariosNotesVal = resolveField(prefillProject, 'workplaceScenariosNotes', '');
+  const aiEnhancedActVal = resolveField(prefillProject, 'aiEnhancedActivities', '');
+  const privacyGovVal = resolveField(prefillProject, 'privacyGovernanceNotes', '');
+  const aiRespUseVal = resolveField(prefillProject, 'aiResponsibleUseNotes', '');
+  const qualUnitVal = resolveField(prefillProject, 'qualificationUnitStandard', '[INSERT: QUALIFICATION / PROGRAMME / UNIT STANDARD]');
+  const reqStructureVal = resolveField(
+    prefillProject,
+    'requiredLearningStructure',
+    '[INSERT: REQUIRED STRUCTURE — e.g. Knowledge Modules, Practical Skill Modules and Work Experience Modules]'
+  );
+  const assessReqNotesVal = resolveField(
+    prefillProject,
+    'assessmentRequirementsNotes',
+    '[INSERT: INTERNAL / EXTERNAL / SUMMATIVE / PRACTICAL / WORKPLACE ASSESSMENT REQUIREMENTS]'
+  );
+  const customNotesVal = resolveField(prefillProject, 'customisationPlanningNotes', '');
+
+  const genMod1 = prefillProject?.content?.modules?.find(m => m.moduleNumber === 1);
+  const genMod2 = prefillProject?.content?.modules?.find(m => m.moduleNumber === 2);
+  const genMod3 = prefillProject?.content?.modules?.find(m => m.moduleNumber === 3);
+
+  const practicalAssItem = prefillProject?.assessments?.items?.find(
+    it => it.type === 'practical_task' || /practical/i.test(it.title)
+  );
+  const finalAssItem = prefillProject?.assessments?.items?.find(
+    it => /final/i.test(it.title) || (it.classification === 'summative' && it.assessmentDomain === 'knowledge')
+  );
+  const practicalWeightVal = practicalAssItem
+    ? { text: `${practicalAssItem.weightingPercent}%`, isFilled: true }
+    : prefillProject?.assessments?.practicalWeightPercent
+      ? { text: `${prefillProject.assessments.practicalWeightPercent}%`, isFilled: Boolean(prefillProject.assessments.items?.length) }
+      : { text: '[INSERT: WEIGHTING]', isFilled: false };
+  const finalWeightVal = prefillProject?.assessments?.items?.length
+    ? {
+        text: `${finalAssItem ? `${finalAssItem.weightingPercent}% weighting · ` : ''}Pass mark: ${prefillProject.assessments.passRequirementPercent || 70}%`,
+        isFilled: true,
+      }
+    : { text: '[INSERT: PASS MARK %]', isFilled: false };
+
   const existingModules = prefillProject?.curriculum?.modules || [];
   const moduleTableRows: Array<Array<{ text: string; isPlaceholder?: boolean; bold?: boolean }>> = [];
   for (let i = 0; i < Math.max(5, existingModules.length); i++) {
@@ -977,8 +1065,8 @@ export function buildMasterV9TemplateDocxDocument(
 
     ...subHeading('3.3 About the Course'),
     ...promptWithInsert('What the course covers:', scopeVal.text, scopeVal.isFilled),
-    ...promptWithInsert("Why it is important in today's AI-enabled workplace:", '[INSERT: AI-ERA RELEVANCE]', false),
-    ...promptWithInsert('How it improves job performance:', '[INSERT: PERFORMANCE LINK]', false),
+    ...promptWithInsert("Why it is important in today's AI-enabled workplace:", aiEraRelVal.text, aiEraRelVal.isFilled),
+    ...promptWithInsert('How it improves job performance:', jobPerfImpactVal.text, jobPerfImpactVal.isFilled),
 
     ...subHeading('3.4 Benefits of the Course'),
     makeStyledDataTable({
@@ -987,25 +1075,14 @@ export function buildMasterV9TemplateDocxDocument(
         { label: 'Employee Benefits', width: 33 },
         { label: 'Risk Reduction', width: 34 },
       ],
-      rows: [
-        [
-          { text: '[INSERT: ORGANISATIONAL BENEFIT 1]', isPlaceholder: true },
-          { text: '[INSERT: EMPLOYEE BENEFIT 1]', isPlaceholder: true },
-          { text: '[INSERT: RISK REDUCTION OUTCOME 1]', isPlaceholder: true },
-        ],
-        [
-          { text: '[INSERT: ORGANISATIONAL BENEFIT 2]', isPlaceholder: true },
-          { text: '[INSERT: EMPLOYEE BENEFIT 2]', isPlaceholder: true },
-          { text: '[INSERT: RISK REDUCTION OUTCOME 2]', isPlaceholder: true },
-        ],
-      ],
+      rows: benefitsRowsResolved,
     }),
 
     ...subHeading('3.5 Course Description'),
-    ...promptWithInsert('Scope of learning:', '[INSERT: SCOPE]', false),
-    ...promptWithInsert('Key competencies developed:', '[INSERT: KEY COMPETENCIES]', false),
-    ...promptWithInsert('Real workplace application:', '[INSERT: REAL WORLD APPLICATION]', false),
-    ...promptWithInsert('AI-specific skills built in this course:', '[INSERT: AI SKILLS DEVELOPED]', false),
+    ...promptWithInsert('Scope of learning:', courseDescScopeVal.text, courseDescScopeVal.isFilled),
+    ...promptWithInsert('Key competencies developed:', keyCompVal.text, keyCompVal.isFilled),
+    ...promptWithInsert('Real workplace application:', realAppVal.text, realAppVal.isFilled),
+    ...promptWithInsert('AI-specific skills built in this course:', aiSkillsVal.text, aiSkillsVal.isFilled),
 
     ...subHeading('3.6 Target Audience'),
     ...promptWithInsert('Job roles:', rolesVal.text, rolesVal.isFilled),
@@ -1027,9 +1104,9 @@ export function buildMasterV9TemplateDocxDocument(
 
     ...subHeading('3.7 Prerequisites'),
     ...promptWithInsert('Required knowledge:', prereqVal.text, prereqVal.isFilled),
-    ...promptWithInsert('Required experience:', '[INSERT: PREREQUISITE EXPERIENCE]', false),
-    ...promptWithInsert('Tool / system familiarity:', '[INSERT: TOOLS / SYSTEMS]', false),
-    ...promptWithInsert('Digital literacy minimum:', '[INSERT: DIGITAL LITERACY LEVEL]', false),
+    ...promptWithInsert('Required experience:', prereqExpVal.text, prereqExpVal.isFilled),
+    ...promptWithInsert('Tool / system familiarity:', prereqToolsVal.text, prereqToolsVal.isFilled),
+    ...promptWithInsert('Digital literacy minimum:', digitalLitVal.text, digitalLitVal.isFilled),
 
     ...subHeading('3.8 Pre-Course Diagnostic Questions'),
     bodyPara(
@@ -1055,16 +1132,34 @@ export function buildMasterV9TemplateDocxDocument(
     bodyPara('Build foundational awareness before practical application. This module sets the cognitive and contextual baseline.'),
 
     subHeadingNoRule('4.1.1 Core Content Requirements'),
-    ...promptWithInsert('Definition of the problem area:', '[INSERT: DEFINITION]', false),
-    ...promptWithInsert('Workplace context:', '[INSERT: WORKPLACE CONTEXT]', false),
-    ...promptWithInsert('Core concepts and terminology:', '[INSERT: KEY TERMS / CONCEPTS]', false),
+    ...promptWithInsert(
+      'Definition of the problem area:',
+      genMod1?.introduction || existingModules[0]?.purpose || '[INSERT: DEFINITION]',
+      Boolean(genMod1?.introduction || existingModules[0]?.purpose)
+    ),
+    ...promptWithInsert(
+      'Workplace context:',
+      genMod1?.lessons?.[0]?.practicalApplication || '[INSERT: WORKPLACE CONTEXT]',
+      Boolean(genMod1?.lessons?.[0]?.practicalApplication)
+    ),
+    ...promptWithInsert(
+      'Core concepts and terminology:',
+      genMod1?.lessons?.[0]?.keyTerminology?.length
+        ? genMod1.lessons[0].keyTerminology.map(k => `${k.term}: ${k.definition}`).join('\n')
+        : '[INSERT: KEY TERMS / CONCEPTS]',
+      Boolean(genMod1?.lessons?.[0]?.keyTerminology?.length)
+    ),
     ...promptWithInsert('Causes and contributing factors:', '[INSERT: CAUSES]', false),
     ...promptWithInsert('Early warning signs or indicators:', '[INSERT: WARNING SIGNS]', false),
     ...promptWithInsert('Organisational impact:', '[INSERT: IMPACT STATEMENT]', false),
 
     subHeadingNoRule('4.1.2 AI Literacy Foundation (NEW)'),
     bodyPara('For AI-integrated courses, Module 1 must also include:'),
-    ...promptWithInsert('What AI is and is not (demystification):', '[INSERT: AI DEMYSTIFICATION CONTENT]', false),
+    ...promptWithInsert(
+      'What AI is and is not (demystification):',
+      genMod1?.lessons?.[1]?.explanation || '[INSERT: AI DEMYSTIFICATION CONTENT]',
+      Boolean(genMod1?.lessons?.[1]?.explanation)
+    ),
     ...promptWithInsert('How AI is used in this specific domain:', '[INSERT: AI IN THIS DOMAIN]', false),
     ...promptWithInsert('Key AI tools relevant to this course:', '[INSERT: AI TOOLS OVERVIEW]', false),
     ...promptWithInsert('Responsible and ethical AI use principles:', '[INSERT: RESPONSIBLE AI PRINCIPLES]', false),
@@ -1085,8 +1180,18 @@ export function buildMasterV9TemplateDocxDocument(
     bodyPara('Convert knowledge into workplace action. All content must be scenario-based and immediately applicable.'),
 
     subHeadingNoRule('4.2.1 Tools, Techniques & Procedures'),
-    ...promptWithInsert('Tools and techniques relevant to this role:', '[INSERT: TOOLS & TECHNIQUES]', false),
-    ...promptWithInsert('Step-by-step workplace procedures:', '[INSERT: PROCEDURE STEPS]', false),
+    ...promptWithInsert(
+      'Tools and techniques relevant to this role:',
+      pedApproachVal.isFilled
+        ? pedApproachVal.text
+        : genMod2?.lessons?.[0]?.explanation || '[INSERT: TOOLS & TECHNIQUES]',
+      Boolean(pedApproachVal.isFilled || genMod2?.lessons?.[0]?.explanation)
+    ),
+    ...promptWithInsert(
+      'Step-by-step workplace procedures:',
+      genMod2?.lessons?.[0]?.practicalApplication || '[INSERT: PROCEDURE STEPS]',
+      Boolean(genMod2?.lessons?.[0]?.practicalApplication)
+    ),
     ...promptWithInsert('Role responsibilities (manager vs employee):', '[INSERT: ROLE RESPONSIBILITIES]', false),
     ...promptWithInsert('Communication approaches:', '[INSERT: COMMUNICATION APPROACH]', false),
     ...promptWithInsert('Support mechanisms available:', '[INSERT: SUPPORT MECHANISMS]', false),
@@ -1094,9 +1199,19 @@ export function buildMasterV9TemplateDocxDocument(
     subHeadingNoRule('4.2.2 Workplace Scenarios (Minimum 3–5 Required)'),
     bodyPara('Each scenario must include a situation, challenge, decision point, and debrief.'),
     insertBox(
-      '[INSERT: SCENARIO 1 TITLE] [INSERT: SCENARIO 2 TITLE] [INSERT: SCENARIO 3 TITLE]\n[INSERT: SCENARIO 4 TITLE (recommended)] [INSERT: SCENARIO 5 TITLE (recommended)]',
+      genMod2?.scenarios?.filter(s => s.contextType !== 'AI Application').length
+        ? genMod2!.scenarios
+            .filter(s => s.contextType !== 'AI Application')
+            .map((s, idx) => `Scenario ${idx + 1}: ${s.title} — ${s.situation}`)
+            .join('\n')
+        : scenariosNotesVal.isFilled
+          ? scenariosNotesVal.text
+          : '[INSERT: SCENARIO 1 TITLE] [INSERT: SCENARIO 2 TITLE] [INSERT: SCENARIO 3 TITLE]\n[INSERT: SCENARIO 4 TITLE (recommended)] [INSERT: SCENARIO 5 TITLE (recommended)]',
       undefined,
-      false
+      Boolean(
+        genMod2?.scenarios?.filter(s => s.contextType !== 'AI Application').length ||
+          scenariosNotesVal.isFilled
+      )
     ),
 
     subHeadingNoRule('4.2.3 AI Application Scenarios (NEW)'),
@@ -1115,16 +1230,25 @@ export function buildMasterV9TemplateDocxDocument(
     }),
     spacer(60),
     insertBox(
-      '[INSERT: AI SCENARIO 1 — AI tool in action, decision required] [INSERT: AI SCENARIO 2 — AI output evaluation, critical thinking required]',
+      genMod2?.scenarios?.filter(s => s.contextType === 'AI Application').length
+        ? genMod2!.scenarios
+            .filter(s => s.contextType === 'AI Application')
+            .map((s, idx) => `AI Scenario ${idx + 1}: ${s.title} — ${s.situation}`)
+            .join('\n')
+        : '[INSERT: AI SCENARIO 1 — AI tool in action, decision required] [INSERT: AI SCENARIO 2 — AI output evaluation, critical thinking required]',
       undefined,
-      false
+      Boolean(genMod2?.scenarios?.filter(s => s.contextType === 'AI Application').length)
     ),
 
     ...moduleTitleHeading('MODULE 3: IMPLEMENTATION & WORKPLACE INTEGRATION'),
     bodyPara('Ensure learners can translate training into sustained workplace behaviour and organisational change.'),
 
     subHeadingNoRule('4.3.1 Implementation Requirements'),
-    ...promptWithInsert('Implementation strategies:', '[INSERT: IMPLEMENTATION STRATEGY]', false),
+    ...promptWithInsert(
+      'Implementation strategies:',
+      genMod3?.lessons?.[0]?.explanation || existingModules[2]?.purpose || '[INSERT: IMPLEMENTATION STRATEGY]',
+      Boolean(genMod3?.lessons?.[0]?.explanation || existingModules[2]?.purpose)
+    ),
     ...promptWithInsert('Workplace rollout methods:', '[INSERT: ROLLOUT METHOD]', false),
     ...promptWithInsert('Monitoring and evaluation approach:', '[INSERT: M&E APPROACH]', false),
     ...promptWithInsert('Continuous improvement practices:', '[INSERT: IMPROVEMENT CYCLE]', false),
@@ -1132,14 +1256,18 @@ export function buildMasterV9TemplateDocxDocument(
     subHeadingNoRule('4.3.2 Mandatory Deliverables'),
     bodyPara('Module 3 must include all of the following:'),
     insertBox(
-      '[INSERT: IMPLEMENTATION CHECKLIST TITLE]  ← e.g. AI Financial Literacy 30-Day Action Plan\n[INSERT: CAMPAIGN / ROLLOUT FRAMEWORK TITLE] [INSERT: RISK & COMPLIANCE SECTION TITLE]',
+      genMod3?.summary || '[INSERT: IMPLEMENTATION CHECKLIST TITLE]  ← e.g. AI Financial Literacy 30-Day Action Plan\n[INSERT: CAMPAIGN / ROLLOUT FRAMEWORK TITLE] [INSERT: RISK & COMPLIANCE SECTION TITLE]',
       undefined,
-      false
+      Boolean(genMod3?.summary)
     ),
 
     subHeadingNoRule('4.3.3 AI Governance & Continuous Learning (NEW)'),
     bodyPara('Because AI evolves rapidly, Module 3 must address:'),
-    ...promptWithInsert('How learners stay current with AI developments in this domain:', '[INSERT: CONTINUOUS AI LEARNING APPROACH]', false),
+    ...promptWithInsert(
+      'How learners stay current with AI developments in this domain:',
+      genMod3?.lessons?.[1]?.explanation || '[INSERT: CONTINUOUS AI LEARNING APPROACH]',
+      Boolean(genMod3?.lessons?.[1]?.explanation)
+    ),
     ...promptWithInsert('Organisational AI policy or governance framework:', '[INSERT: AI GOVERNANCE FRAMEWORK]', false),
     ...promptWithInsert('Feedback loop — how AI tool performance is reviewed:', '[INSERT: AI FEEDBACK / REVIEW MECHANISM]', false),
 
@@ -1158,7 +1286,11 @@ export function buildMasterV9TemplateDocxDocument(
 
     ...subHeading('5.2 AI-Enhanced Learning Design (NEW)'),
     bodyPara('For AI-integrated courses, also include:'),
-    ...promptWithInsert('Interactive AI tool demonstrations or simulations:', '[INSERT: AI DEMO / SIMULATION DESCRIPTION]', false),
+    ...promptWithInsert(
+      'Interactive AI tool demonstrations or simulations:',
+      aiEnhancedActVal.isFilled ? aiEnhancedActVal.text : '[INSERT: AI DEMO / SIMULATION DESCRIPTION]',
+      aiEnhancedActVal.isFilled
+    ),
     ...promptWithInsert('Prompt engineering exercises (if applicable):', '[INSERT: PROMPT EXERCISE DESCRIPTION]', false),
     ...promptWithInsert('AI output evaluation tasks — learners critique AI-generated content:', '[INSERT: AI EVALUATION TASK]', false),
     ...promptWithInsert('Human-AI collaboration activities:', '[INSERT: COLLABORATION ACTIVITY]', false),
@@ -1186,15 +1318,15 @@ export function buildMasterV9TemplateDocxDocument(
         ],
         [
           { text: 'Practical Application Task' },
-          { text: 'Workplace-based exercise' },
+          { text: practicalAssItem?.objective || 'Workplace-based exercise' },
           { text: 'After Module 2' },
-          { text: '[INSERT: WEIGHTING]', isPlaceholder: true },
+          { text: practicalWeightVal.text, isPlaceholder: !practicalWeightVal.isFilled },
         ],
         [
           { text: 'Final Assessment' },
-          { text: 'Summative — all modules' },
+          { text: finalAssItem?.objective || 'Summative — all modules' },
           { text: 'After Module 3' },
-          { text: '[INSERT: PASS MARK %]', isPlaceholder: true },
+          { text: finalWeightVal.text, isPlaceholder: !finalWeightVal.isFilled },
         ],
         [
           { text: 'Post-Course Reflection' },
@@ -1214,8 +1346,19 @@ export function buildMasterV9TemplateDocxDocument(
     ),
 
     ...subHeading('6.1 Core Ethics Requirements'),
-    ...promptWithInsert('Confidentiality requirements relevant to this domain:', '[INSERT: CONFIDENTIALITY REQUIREMENTS]', false),
-    ...promptWithInsert('Data privacy principles:', '[INSERT: DATA PRIVACY FRAMEWORK]', false, '← e.g. POPIA, GDPR'),
+    ...promptWithInsert(
+      'Confidentiality requirements relevant to this domain:',
+      privacyGovVal.isFilled ? privacyGovVal.text : '[INSERT: CONFIDENTIALITY REQUIREMENTS]',
+      privacyGovVal.isFilled
+    ),
+    ...promptWithInsert(
+      'Data privacy principles:',
+      b?.saCompliance?.popiaRelevant
+        ? 'POPIA (Protection of Personal Information Act) principles embedded.'
+        : '[INSERT: DATA PRIVACY FRAMEWORK]',
+      Boolean(b?.saCompliance?.popiaRelevant),
+      '← e.g. POPIA, GDPR'
+    ),
     ...promptWithInsert('Ethical workplace behaviour standards:', '[INSERT: ETHICS STANDARDS]', false),
     ...promptWithInsert('Psychological safety considerations:', '[INSERT: PSYCHOLOGICAL SAFETY NOTES]', false),
     ...promptWithInsert('Responsible decision-making principles:', '[INSERT: DECISION-MAKING FRAMEWORK]', false),
@@ -1223,15 +1366,19 @@ export function buildMasterV9TemplateDocxDocument(
 
     ...subHeading('6.2 AI Ethics & Responsible AI (NEW — MANDATORY)'),
     bodyPara('For all AI-integrated courses, the following must be explicitly addressed:'),
-    ...promptWithInsert('Bias and fairness — how AI bias may affect outcomes in this domain:', '[INSERT: AI BIAS RISK]', false),
+    ...promptWithInsert(
+      'Bias and fairness — how AI bias may affect outcomes in this domain:',
+      aiRespUseVal.isFilled ? aiRespUseVal.text : '[INSERT: AI BIAS RISK]',
+      aiRespUseVal.isFilled
+    ),
     ...promptWithInsert('Transparency — when and how to disclose AI use:', '[INSERT: AI DISCLOSURE REQUIREMENT]', false),
     ...promptWithInsert('Human oversight — decisions that must never be fully delegated to AI:', '[INSERT: HUMAN OVERRIDE SCENARIOS]', false),
     ...promptWithInsert('Data sovereignty and consent — who owns the data AI processes:', '[INSERT: DATA SOVEREIGNTY CONTEXT]', false),
     ...promptWithInsert('AI and job displacement — honest framing for learners:', '[INSERT: AI WORKFORCE IMPACT NARRATIVE]', false),
     ...promptWithInsert(
       'Applicable AI governance framework:',
-      '[INSERT: AI GOVERNANCE REFERENCE]',
-      false,
+      aiEthicsFwVal.text,
+      aiEthicsFwVal.isFilled,
       '← e.g. SA DCDT National AI Policy, UNESCO AI Ethics'
     ),
     calloutBox({
@@ -1292,7 +1439,7 @@ export function buildMasterV9TemplateDocxDocument(
       b?.saCompliance?.setaName?.trim() || '[INSERT: ACCREDITATION / STANDARDS BODY]',
       Boolean(b?.saCompliance?.setaName?.trim())
     ),
-    ...promptWithInsert('Qualification / Programme / Unit Standard:', '[INSERT: QUALIFICATION / PROGRAMME / UNIT STANDARD]', false),
+    ...promptWithInsert('Qualification / Programme / Unit Standard:', qualUnitVal.text, qualUnitVal.isFilled),
     ...promptWithInsert(
       'NQF Level:',
       b?.saCompliance?.nqfLevel?.trim() || '[INSERT: NQF LEVEL, IF APPLICABLE]',
@@ -1305,13 +1452,13 @@ export function buildMasterV9TemplateDocxDocument(
     ),
     ...promptWithInsert(
       'Required Learning Structure:',
-      '[INSERT: REQUIRED STRUCTURE — e.g. Knowledge Modules, Practical Skill Modules and Work Experience Modules]',
-      false
+      reqStructureVal.text,
+      reqStructureVal.isFilled
     ),
     ...promptWithInsert(
       'Assessment Requirements:',
-      '[INSERT: INTERNAL / EXTERNAL / SUMMATIVE / PRACTICAL / WORKPLACE ASSESSMENT REQUIREMENTS]',
-      false
+      assessReqNotesVal.text,
+      assessReqNotesVal.isFilled
     ),
     spacer(40),
     bodyPara('Mandatory:', { bold: true, after: 60 }),
@@ -1383,7 +1530,10 @@ export function buildMasterV9TemplateDocxDocument(
         [
           { text: '1. Problem Statement' },
           { text: 'Industry context, target group, operational impact' },
-          { text: '[INSERT: YOUR PLANNING NOTES]', isPlaceholder: true },
+          {
+            text: customNotesVal.isFilled ? customNotesVal.text : '[INSERT: YOUR PLANNING NOTES]',
+            isPlaceholder: !customNotesVal.isFilled,
+          },
         ],
         [
           { text: '2. Sources' },

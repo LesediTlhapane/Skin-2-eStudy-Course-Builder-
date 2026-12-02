@@ -15,13 +15,20 @@ import {
 } from 'docx';
 import type {
   AIProvider,
+  AssessmentPlan,
   CourseBrief,
   CourseProject,
   CourseTemplate,
   CurriculumModulePlan,
+  LearningContentPlan,
+  LearningOutcomesPlan,
+  SourceDocument,
+  WorkflowStage,
 } from '../types';
 import { createEmptyCourseProject } from '../data/benchmarks';
+import { computeFullAlignmentReport } from './alignmentHelpers';
 import { apiFetch, parseApiJson } from './apiClient';
+import { computeUpstreamStageSignatures } from './courseValidation';
 import {
   computeLogoFitDimensions,
   ensureContrastHex,
@@ -886,7 +893,182 @@ export interface UploadedFilledTemplateOutcome {
   mode: 'structured' | 'ai_assisted';
   parsedBrief: Partial<CourseBrief>;
   parsedFieldValues: Record<string, string>;
+  parsedSources: SourceDocument[];
   suggestedModules: CurriculumModulePlan[];
+  parsedOutcomes: Partial<LearningOutcomesPlan>;
+  parsedAssessments: Partial<AssessmentPlan>;
+  parsedContent: Partial<LearningContentPlan>;
+  populatedStages: WorkflowStage[];
+}
+
+export function buildCourseProjectFromParsedTemplate(params: {
+  data: any;
+  matchedTemplate: CourseTemplate;
+  fileName: string;
+}): UploadedFilledTemplateOutcome {
+  const { data, matchedTemplate, fileName } = params;
+  const project = createEmptyCourseProject({
+    templateId: matchedTemplate.id,
+    templateName: matchedTemplate.name,
+    creationMode: 'filled_template',
+  });
+
+  const parsedBrief: Partial<CourseBrief> = data?.brief || {};
+  const parsedFieldValues: Record<string, string> = data?.templateFieldValues || {};
+  const parsedSources: SourceDocument[] = Array.isArray(data?.sources) ? data.sources : [];
+  const suggestedModules: CurriculumModulePlan[] = Array.isArray(data?.suggestedModules)
+    ? data.suggestedModules
+    : [];
+  const parsedOutcomes: Partial<LearningOutcomesPlan> =
+    data?.outcomes && typeof data.outcomes === 'object' ? data.outcomes : {};
+  const parsedAssessments: Partial<AssessmentPlan> =
+    data?.assessments && typeof data.assessments === 'object' ? data.assessments : {};
+  const parsedContent: Partial<LearningContentPlan> =
+    data?.content && typeof data.content === 'object' ? data.content : {};
+  const populatedStages: WorkflowStage[] = Array.isArray(data?.populatedStages)
+    ? data.populatedStages
+    : [];
+
+  project.brief = {
+    ...project.brief,
+    ...parsedBrief,
+    saCompliance: {
+      ...project.brief.saCompliance,
+      ...(parsedBrief.saCompliance || {}),
+    },
+    templateFieldValues: {
+      ...project.brief.templateFieldValues,
+      ...parsedFieldValues,
+    },
+    fieldStatuses: {
+      ...project.brief.fieldStatuses,
+      ...(parsedBrief.fieldStatuses || {}),
+    },
+    fieldStatusNotes: {
+      ...(project.brief.fieldStatusNotes || {}),
+      ...(parsedBrief.fieldStatusNotes || {}),
+    },
+    aiIntegrationMode:
+      parsedBrief.aiIntegrationMode || matchedTemplate.defaultAiMode || project.brief.aiIntegrationMode,
+    metadataLocked: false,
+    approval: { approved: false },
+  };
+
+  if (parsedSources.length > 0) {
+    project.sources = parsedSources.map(s => ({
+      ...s,
+      verificationStatus: s.verificationStatus || 'NEEDS REVIEW',
+      relevantSections: Array.isArray(s.relevantSections) ? s.relevantSections : [],
+    }));
+  }
+
+  if (suggestedModules.length > 0) {
+    project.curriculum = {
+      ...project.curriculum,
+      rationale: `Imported ${suggestedModules.length}-module structure from ${fileName} (${matchedTemplate.name}).`,
+      modules: suggestedModules,
+      coverageChecks: suggestedModules.flatMap(mod =>
+        mod.topics.map((top, tIdx) => ({
+          id: `cov-${mod.id}-${tIdx + 1}`,
+          originalTopic: top.title,
+          status: 'mapped' as const,
+          mappedModuleId: mod.id,
+          mappedLocation: `Module ${mod.order}: ${mod.title}`,
+          notes: `Imported directly from uploaded Word template.`,
+        }))
+      ),
+      approval: { approved: false },
+    };
+  }
+
+  if (
+    (Array.isArray(parsedOutcomes.courseOutcomes) && parsedOutcomes.courseOutcomes.length > 0) ||
+    (Array.isArray(parsedOutcomes.moduleOutcomes) && parsedOutcomes.moduleOutcomes.length > 0)
+  ) {
+    project.outcomes = {
+      ...project.outcomes,
+      ...parsedOutcomes,
+      courseOutcomes: Array.isArray(parsedOutcomes.courseOutcomes)
+        ? parsedOutcomes.courseOutcomes
+        : [],
+      moduleOutcomes: Array.isArray(parsedOutcomes.moduleOutcomes)
+        ? parsedOutcomes.moduleOutcomes
+        : [],
+      approval: { approved: false },
+    };
+  }
+
+  const upstreamSigs = computeUpstreamStageSignatures(project);
+
+  if (
+    (Array.isArray(parsedAssessments.items) && parsedAssessments.items.length > 0) ||
+    Boolean(parsedAssessments.strategySummary)
+  ) {
+    project.assessments = {
+      ...project.assessments,
+      ...parsedAssessments,
+      thresholdsConfirmed: Boolean(parsedAssessments.thresholdsConfirmed),
+      items: Array.isArray(parsedAssessments.items) ? parsedAssessments.items : [],
+      upstreamOutcomesSignature: upstreamSigs.outcomesSignature,
+      alignmentFlags: Array.isArray(parsedAssessments.alignmentFlags)
+        ? parsedAssessments.alignmentFlags
+        : [],
+      approval: { approved: false },
+    };
+  } else {
+    project.assessments.thresholdsConfirmed = false;
+  }
+
+  if (
+    (Array.isArray(parsedContent.modules) && parsedContent.modules.length > 0) ||
+    Boolean(parsedContent.courseIntroduction)
+  ) {
+    project.content = {
+      ...project.content,
+      ...parsedContent,
+      upstreamCurriculumSignature: upstreamSigs.curriculumSignature,
+      upstreamOutcomesSignature: upstreamSigs.outcomesSignature,
+      modules: Array.isArray(parsedContent.modules) ? parsedContent.modules : [],
+      generationHistory: Array.isArray(parsedContent.generationHistory)
+        ? parsedContent.generationHistory
+        : [],
+      approval: { approved: false },
+    };
+  }
+
+  // Recompute live alignment matrix flags & score across imported stages 2-5
+  if (
+    project.outcomes.courseOutcomes.length > 0 ||
+    project.outcomes.moduleOutcomes.length > 0 ||
+    project.assessments.items.length > 0
+  ) {
+    const alignmentReport = computeFullAlignmentReport(project);
+    project.assessments.alignmentFlags = alignmentReport.flags;
+    project.assessments.alignmentScorePercent = alignmentReport.scorePercent;
+  }
+
+  if (
+    suggestedModules.length > 0 ||
+    project.assessments.items.length > 0 ||
+    project.content.modules.length > 0
+  ) {
+    project.lifecycleStatus = 'in_development';
+  }
+
+  return {
+    project,
+    matchedTemplate,
+    populatedFieldCount: Number(data?.populatedCount) || 0,
+    mode: data?.mode === 'ai_assisted' ? 'ai_assisted' : 'structured',
+    parsedBrief,
+    parsedFieldValues,
+    parsedSources,
+    suggestedModules,
+    parsedOutcomes,
+    parsedAssessments,
+    parsedContent,
+    populatedStages,
+  };
 }
 
 async function readFileAsPayload(file: File): Promise<{ rawText?: string; base64Data?: string }> {
@@ -944,51 +1126,9 @@ export async function uploadAndParseFilledTemplateFile(params: {
       )) ||
     hintTemplate;
 
-  const project = createEmptyCourseProject({
-    templateId: matchedTemplate.id,
-    templateName: matchedTemplate.name,
-    creationMode: 'filled_template',
-  });
-
-  const parsedBrief: Partial<CourseBrief> = data.brief || {};
-  const parsedFieldValues: Record<string, string> = data.templateFieldValues || {};
-  const suggestedModules: CurriculumModulePlan[] = Array.isArray(data.suggestedModules)
-    ? data.suggestedModules
-    : [];
-
-  project.brief = {
-    ...project.brief,
-    ...parsedBrief,
-    saCompliance: {
-      ...project.brief.saCompliance,
-      ...(parsedBrief.saCompliance || {}),
-    },
-    templateFieldValues: {
-      ...project.brief.templateFieldValues,
-      ...parsedFieldValues,
-    },
-    aiIntegrationMode:
-      parsedBrief.aiIntegrationMode || matchedTemplate.defaultAiMode || project.brief.aiIntegrationMode,
-    metadataLocked: false,
-    approval: { approved: false },
-  };
-
-  if (suggestedModules.length > 0) {
-    project.curriculum = {
-      ...project.curriculum,
-      rationale: `Starter ${suggestedModules.length}-module structure imported from ${params.file.name}.`,
-      modules: suggestedModules,
-      approval: { approved: false },
-    };
-  }
-
-  return {
-    project,
+  return buildCourseProjectFromParsedTemplate({
+    data,
     matchedTemplate,
-    populatedFieldCount: Number(data.populatedCount) || 0,
-    mode: data.mode === 'ai_assisted' ? 'ai_assisted' : 'structured',
-    parsedBrief,
-    parsedFieldValues,
-    suggestedModules,
-  };
+    fileName: params.file.name,
+  });
 }

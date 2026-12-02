@@ -165,7 +165,26 @@ export function normalizeProjectSchema(raw: any): CourseProject {
     curriculum: {
       ...base.curriculum,
       ...(raw?.curriculum || {}),
-      modules: Array.isArray(raw?.curriculum?.modules) ? raw.curriculum.modules : [],
+      modules: Array.isArray(raw?.curriculum?.modules)
+        ? raw.curriculum.modules.map((m: any) => ({
+            ...m,
+            objectives: Array.isArray(m?.objectives) ? m.objectives : [],
+            competencies: Array.isArray(m?.competencies) ? m.competencies : [],
+            topics: Array.isArray(m?.topics)
+              ? m.topics.map((t: any) => ({
+                  ...t,
+                  subtopics: Array.isArray(t?.subtopics) ? t.subtopics : [],
+                }))
+              : [],
+            lessons: Array.isArray(m?.lessons)
+              ? m.lessons.map((l: any) => ({
+                  ...l,
+                  keyTerms: Array.isArray(l?.keyTerms) ? l.keyTerms : [],
+                  outcomeIds: Array.isArray(l?.outcomeIds) ? l.outcomeIds : undefined,
+                }))
+              : [],
+          }))
+        : [],
       coverageChecks: Array.isArray(raw?.curriculum?.coverageChecks)
         ? raw.curriculum.coverageChecks
         : [],
@@ -228,7 +247,41 @@ export function normalizeProjectSchema(raw: any): CourseProject {
         typeof raw?.content?.upstreamOutcomesSignature === 'string'
           ? raw.content.upstreamOutcomesSignature
           : undefined,
-      modules: Array.isArray(raw?.content?.modules) ? raw.content.modules : [],
+      modules: Array.isArray(raw?.content?.modules)
+        ? raw.content.modules.map((mod: any) => ({
+            ...mod,
+            learningObjectives: Array.isArray(mod?.learningObjectives)
+              ? mod.learningObjectives
+              : [],
+            lessons: Array.isArray(mod?.lessons)
+              ? mod.lessons.map((les: any) => ({
+                  ...les,
+                  outcomeIds: Array.isArray(les?.outcomeIds) ? les.outcomeIds : undefined,
+                  keyTerminology: Array.isArray(les?.keyTerminology) ? les.keyTerminology : [],
+                  workedExamples: Array.isArray(les?.workedExamples) ? les.workedExamples : [],
+                  sourceClaims: Array.isArray(les?.sourceClaims) ? les.sourceClaims : [],
+                }))
+              : [],
+            workplaceCaseStudies: Array.isArray(mod?.workplaceCaseStudies)
+              ? mod.workplaceCaseStudies.map((cs: any) => ({
+                  ...cs,
+                  analysisQuestions: Array.isArray(cs?.analysisQuestions)
+                    ? cs.analysisQuestions
+                    : [],
+                }))
+              : [],
+            scenarios: Array.isArray(mod?.scenarios) ? mod.scenarios : [],
+            knowledgeChecks: Array.isArray(mod?.knowledgeChecks)
+              ? mod.knowledgeChecks.map((kc: any) => ({
+                  ...kc,
+                  options: Array.isArray(kc?.options) ? kc.options : [],
+                }))
+              : [],
+            furtherLearningResources: Array.isArray(mod?.furtherLearningResources)
+              ? mod.furtherLearningResources
+              : [],
+          }))
+        : [],
       generationHistory: Array.isArray(raw?.content?.generationHistory)
         ? raw.content.generationHistory
         : [],
@@ -906,8 +959,10 @@ export function useV2Store(options?: UseV2StoreOptions) {
   }, []);
 
   const createProject = useCallback(
-    (project: CourseProject) => {
-      const enriched: CourseProject = isCloudMode && companyId ? { ...project, companyId } : project;
+    async (project: CourseProject): Promise<boolean> => {
+      const normalized = normalizeProjectSchema(project);
+      const enriched: CourseProject =
+        isCloudMode && companyId ? { ...normalized, companyId } : normalized;
       if (isCloudMode && companyId) {
         unsavedNewCourseIdsRef.current.add(enriched.id);
         dirtyProjectIdsRef.current.add(enriched.id);
@@ -921,6 +976,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       setRouteState('workspace');
 
       if (isCloudMode && companyId) {
+        let createdOk = true;
         const createPromise = (async () => {
           beginSaving();
           const sentRevision = editRevisionRef.current.get(enriched.id) || 1;
@@ -947,6 +1003,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
             }
             setLastSavedAt(new Date().toISOString());
           } catch (err: any) {
+            createdOk = false;
             const msg =
               err?.message ||
               'Failed to save new course to cloud. Local recovery copy preserved.';
@@ -958,8 +1015,10 @@ export function useV2Store(options?: UseV2StoreOptions) {
           }
         })();
         pendingCreationPromisesRef.current.set(enriched.id, createPromise);
-        void createPromise;
+        await createPromise;
+        return createdOk;
       }
+      return true;
     },
     [isCloudMode, companyId, buildDraftForProject, beginSaving, endSaving]
   );

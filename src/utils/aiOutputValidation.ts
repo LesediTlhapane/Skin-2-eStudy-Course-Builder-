@@ -562,8 +562,8 @@ export function normalizeCourseIntroduction(
   project: CourseProject
 ): CourseIntroduction {
   const b = project.brief;
-  const mods = project.curriculum.modules || [];
-  const outcomes = project.outcomes.courseOutcomes || [];
+  const mods = project.curriculum?.modules || [];
+  const outcomes = project.outcomes?.courseOutcomes || [];
   const assessments = project.assessments;
 
   const fallbackWhy =
@@ -587,7 +587,7 @@ export function normalizeCourseIntroduction(
           .map(m => `Module ${m.order}: ${m.title}`)
           .join(' -> ')}.`
       : 'Structured sequentially from foundational concepts to workplace synthesis.';
-  const fallbackAssessment = `Assessment combines ${assessments.knowledgeWeightPercent}% knowledge checks and ${assessments.practicalWeightPercent}% practical workplace application (proposed pass threshold: ${assessments.passRequirementPercent}%, subject to stakeholder confirmation).`;
+  const fallbackAssessment = `Assessment combines ${assessments?.knowledgeWeightPercent ?? 50}% knowledge checks and ${assessments?.practicalWeightPercent ?? 50}% practical workplace application (proposed pass threshold: ${assessments?.passRequirementPercent ?? 70}%, subject to stakeholder confirmation).`;
 
   return {
     whyThisMatters: cleanStr(raw?.whyThisMatters, fallbackWhy),

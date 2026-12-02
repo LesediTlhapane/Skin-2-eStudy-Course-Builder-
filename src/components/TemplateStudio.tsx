@@ -41,7 +41,7 @@ interface TemplateStudioProps {
   onDuplicateTemplate: (templateId: string) => CourseTemplate | null;
   onDeleteTemplate: (templateId: string) => void;
   onUseTemplate: (templateId: string) => void;
-  onCreateCourseFromFilledDoc?: (project: CourseProject) => void;
+  onCreateCourseFromFilledDoc?: (project: CourseProject) => void | Promise<any>;
 }
 
 export const TemplateStudio: React.FC<TemplateStudioProps> = ({
@@ -222,12 +222,19 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
         provider: selectedProvider,
         model: selectedModel,
       });
-      if (outcome.populatedFieldCount === 0 && outcome.suggestedModules.length === 0) {
+      const hasParsedAssessments = (outcome.parsedAssessments?.items?.length || 0) > 0;
+      const hasParsedContent = (outcome.parsedContent?.modules?.length || 0) > 0;
+      if (
+        outcome.populatedFieldCount === 0 &&
+        outcome.suggestedModules.length === 0 &&
+        !hasParsedAssessments &&
+        !hasParsedContent
+      ) {
         throw new Error(
-          'No filled fields were detected in this Word document. Replace the placeholder text inside the right-hand cells before uploading.'
+          'No filled fields were detected in this Word document. Replace the placeholder text before uploading.'
         );
       }
-      onCreateCourseFromFilledDoc(outcome.project);
+      await Promise.resolve(onCreateCourseFromFilledDoc(outcome.project));
     } catch (err: any) {
       setUploadError(err?.message || 'Could not import filled Word template.');
     } finally {

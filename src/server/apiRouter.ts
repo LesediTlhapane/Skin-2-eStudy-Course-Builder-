@@ -64,6 +64,28 @@ function resolveErrorStatus(err: any): number {
   return 502;
 }
 
+function sendAiError(res: express.Response, err: any, fallbackMessage: string) {
+  const status = resolveErrorStatus(err);
+  const retryAfterRaw = Number(err?.retryAfterSeconds);
+  if (status === 429 || err?.name === 'GroqRateLimitError') {
+    const providerRetryAfterSeconds =
+      Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
+        ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 30)
+        : 6;
+    res.setHeader('Retry-After', String(providerRetryAfterSeconds));
+    return res.status(429).json({
+      success: false,
+      code: 'AI_PROVIDER_RATE_LIMIT',
+      providerRetryAfterSeconds,
+      error: sanitizeErrorMessage(err, fallbackMessage),
+    });
+  }
+  return res.status(status).json({
+    success: false,
+    error: sanitizeErrorMessage(err, fallbackMessage),
+  });
+}
+
 function validateUploadPayload(body: any): { error?: string } {
   const { fileName, base64Data, rawText } = body || {};
   if (fileName && typeof fileName !== 'string') {
@@ -709,9 +731,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, extractedText, ...analysis });
       } catch (err: any) {
-        return res
-          .status(resolveErrorStatus(err))
-          .json({ success: false, error: sanitizeErrorMessage(err, 'Source analysis failed.') });
+        return sendAiError(res, err, 'Source analysis failed.');
       }
     }
   );
@@ -750,9 +770,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, extractedText, ...result });
       } catch (err: any) {
-        return res
-          .status(resolveErrorStatus(err))
-          .json({ success: false, error: sanitizeErrorMessage(err, 'Course diagnosis failed.') });
+        return sendAiError(res, err, 'Course diagnosis failed.');
       }
     }
   );
@@ -788,9 +806,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, template });
       } catch (err: any) {
-        return res
-          .status(resolveErrorStatus(err))
-          .json({ success: false, error: sanitizeErrorMessage(err, 'Template extraction failed.') });
+        return sendAiError(res, err, 'Template extraction failed.');
       }
     }
   );
@@ -845,13 +861,30 @@ export function createApiRouter(options?: {
           success: true,
           extractedText,
           ...aiParsed,
+          brief: { ...deterministic.brief, ...aiParsed.brief },
+          templateFieldValues: {
+            ...deterministic.templateFieldValues,
+            ...aiParsed.templateFieldValues,
+          },
+          sources: aiParsed.sources.length > 0 ? aiParsed.sources : deterministic.sources,
+          suggestedModules:
+            aiParsed.suggestedModules.length > 0
+              ? aiParsed.suggestedModules
+              : deterministic.suggestedModules,
+          outcomes:
+            aiParsed.outcomes?.courseOutcomes?.length || aiParsed.outcomes?.moduleOutcomes?.length
+              ? aiParsed.outcomes
+              : deterministic.outcomes,
+          assessments:
+            aiParsed.assessments?.items?.length || aiParsed.assessments?.strategySummary
+              ? aiParsed.assessments
+              : deterministic.assessments,
+          content: aiParsed.content?.modules?.length ? aiParsed.content : deterministic.content,
           matchedTemplateId: aiParsed.matchedTemplateId || deterministic.matchedTemplateId,
           matchedTemplateName: aiParsed.matchedTemplateName || deterministic.matchedTemplateName,
         });
       } catch (err: any) {
-        return res
-          .status(resolveErrorStatus(err))
-          .json({ success: false, error: sanitizeErrorMessage(err, 'Could not parse filled template document.') });
+        return sendAiError(res, err, 'Could not parse filled template document.');
       }
     }
   );
@@ -872,7 +905,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, analysis });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Brief analysis failed.') });
+        return sendAiError(res, err, 'Brief analysis failed.');
       }
     }
   );
@@ -900,7 +933,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, curriculum });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Curriculum proposal failed.') });
+        return sendAiError(res, err, 'Curriculum proposal failed.');
       }
     }
   );
@@ -925,7 +958,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...result });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Coverage check failed.') });
+        return sendAiError(res, err, 'Coverage check failed.');
       }
     }
   );
@@ -944,7 +977,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, outcomes });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Outcome generation failed.') });
+        return sendAiError(res, err, 'Outcome generation failed.');
       }
     }
   );
@@ -965,7 +998,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...design });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Assessment design failed.') });
+        return sendAiError(res, err, 'Assessment design failed.');
       }
     }
   );
@@ -995,7 +1028,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, moduleContent });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Module content generation failed.') });
+        return sendAiError(res, err, 'Module content generation failed.');
       }
     }
   );
@@ -1025,7 +1058,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, moduleContent });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Module overview generation failed.') });
+        return sendAiError(res, err, 'Module overview generation failed.');
       }
     }
   );
@@ -1055,7 +1088,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, lesson });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Lesson generation failed.') });
+        return sendAiError(res, err, 'Lesson generation failed.');
       }
     }
   );
@@ -1076,10 +1109,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, courseIntroduction });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({
-          success: false,
-          error: sanitizeErrorMessage(err, 'Course introduction generation failed.'),
-        });
+        return sendAiError(res, err, 'Course introduction generation failed.');
       }
     }
   );
@@ -1108,7 +1138,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...result });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Selective regeneration failed.') });
+        return sendAiError(res, err, 'Selective regeneration failed.');
       }
     }
   );
@@ -1129,7 +1159,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, report });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'QA evaluation failed.') });
+        return sendAiError(res, err, 'QA evaluation failed.');
       }
     }
   );
@@ -1150,10 +1180,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...result });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({
-          success: false,
-          error: sanitizeErrorMessage(err, 'Guided QA remediation failed.'),
-        });
+        return sendAiError(res, err, 'Guided QA remediation failed.');
       }
     }
   );
@@ -1182,7 +1209,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...result });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Copilot chat failed.') });
+        return sendAiError(res, err, 'Copilot chat failed.');
       }
     }
   );
@@ -1211,7 +1238,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...result });
       } catch (err: any) {
-        return res.status(resolveErrorStatus(err)).json({ success: false, error: sanitizeErrorMessage(err, 'Copilot draft failed.') });
+        return sendAiError(res, err, 'Copilot draft failed.');
       }
     }
   );
@@ -1238,9 +1265,7 @@ export function createApiRouter(options?: {
         );
         return res.json({ success: true, ...result });
       } catch (err: any) {
-        return res
-          .status(resolveErrorStatus(err))
-          .json({ success: false, error: sanitizeErrorMessage(err, 'Template Copilot failed.') });
+        return sendAiError(res, err, 'Template Copilot failed.');
       }
     }
   );

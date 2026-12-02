@@ -36,7 +36,7 @@ interface CreateCourseModalProps {
   selectedModel: string;
   initialTemplateId?: string;
   onClose: () => void;
-  onCreateProject: (project: CourseProject) => void;
+  onCreateProject: (project: CourseProject) => void | Promise<any>;
 }
 
 interface ModalCopilotTurn {
@@ -403,13 +403,20 @@ export const CreateCourseModal: React.FC<CreateCourseModalProps> = ({
         provider: selectedProvider,
         model: selectedModel,
       });
-      if (outcome.populatedFieldCount === 0 && outcome.suggestedModules.length === 0) {
+      const hasParsedAssessments = (outcome.parsedAssessments?.items?.length || 0) > 0;
+      const hasParsedContent = (outcome.parsedContent?.modules?.length || 0) > 0;
+      if (
+        outcome.populatedFieldCount === 0 &&
+        outcome.suggestedModules.length === 0 &&
+        !hasParsedAssessments &&
+        !hasParsedContent
+      ) {
         throw new Error(
-          'No filled values were detected in this file. Replace the placeholder text inside the right-hand cells before uploading.'
+          'No filled values were detected in this file. Replace the placeholder text before uploading.'
         );
       }
       setFilledDocFile(null);
-      onCreateProject(outcome.project);
+      await Promise.resolve(onCreateProject(outcome.project));
       onClose();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Could not import filled Word template.');

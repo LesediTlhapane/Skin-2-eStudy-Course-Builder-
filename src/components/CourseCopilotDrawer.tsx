@@ -20,7 +20,11 @@ import type {
   SelectedTextContext,
   WorkflowStage,
 } from '../types';
-import { apiFetch, compactProjectForApi, parseApiJson } from '../utils/apiClient';
+import {
+  apiFetchWithAiBackup,
+  compactProjectForApi,
+  formatAiErrorMessage,
+} from '../utils/apiClient';
 import {
   resolveProposalTargetLocation,
   type ApplyProposalResult,
@@ -228,10 +232,9 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
     try {
       const focusModuleId =
         activeSelectionCtx?.moduleId || project.content.modules[0]?.moduleId;
-      const res = await apiFetch('/api/v2/copilot/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+        '/api/v2/copilot/chat',
+        {
           project: compactProjectForApi(project, {
             focusModuleId,
             includeLessonText: false,
@@ -242,11 +245,12 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           activeModuleId: focusModuleId,
           provider: selectedProvider,
           model: selectedModel,
-        }),
-      });
-      const data = await parseApiJson<any>(res);
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Copilot request failed.');
+        }
+      );
+      if (!res.ok || !data?.success) {
+        throw new Error(
+          formatAiErrorMessage(res, data, usedBackupModel, 'Copilot request failed.')
+        );
       }
 
       const incomingProposals: CopilotProposedChange[] = Array.isArray(data.proposedChanges)
@@ -404,10 +408,9 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       return next;
     });
     try {
-      const res = await apiFetch('/api/v2/content/regenerate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+        '/api/v2/content/regenerate',
+        {
           project: compactProjectForApi(project, { onlyModuleId: target.moduleId }),
           targetType: target.targetType,
           moduleId: target.moduleId,
@@ -415,11 +418,12 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           instruction: `${prop.title}. ${prop.rationale}\nTarget guidance: ${prop.afterPreview}`,
           provider: selectedProvider,
           model: selectedModel,
-        }),
-      });
-      const data = await parseApiJson<any>(res);
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Section regeneration failed.');
+        }
+      );
+      if (!res.ok || !data?.success) {
+        throw new Error(
+          formatAiErrorMessage(res, data, usedBackupModel, 'Section regeneration failed.')
+        );
       }
       onApplyRegeneratedSection({
         targetType: target.targetType,
@@ -433,7 +437,9 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
         ...prev,
         [prop.id]: {
           ok: true,
-          message: `Regenerated ${target.targetType.replace('_', ' ')} in Stage 5 · Module ${target.moduleNumber} with AI.`,
+          message: `Regenerated ${target.targetType.replace('_', ' ')} in Stage 5 · Module ${target.moduleNumber} with ${
+            usedBackupModel ? 'backup AI model' : 'AI'
+          }.`,
         },
       }));
     } catch (err: any) {

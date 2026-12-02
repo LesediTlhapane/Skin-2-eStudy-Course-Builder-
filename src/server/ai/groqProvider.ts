@@ -35,9 +35,10 @@ export function getGroqApiKeys(): string[] {
 }
 
 export const GROQ_BACKUP_MODELS = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
   'llama-3.3-70b-versatile',
   'openai/gpt-oss-20b',
-  'qwen/qwen3.8-27b',
+  'qwen/qwen3-32b',
   'llama-3.1-8b-instant',
 ];
 
@@ -46,19 +47,66 @@ const GROQ_FALLBACK_ORDER = [
   ...GROQ_BACKUP_MODELS,
 ];
 
+export class GroqRateLimitError extends Error {
+  status = 429;
+  retryAfterSeconds: number;
+  constructor(message: string, retryAfterSeconds = 6) {
+    super(message);
+    this.name = 'GroqRateLimitError';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+// Tracks temporary 429 cooldown windows per (apiKey + model) across concurrent/subsequent calls
+const modelKeyCooldowns = new Map<string, number>();
+
+export function clearGroqCooldownsForTest(): void {
+  modelKeyCooldowns.clear();
+}
+
+function cooldownKey(apiKey: string, model: string): string {
+  return `${apiKey.slice(-10)}::${model}`;
+}
+
+function getCooldownRemainingMs(apiKey: string, model: string): number {
+  const key = cooldownKey(apiKey, model);
+  const until = modelKeyCooldowns.get(key) || 0;
+  const rem = until - Date.now();
+  if (rem <= 0) {
+    if (until > 0) modelKeyCooldowns.delete(key);
+    return 0;
+  }
+  return rem;
+}
+
+function setModelKeyCooldown(apiKey: string, model: string, waitMs: number): void {
+  const clamped = Math.min(Math.max(waitMs, 3500), 35000);
+  modelKeyCooldowns.set(cooldownKey(apiKey, model), Date.now() + clamped);
+}
+
+function isRequestTooLargeError(err: any): boolean {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    status === 413 ||
+    msg.includes('413') ||
+    msg.includes('request too large') ||
+    msg.includes('reduce your message') ||
+    (msg.includes('requested') && msg.includes('limit') && msg.includes('tpm'))
+  );
+}
+
 function isRateLimitOrSizeError(err: any): boolean {
   const status = err?.status || err?.statusCode;
   const msg = String(err?.message || '').toLowerCase();
   return (
     status === 429 ||
-    status === 413 ||
+    isRequestTooLargeError(err) ||
     msg.includes('429') ||
-    msg.includes('413') ||
     msg.includes('rate limit') ||
     msg.includes('rate_limit') ||
     msg.includes('tpm') ||
     msg.includes('tokens per minute') ||
-    msg.includes('request too large') ||
     msg.includes('quota')
   );
 }
@@ -175,22 +223,27 @@ export class GroqProvider implements AIProviderAdapter {
     }
     messages.push({ role: 'user', content: request.prompt });
 
+    // Never default to 8192 unless explicitly requested; reserving 8192 tokens blows 6K-8K TPM limits immediately
+    const requestedMaxTokens = Math.min(Math.max(request.maxTokens || 3200, 256), 8192);
+
     let lastError: any = null;
     let sawRateLimit = false;
+    let minSuggestedWaitMs = Number.POSITIVE_INFINITY;
 
     const runCall = async (
       apiKey: string,
       model: string,
       useJsonMode: boolean,
       attemptTimeoutMs: number,
-      isBackupAttempt: boolean
+      isBackupAttempt: boolean,
+      maxTokensOverride?: number
     ) => {
       const groq = new Groq({ apiKey });
       const callPromise = groq.chat.completions.create({
         model,
         messages,
         temperature: typeof request.temperature === 'number' ? request.temperature : 0.25,
-        max_tokens: request.maxTokens || 8192,
+        max_tokens: maxTokensOverride ?? requestedMaxTokens,
         ...(useJsonMode && request.responseFormat === 'json'
           ? { response_format: { type: 'json_object' } }
           : {}),
@@ -222,85 +275,172 @@ export class GroqProvider implements AIProviderAdapter {
     };
 
     const deadKeys = new Set<string>();
+    const unavailableModels = new Set<string>();
 
+    // Build ordered (model, key) candidate pairs, prioritizing pairs NOT currently in 429 cooldown
+    const allPairs: Array<{ model: string; apiKey: string; mIdx: number; kIdx: number }> = [];
     for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
-      const model = modelsToTry[mIdx];
-      const hasRemainingBackupModels = mIdx < modelsToTry.length - 1;
       for (let kIdx = 0; kIdx < orderedKeys.length; kIdx++) {
-        const apiKey = orderedKeys[kIdx];
-        if (deadKeys.has(apiKey)) continue;
-        const remaining = deadline - Date.now();
-        if (remaining < 3500) break;
+        allPairs.push({ model: modelsToTry[mIdx], apiKey: orderedKeys[kIdx], mIdx, kIdx });
+      }
+    }
 
-        // Reserve budget for backup models & backup API keys when primary stalls
-        const maxPerAttempt = hasRemainingBackupModels ? 16000 : 24000;
-        const perModelTimeout = Math.min(maxPerAttempt, remaining - 500);
-        const isBackupAttempt = Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
+    const readyPairs = allPairs.filter(p => getCooldownRemainingMs(p.apiKey, p.model) === 0);
+    const cooledPairs = allPairs
+      .filter(p => getCooldownRemainingMs(p.apiKey, p.model) > 0)
+      .sort(
+        (a, b) =>
+          getCooldownRemainingMs(a.apiKey, a.model) - getCooldownRemainingMs(b.apiKey, b.model)
+      );
 
-        try {
-          return await runCall(apiKey, model, true, perModelTimeout, isBackupAttempt);
-        } catch (err: any) {
-          lastError = err;
-          if (/401|403|invalid api key|authentication/i.test(String(err?.message || '')) || err?.status === 401) {
-            deadKeys.add(apiKey);
-            continue;
-          }
+    // If every pair is already in short cooldown from an earlier call, wait briefly for the soonest one
+    if (readyPairs.length === 0 && cooledPairs.length > 0) {
+      const soonestCooldownMs = getCooldownRemainingMs(cooledPairs[0].apiKey, cooledPairs[0].model);
+      const rem = deadline - Date.now();
+      if (soonestCooldownMs > 0 && rem > soonestCooldownMs + 5000 && soonestCooldownMs <= 14000) {
+        await new Promise(resolve => setTimeout(resolve, soonestCooldownMs + 250));
+      }
+    }
 
-          // If strict JSON mode rejected, retry immediately without response_format
-          if (isJsonValidationError(err)) {
-            const remAfter = deadline - Date.now();
-            if (remAfter > 4000) {
-              try {
-                return await runCall(apiKey, model, false, Math.min(16000, remAfter - 500), isBackupAttempt);
-              } catch (err2: any) {
-                lastError = err2;
-              }
+    const executionPairs = readyPairs.length > 0 ? readyPairs : cooledPairs;
+
+    for (let idx = 0; idx < executionPairs.length; idx++) {
+      const { model, apiKey, kIdx } = executionPairs[idx];
+      if (deadKeys.has(apiKey) || unavailableModels.has(model)) continue;
+
+      const remaining = deadline - Date.now();
+      if (remaining < 3500) break;
+
+      const hasRemainingCandidates = idx < executionPairs.length - 1;
+      const maxPerAttempt = hasRemainingCandidates ? 15000 : 22000;
+      const perModelTimeout = Math.min(maxPerAttempt, remaining - 500);
+      const isBackupAttempt = Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
+      const effectiveMaxTokens =
+        sawRateLimit && requestedMaxTokens > 2400 ? Math.min(requestedMaxTokens, 2400) : requestedMaxTokens;
+
+      try {
+        return await runCall(apiKey, model, true, perModelTimeout, isBackupAttempt, effectiveMaxTokens);
+      } catch (err: any) {
+        lastError = err;
+        if (/401|403|invalid api key|authentication/i.test(String(err?.message || '')) || err?.status === 401) {
+          deadKeys.add(apiKey);
+          continue;
+        }
+
+        // If strict JSON mode rejected, retry immediately without response_format
+        if (isJsonValidationError(err)) {
+          const remAfter = deadline - Date.now();
+          if (remAfter > 4000) {
+            try {
+              return await runCall(
+                apiKey,
+                model,
+                false,
+                Math.min(15000, remAfter - 500),
+                isBackupAttempt,
+                effectiveMaxTokens
+              );
+            } catch (err2: any) {
+              lastError = err2;
             }
-            continue;
           }
+          continue;
+        }
 
-          if (isModelUnavailableError(err)) {
-            break; // skip unavailable/decommissioned model and move immediately to next backup model
-          }
+        if (isModelUnavailableError(err)) {
+          unavailableModels.add(model);
+          continue;
+        }
 
-          if (isRateLimitOrSizeError(err)) {
-            sawRateLimit = true;
-            // Rotate to backup API key on same model first, then backup models
-            continue;
-          }
-
-          if (isRetryableTransient(err)) {
-            const remRetry = deadline - Date.now();
-            if (remRetry > 5000 && !hasRemainingBackupModels) {
-              await new Promise(resolve => setTimeout(resolve, 600));
-              try {
-                return await runCall(apiKey, model, true, Math.min(18000, deadline - Date.now() - 400), isBackupAttempt);
-              } catch (err2: any) {
-                lastError = err2;
-              }
+        // If 413 / per-request TPM exceeded, retry immediately once with slimmer max_tokens before failing over
+        let activeErr: any = err;
+        if (isRequestTooLargeError(activeErr) && effectiveMaxTokens > 1600) {
+          const remCompact = deadline - Date.now();
+          if (remCompact > 4500) {
+            try {
+              return await runCall(
+                apiKey,
+                model,
+                true,
+                Math.min(15000, remCompact - 500),
+                isBackupAttempt,
+                Math.max(1000, Math.min(1600, Math.floor(effectiveMaxTokens * 0.55)))
+              );
+            } catch (compactErr: any) {
+              lastError = compactErr;
+              activeErr = compactErr;
             }
-            continue;
           }
+        }
+
+        if (isRateLimitOrSizeError(activeErr)) {
+          sawRateLimit = true;
+          const waitHint = parseRetryDelayMs(activeErr);
+          if (waitHint > 0) {
+            minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint);
+          }
+          setModelKeyCooldown(apiKey, model, waitHint || 6500);
+          continue;
+        }
+
+        if (isRetryableTransient(activeErr)) {
+          const remRetry = deadline - Date.now();
+          if (remRetry > 5000 && !hasRemainingCandidates) {
+            await new Promise(resolve => setTimeout(resolve, 600));
+            try {
+              return await runCall(
+                apiKey,
+                model,
+                true,
+                Math.min(18000, deadline - Date.now() - 400),
+                isBackupAttempt,
+                effectiveMaxTokens
+              );
+            } catch (err2: any) {
+              lastError = err2;
+            }
+          }
+          continue;
         }
       }
     }
 
-    // Last-chance short backoff if all models/keys hit 429 and retry-after fits safely in budget
+    // Second-pass backoff if all tried models hit 429 and a cooldown reset fits inside our request budget
     const liveKeys = orderedKeys.filter(k => !deadKeys.has(k));
-    if (sawRateLimit && lastError && liveKeys.length > 0) {
-      const suggestedWait = parseRetryDelayMs(lastError);
-      const waitMs = suggestedWait > 0 ? Math.min(suggestedWait + 350, 7500) : 2500;
+    const liveBackupModels = backupList.filter(m => !unavailableModels.has(m));
+    if (sawRateLimit && liveKeys.length > 0 && liveBackupModels.length > 0) {
+      const suggestedWait = Number.isFinite(minSuggestedWaitMs) ? minSuggestedWaitMs : 4000;
+      const waitMs = Math.min(Math.max(suggestedWait + 400, 3000), 15000);
       const remaining = deadline - Date.now();
       if (remaining > waitMs + 4500) {
         await new Promise(resolve => setTimeout(resolve, waitMs));
-        for (const fallbackModel of backupList) {
+        const compactRetryMaxTokens = Math.min(requestedMaxTokens, 2000);
+        for (const fallbackModel of liveBackupModels) {
           for (const key of liveKeys) {
             const rem = deadline - Date.now();
             if (rem < 4000) break;
             try {
-              return await runCall(key, fallbackModel, true, Math.min(16000, rem - 300), true);
+              return await runCall(
+                key,
+                fallbackModel,
+                true,
+                Math.min(15000, rem - 300),
+                true,
+                compactRetryMaxTokens
+              );
             } catch (retryErr: any) {
               lastError = retryErr;
+              if (isModelUnavailableError(retryErr)) {
+                unavailableModels.add(fallbackModel);
+                break;
+              }
+              if (isRateLimitOrSizeError(retryErr)) {
+                const retryHint = parseRetryDelayMs(retryErr);
+                if (retryHint > 0) {
+                  minSuggestedWaitMs = Math.min(minSuggestedWaitMs, retryHint);
+                }
+                setModelKeyCooldown(key, fallbackModel, retryHint || 8000);
+              }
             }
           }
         }
@@ -312,7 +452,13 @@ export class GroqProvider implements AIProviderAdapter {
       throw new Error('Groq API authentication failed. Please check GROQ_API_KEY.');
     }
     if (sawRateLimit || isRateLimitOrSizeError(lastError)) {
-      throw new Error('Groq Cloud rate limit reached. Please retry briefly.');
+      const retryAfterSec = Number.isFinite(minSuggestedWaitMs)
+        ? Math.min(Math.max(Math.ceil(minSuggestedWaitMs / 1000), 3), 25)
+        : 6;
+      throw new GroqRateLimitError(
+        `Groq Cloud rate limit reached. Please retry in ${retryAfterSec}s.`,
+        retryAfterSec
+      );
     }
     throw new Error(`Groq error: ${msg}`);
   }

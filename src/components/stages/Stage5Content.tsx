@@ -27,6 +27,13 @@ import {
 } from '../../utils/apiClient';
 import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
 import { generateUniqueId } from '../../utils/id';
+import {
+  analyzeStage5Completion,
+  createManualLessonDraft,
+  findMissingPlannedLessons,
+  isLessonMatchedToPlan,
+  relinkOrphanedContentModules,
+} from '../../utils/stage5Helpers';
 
 interface Stage5ContentProps {
   project: CourseProject;
@@ -37,7 +44,7 @@ interface Stage5ContentProps {
   initialGuidance?: string;
   onUpdateProject: (
     updater: (prev: CourseProject) => CourseProject,
-    snapshot?: { trigger: 'stage_approval' | 'ai_generation'; summary: string }
+    snapshot?: { trigger: 'stage_approval' | 'ai_generation' | 'manual_snapshot'; summary: string }
   ) => void;
   onApproveAndContinue: () => void;
 }
@@ -66,7 +73,15 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const introInFlightRef = useRef(false);
   const selectiveInFlightRef = useRef<Set<string>>(new Set());
 
-  const plannedModules = project.curriculum.modules;
+  const plannedModules = Array.isArray(project.curriculum?.modules)
+    ? project.curriculum.modules
+    : [];
+
+  useEffect(() => {
+    if (plannedModules.length > 0 && activeModIdx >= plannedModules.length) {
+      setActiveModIdx(plannedModules.length - 1);
+    }
+  }, [plannedModules.length, activeModIdx]);
 
   useEffect(() => {
     if (initialModuleNumber) {
@@ -77,20 +92,30 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       setRegenPrompt(initialGuidance);
     }
   }, [initialModuleNumber, initialGuidance, plannedModules]);
-  const generatedModules = project.content.modules;
+  const generatedModules = Array.isArray(project.content?.modules)
+    ? project.content.modules
+    : [];
   const activePlan = plannedModules[activeModIdx];
   const activeGenerated = activePlan
     ? generatedModules.find(m => m.moduleId === activePlan.id)
     : undefined;
 
   const allOutcomes = useMemo(
-    () => [...project.outcomes.courseOutcomes, ...project.outcomes.moduleOutcomes],
+    () => [
+      ...(project.outcomes?.courseOutcomes || []),
+      ...(project.outcomes?.moduleOutcomes || []),
+    ],
     [project.outcomes]
   );
 
   const upstreamSigs = useMemo(
     () => computeUpstreamStageSignatures(project),
     [project]
+  );
+
+  const completionReport = useMemo(
+    () => analyzeStage5Completion(plannedModules, generatedModules),
+    [plannedModules, generatedModules]
   );
 
   const hasUpstreamChange = Boolean(
@@ -151,20 +176,35 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     introInFlightRef.current = true;
     setIsDraftingIntro(true);
     setErrorMsg(null);
+    setRegenSuccessMsg(null);
     setBackupNotice(null);
     try {
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/generate-course-intro',
         {
-          brief: project.brief,
-          curriculum: project.curriculum,
-          outcomes: project.outcomes,
-          assessments: project.assessments,
+          project: compactProjectForApi(project),
           provider: selectedProvider,
           model: selectedModel,
         }
       );
-      if (!res.ok || !data.success || !data.courseIntroduction) {
+      const intro = data?.courseIntroduction;
+      const hasValidIntroFields =
+        intro &&
+        typeof intro === 'object' &&
+        typeof intro.whyThisMatters === 'string' &&
+        intro.whyThisMatters.trim().length > 0 &&
+        typeof intro.intendedLearners === 'string' &&
+        intro.intendedLearners.trim().length > 0 &&
+        typeof intro.prerequisitesSummary === 'string' &&
+        intro.prerequisitesSummary.trim().length > 0 &&
+        typeof intro.outcomesOverview === 'string' &&
+        intro.outcomesOverview.trim().length > 0 &&
+        typeof intro.structureRoadmap === 'string' &&
+        intro.structureRoadmap.trim().length > 0 &&
+        typeof intro.assessmentOverview === 'string' &&
+        intro.assessmentOverview.trim().length > 0;
+
+      if (!res.ok || !data?.success || !hasValidIntroFields) {
         throw new Error(
           formatAiErrorMessage(
             res,
@@ -188,7 +228,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
               ...prev.content,
               upstreamCurriculumSignature: sigs.curriculumSignature,
               upstreamOutcomesSignature: sigs.outcomesSignature,
-              courseIntroduction: data.courseIntroduction,
+              courseIntroduction: intro,
               approval: { approved: false },
             },
           };
@@ -198,7 +238,9 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       setIsIntroOpen(true);
       setRegenSuccessMsg('Drafted structured 6-part Course Introduction.');
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Course Introduction generation failed.');
+      setErrorMsg(
+        err?.message || 'Course Introduction generation failed. Existing text was preserved.'
+      );
     } finally {
       introInFlightRef.current = false;
       setIsDraftingIntro(false);
@@ -254,10 +296,41 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     const modPlan = plannedModules[modulePlanIndex];
     if (!modPlan) return;
     setErrorMsg(null);
+    let usedAnyBackup = false;
 
     const existing = forceOverwrite
       ? undefined
       : generatedModules.find(m => m.moduleId === modPlan.id);
+
+    const compactAllModules = plannedModules.map(m => ({
+      id: m.id,
+      order: m.order,
+      title: m.title,
+    }));
+    const compactOutcomes = {
+      ...project.outcomes,
+      moduleOutcomes: (project.outcomes?.moduleOutcomes || []).filter(
+        o => o.moduleId === modPlan.id
+      ),
+    };
+    const compactAssessments = (project.assessments?.items || [])
+      .filter(a => a.moduleId === modPlan.id)
+      .map(a => ({
+        id: a.id,
+        moduleId: a.moduleId,
+        title: a.title,
+        type: a.type,
+        objective: a.objective,
+      }));
+    const compactSources = compactSourcesForApi(project.sources);
+
+    const {
+      templateFieldValues: _ignoredTemplateFields,
+      fieldStatuses: _ignoredFieldStatuses,
+      fieldStatusNotes: _ignoredFieldStatusNotes,
+      analysis: _ignoredAnalysis,
+      ...compactBrief
+    } = project.brief as any;
 
     let workingModule: GeneratedModuleContent;
 
@@ -268,12 +341,12 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       const { res: scaffoldRes, data: scaffoldData, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/generate-module-scaffold',
         {
-          brief: project.brief,
+          brief: compactBrief,
           modulePlan: modPlan,
-          allModules: plannedModules,
-          outcomes: project.outcomes,
-          assessments: project.assessments.items,
-          sources: compactSourcesForApi(project.sources),
+          allModules: compactAllModules,
+          outcomes: compactOutcomes,
+          assessments: compactAssessments,
+          sources: compactSources,
           provider: selectedProvider,
           model: selectedModel,
         },
@@ -284,6 +357,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
             ),
         }
       );
+      if (usedBackupModel) usedAnyBackup = true;
       if (!scaffoldRes.ok || !scaffoldData.success) {
         throw new Error(
           formatAiErrorMessage(
@@ -294,48 +368,58 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           )
         );
       }
-      workingModule = scaffoldData.moduleContent as GeneratedModuleContent;
-      saveModuleContentState(modPlan, workingModule);
+      workingModule = {
+        ...(scaffoldData.moduleContent as GeneratedModuleContent),
+        lessons: Array.isArray(scaffoldData.moduleContent?.lessons)
+          ? scaffoldData.moduleContent.lessons
+          : [],
+      };
+      // During full overwrite of an existing module, keep existing lessons untouched until replacement finishes
+      if (!forceOverwrite) {
+        saveModuleContentState(modPlan, workingModule);
+      }
     } else {
       workingModule = {
         ...existing,
-        lessons: [...existing.lessons],
+        lessons: Array.isArray(existing.lessons) ? [...existing.lessons] : [],
       };
     }
 
-    const plannedLessons = modPlan.lessons || [];
+    const plannedLessons = Array.isArray(modPlan.lessons) ? modPlan.lessons : [];
     for (let lIdx = 0; lIdx < plannedLessons.length; lIdx++) {
       const lp = plannedLessons[lIdx];
-      const alreadyHasLesson = workingModule.lessons.some(
-        l => l.lessonPlanId === lp.id || l.title === lp.title
+      const alreadyHasLesson = workingModule.lessons.some(l =>
+        isLessonMatchedToPlan(l, lp)
       );
       if (alreadyHasLesson) continue;
 
-      // Brief pacing pause between Groq requests to avoid bursting free-tier TPM/RPM
-      await sleep(750);
+      // Adaptive pacing pause between Groq requests to avoid bursting free-tier TPM/RPM
+      await sleep(usedAnyBackup ? 1500 : 950);
       setGeneratingStatus(
         `Module ${modPlan.order}/${plannedModules.length} · Writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
       );
 
-      const { res: lessonRes, data: lessonData, usedBackupModel: usedLessonBackup } = await apiFetchWithAiBackup<any>(
-        '/api/v2/content/generate-lesson',
-        {
-          brief: project.brief,
-          modulePlan: modPlan,
-          lessonPlan: lp,
-          lessonIndex: lIdx,
-          outcomes: project.outcomes,
-          sources: compactSourcesForApi(project.sources),
-          provider: selectedProvider,
-          model: selectedModel,
-        },
-        {
-          onBackupFailover: () =>
-            setGeneratingStatus(
-              `Module ${modPlan.order}/${plannedModules.length} · Backup AI model writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
-            ),
-        }
-      );
+      const { res: lessonRes, data: lessonData, usedBackupModel: usedLessonBackup } =
+        await apiFetchWithAiBackup<any>(
+          '/api/v2/content/generate-lesson',
+          {
+            brief: compactBrief,
+            modulePlan: modPlan,
+            lessonPlan: lp,
+            lessonIndex: lIdx,
+            outcomes: compactOutcomes,
+            sources: compactSources,
+            provider: selectedProvider,
+            model: selectedModel,
+          },
+          {
+            onBackupFailover: () =>
+              setGeneratingStatus(
+                `Module ${modPlan.order}/${plannedModules.length} · Backup AI model writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
+              ),
+          }
+        );
+      if (usedLessonBackup) usedAnyBackup = true;
       if (!lessonRes.ok || !lessonData.success) {
         throw new Error(
           formatAiErrorMessage(
@@ -354,23 +438,36 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         lastGeneratedAt: new Date().toISOString(),
       };
       const isFinalLesson = lIdx === plannedLessons.length - 1;
-      saveModuleContentState(
-        modPlan,
-        workingModule,
-        isFinalLesson ? `${workingModule.lessons.length} lessons generated` : undefined
-      );
+      if (!forceOverwrite || isFinalLesson) {
+        saveModuleContentState(
+          modPlan,
+          workingModule,
+          isFinalLesson ? `${workingModule.lessons.length} lessons generated` : undefined
+        );
+      }
     }
 
     if (plannedLessons.length === 0) {
       saveModuleContentState(modPlan, workingModule, 'Module overview generated');
+    } else if (forceOverwrite) {
+      // Ensure non-empty replacement always commits if the final loop iteration skipped (e.g. scaffold pre-populated lessons)
+      saveModuleContentState(
+        modPlan,
+        workingModule,
+        `${workingModule.lessons.length} lessons generated`
+      );
+    }
+
+    if (usedAnyBackup) {
+      setBackupNotice(
+        `Primary AI capacity was temporarily busy — backup AI model completed Module ${modPlan.order} generation.`
+      );
     }
   };
 
   const isModuleComplete = (pm: (typeof plannedModules)[number]) => {
-    const gm = generatedModules.find(m => m.moduleId === pm.id);
-    if (!gm) return false;
-    const expectedLessons = pm.lessons?.length || 0;
-    return expectedLessons === 0 || gm.lessons.length >= expectedLessons;
+    const status = completionReport.moduleStatuses.find(s => s.moduleId === pm.id);
+    return status?.status === 'complete';
   };
 
   const handleGenerateMissingModules = async () => {
@@ -386,10 +483,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           const { res: introRes, data: introData } = await apiFetchWithAiBackup<any>(
             '/api/v2/content/generate-course-intro',
             {
-              brief: project.brief,
-              curriculum: project.curriculum,
-              outcomes: project.outcomes,
-              assessments: project.assessments,
+              project: compactProjectForApi(project),
               provider: selectedProvider,
               model: selectedModel,
             }
@@ -430,6 +524,52 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       bulkInFlightRef.current = false;
       setGeneratingStatus(null);
     }
+  };
+
+  const handleCompleteActiveModuleMissingLessons = async () => {
+    if (!activePlan || bulkInFlightRef.current) return;
+    bulkInFlightRef.current = true;
+    setErrorMsg(null);
+    setRegenSuccessMsg(null);
+    try {
+      await generateSingleModule(activeModIdx, false);
+      setRegenSuccessMsg(
+        `Completed missing lessons for Module ${activePlan.order}: ${activePlan.title}.`
+      );
+    } catch (err: any) {
+      setErrorMsg(
+        `${err?.message || 'Lesson completion interrupted.'} Existing lessons in Module ${activePlan.order} were preserved.`
+      );
+    } finally {
+      bulkInFlightRef.current = false;
+      setGeneratingStatus(null);
+    }
+  };
+
+  const handleAddManualMissingLessons = () => {
+    if (!activePlan || !activeGenerated) return;
+    const missing = findMissingPlannedLessons(activePlan, activeGenerated);
+    if (missing.length === 0) return;
+    const modOutcomeIds = [
+      ...(project.outcomes?.moduleOutcomes || [])
+        .filter(o => o.moduleId === activePlan.id)
+        .map(o => o.id),
+      ...(project.outcomes?.courseOutcomes || []).map(o => o.id),
+    ];
+    const drafts = missing.map((lp, idx) =>
+      createManualLessonDraft(
+        activePlan,
+        lp,
+        activeGenerated.lessons.length + idx,
+        modOutcomeIds
+      )
+    );
+    updateActiveModule({
+      lessons: [...activeGenerated.lessons, ...drafts],
+    });
+    setRegenSuccessMsg(
+      `Added ${drafts.length} editable lesson draft(s) to Module ${activePlan.order}. Complete the explanations inline before approving.`
+    );
   };
 
   const handleRegenerateCurrentModule = async (confirmed = false) => {
@@ -585,8 +725,12 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     });
   };
 
-  const remainingModuleCount = plannedModules.filter(pm => !isModuleComplete(pm)).length;
-  const allModulesGenerated = plannedModules.length > 0 && remainingModuleCount === 0;
+  const remainingModuleCount = completionReport.remainingCount;
+  const allModulesGenerated = completionReport.allComplete;
+  const activeMissingLessons =
+    activePlan && activeGenerated
+      ? findMissingPlannedLessons(activePlan, activeGenerated)
+      : [];
 
   return (
     <div className="space-y-6">
@@ -662,6 +806,59 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                 className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold cursor-pointer"
               >
                 Keep Existing Content &amp; Mark Synced
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {completionReport.orphanedModules.length > 0 && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+          <div>
+            <strong>Module Sync Needed:</strong> Found {completionReport.orphanedModules.length}{' '}
+            saved Stage 5 module(s) whose IDs no longer match your updated Stage 2 Curriculum.
+            {completionReport.relinkableCount > 0
+              ? ` ${completionReport.relinkableCount} module(s) can be re-linked automatically without regenerating.`
+              : ''}
+          </div>
+          {!readOnly && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {completionReport.relinkableCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateProject(
+                      prev => relinkOrphanedContentModules(prev, { dropUnmatched: true }),
+                      {
+                        trigger: 'manual_snapshot',
+                        summary: 'Re-linked Stage 5 modules to updated Stage 2 curriculum',
+                      }
+                    );
+                    setRegenSuccessMsg(
+                      'Re-linked existing Stage 5 module content to your updated Stage 2 curriculum.'
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast font-bold cursor-pointer"
+                >
+                  Re-link Saved Content
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateProject(prev => ({
+                    ...prev,
+                    content: {
+                      ...prev.content,
+                      modules: prev.content.modules.filter(m =>
+                        plannedModules.some(pm => pm.id === m.moduleId)
+                      ),
+                    },
+                  }))
+                }
+                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold cursor-pointer"
+              >
+                Discard Unmatched
               </button>
             </div>
           )}
@@ -840,7 +1037,14 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         })}
       </div>
 
-      {activePlan && !activeGenerated ? (
+      {plannedModules.length === 0 ? (
+        <div className="bg-white border border-slate-200 border-t-[3px] border-t-amber-500 rounded-xl p-8 text-center space-y-2">
+          <h3 className="text-base font-bold text-primary">No Curriculum Modules Defined Yet</h3>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            Return to Stage 2 (Curriculum) to propose or add at least one module before generating Stage 5 learning content.
+          </p>
+        </div>
+      ) : activePlan && !activeGenerated ? (
         <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-10 text-center space-y-3">
           <h3 className="text-base font-bold text-primary">
             Module {activePlan.order}: {activePlan.title}
@@ -859,6 +1063,35 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         </div>
       ) : activePlan && activeGenerated ? (
         <fieldset disabled={readOnly} className="space-y-5">
+          {activeMissingLessons.length > 0 && (
+            <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+              <div>
+                <strong>Module {activePlan.order} Incomplete:</strong> Missing{' '}
+                {activeMissingLessons.length} planned lesson(s) (
+                {activeMissingLessons.map(l => l.title).join(', ')}). Complete or add them to unlock Stage 6 QA.
+              </div>
+              {!readOnly && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={Boolean(generatingStatus)}
+                    onClick={() => void handleCompleteActiveModuleMissingLessons()}
+                    className="px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast font-bold cursor-pointer"
+                  >
+                    Generate Missing Lessons ({activeMissingLessons.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(generatingStatus)}
+                    onClick={handleAddManualMissingLessons}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold cursor-pointer"
+                  >
+                    + Add Draft Manually
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {/* Selective Regeneration Guidance Bar */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center gap-3">
@@ -1760,10 +1993,23 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       ) : null}
 
       <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="text-xs text-slate-600">
-          {allModulesGenerated
-            ? 'All planned modules have generated content. Proceed to Quality Assurance.'
-            : `Generated ${generatedModules.length} of ${plannedModules.length} modules.`}
+        <div className="text-xs text-slate-600 space-y-0.5">
+          {allModulesGenerated ? (
+            'All planned modules have complete generated content. Proceed to Quality Assurance.'
+          ) : plannedModules.length === 0 ? (
+            'Add curriculum modules in Stage 2 before approving Stage 5 content.'
+          ) : (
+            <>
+              <div>
+                Completed {completionReport.completeCount} of {plannedModules.length} planned modules.
+              </div>
+              {completionReport.incompleteLabels.length > 0 && (
+                <div className="text-[11px] text-amber-800 font-medium">
+                  Remaining: {completionReport.incompleteLabels.join(' · ')}
+                </div>
+              )}
+            </>
+          )}
         </div>
         {!readOnly && (
         <button

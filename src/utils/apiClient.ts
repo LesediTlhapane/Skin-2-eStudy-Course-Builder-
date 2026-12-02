@@ -39,15 +39,19 @@ export async function apiFetch(
   });
 }
 
-function parseRetryAfterWaitMs(res: Response | null): number {
+function parseRetryAfterWaitMs(res: Response | null, data?: any): number {
+  const bodyRetry = Number(data?.providerRetryAfterSeconds);
+  if (Number.isFinite(bodyRetry) && bodyRetry > 0) {
+    return Math.min(Math.max(bodyRetry * 1000, 1500), 12000);
+  }
   const raw = res?.headers?.get?.('retry-after');
   if (raw) {
     const seconds = Number(raw);
     if (Number.isFinite(seconds) && seconds > 0) {
-      return Math.min(Math.max(seconds * 1000, 750), 2500);
+      return Math.min(Math.max(seconds * 1000, 1500), 12000);
     }
   }
-  return 1200;
+  return res?.status === 429 ? 4000 : 1500;
 }
 
 export type AiFailureCategory =
@@ -178,7 +182,7 @@ export async function apiFetchWithAiBackup<T = any>(
   const waitMs =
     typeof options?.retryDelayMs === 'number'
       ? Math.max(0, options.retryDelayMs)
-      : parseRetryAfterWaitMs(firstRes);
+      : parseRetryAfterWaitMs(firstRes, firstData);
   if (waitMs > 0) {
     await new Promise(resolve => setTimeout(resolve, waitMs));
   }
@@ -214,27 +218,32 @@ export function compactProjectForApi(
   options?: { onlyModuleId?: string; focusModuleId?: string; includeLessonText?: boolean }
 ): CourseProject {
   const includeLessonText = options?.includeLessonText ?? true;
+  const contentModules = Array.isArray(project?.content?.modules)
+    ? project.content.modules
+    : [];
   const filteredContentModules = options?.onlyModuleId
-    ? project.content.modules.filter(m => m.moduleId === options.onlyModuleId)
-    : project.content.modules;
+    ? contentModules.filter(m => m.moduleId === options.onlyModuleId)
+    : contentModules;
 
   return {
     ...project,
     versions: [],
     qaHistory: [],
-    sources: compactSourcesForApi(project.sources),
+    sources: compactSourcesForApi(Array.isArray(project?.sources) ? project.sources : []),
     content: {
-      ...project.content,
+      ...(project?.content || { modules: [], generationHistory: [], approval: { approved: false } }),
       generationHistory: [],
       modules: filteredContentModules.map(m => {
         const keepFull = includeLessonText || options?.focusModuleId === m.moduleId;
         return {
           ...m,
           lessons: keepFull
-            ? m.lessons
-            : m.lessons.map(l => ({
+            ? Array.isArray(m.lessons)
+              ? m.lessons
+              : []
+            : (Array.isArray(m.lessons) ? m.lessons : []).map(l => ({
                 ...l,
-                explanation: l.explanation.slice(0, 420),
+                explanation: String(l.explanation || '').slice(0, 420),
               })),
         };
       }),

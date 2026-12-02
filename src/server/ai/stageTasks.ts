@@ -33,9 +33,9 @@ import { generateUniqueId } from '../../utils/id.js';
 
 function summarizeSourcesForPrompt(sources: SourceDocument[]): string {
   if (!sources || sources.length === 0) return 'No external source documents uploaded.';
-  const perSourceBudget = Math.max(500, Math.floor(3200 / Math.max(1, sources.length)));
-  return sources
-    .slice(0, 6)
+  const cappedSources = sources.slice(0, 4);
+  const perSourceBudget = Math.max(350, Math.floor(2200 / Math.max(1, cappedSources.length)));
+  return cappedSources
     .map(
       (s, i) =>
         `[Source ${i + 1}: ${s.title} | Org/Author: ${s.authorOrOrganisation || 'Unknown'} | Status: ${s.verificationStatus} | Ref: ${s.referenceOrUrl || s.fileName || 'N/A'}]\nExcerpt:\n${(s.extractedText || s.summary || '').slice(0, perSourceBudget)}`
@@ -85,14 +85,16 @@ export async function analyseSourceDocumentWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 1600,
+    timeoutMs: 32000,
     systemInstruction: `You are an instructional design source analyst for eStudy South Africa.
 Analyse the uploaded source text strictly from its contents.
 NEVER fabricate publication dates, authors, accreditation codes, or legislation not present in the text.
 If metadata is missing in the document, return "To Be Confirmed".
 Return ONLY valid JSON.`,
     prompt: `Analyse uploaded document "${params.fileName}".
-DOCUMENT TEXT (truncated to 14000 chars):
-${params.extractedText.slice(0, 14000)}
+DOCUMENT TEXT (truncated to 9000 chars):
+${params.extractedText.slice(0, 9000)}
 
 EXISTING PROJECT SOURCES (check for factual or policy contradictions):
 ${JSON.stringify(existingSummary)}
@@ -149,6 +151,8 @@ export async function diagnoseExistingCourseWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 2800,
+    timeoutMs: 36000,
     systemInstruction: `You are a senior instructional designer auditing an existing course for eStudy South Africa.
 CRITICAL PRESERVATION RULE:
 1. Identify the existing course's approved structure, topics, and strengths to PRESERVE.
@@ -156,7 +160,7 @@ CRITICAL PRESERVATION RULE:
 3. Do NOT invent accreditation or regulatory details. Mark missing details as "To Be Confirmed".
 Return ONLY valid JSON.`,
     prompt: `Audit this existing course document ("${params.fileName}") before any edits are made:
-${params.extractedText.slice(0, 15000)}
+${params.extractedText.slice(0, 10000)}
 
 Return JSON:
 {
@@ -215,10 +219,14 @@ export async function analyseCourseBriefWithAI(params: {
   provider?: AIProvider;
   model?: string;
 }): Promise<BriefAnalysisResult> {
+  const { templateFieldValues: _tfv, fieldStatusNotes: _fsn, analysis: _an, ...compactBrief } =
+    params.brief as any;
   const res = await aiRouter.execute({
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 1800,
+    timeoutMs: 32000,
     systemInstruction: `You are an instructional design reviewer auditing a Stage 1 Course Brief.
 STRICT RULES:
 - Treat supplied metadata (title, code, duration, target audience, accreditation) as protected. NEVER alter or invent values.
@@ -228,7 +236,7 @@ STRICT RULES:
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
     prompt: `Audit this Stage 1 Course Brief:
-${JSON.stringify(params.brief, null, 2)}
+${JSON.stringify(compactBrief)}
 
 Uploaded Sources:
 ${summarizeSourcesForPrompt(params.sources)}
@@ -277,6 +285,8 @@ export async function proposeCurriculumWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 3200,
+    timeoutMs: 40000,
     systemInstruction: `You are a Principal Curriculum Architect for eStudy South Africa.
 CRITICAL CURRICULUM PRESERVATION, SEQUENCING & DURATION RULES:
 1. Every subject topic supplied in the brief and sources is AUTHORITATIVE. NEVER silently omit, replace, or over-generalise required subject matter.
@@ -366,10 +376,19 @@ export async function auditCurriculumCoverageWithAI(params: {
     .map(s => s.trim())
     .filter(Boolean);
 
+  const compactModulesForCoverage = (params.curriculum.modules || []).map(m => ({
+    id: m.id,
+    order: m.order,
+    title: m.title,
+    topics: (m.topics || []).map(t => ({ title: t.title, subtopics: t.subtopics })),
+    lessons: (m.lessons || []).map(l => ({ id: l.id, title: l.title })),
+  }));
   const res = await aiRouter.execute({
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 1600,
+    timeoutMs: 32000,
     systemInstruction: `You are a strict Curriculum Coverage Auditor.
 Compare EVERY topic in the original brief and uploaded sources against the proposed curriculum modules/topics/lessons.
 Classify each topic accurately as:
@@ -384,7 +403,7 @@ Brief Purpose & Requirements: ${params.brief.purpose} | ${params.brief.learningR
 Sources: ${summarizeSourcesForPrompt(params.sources)}
 
 Proposed Curriculum:
-${JSON.stringify(params.curriculum.modules, null, 2)}
+${JSON.stringify(compactModulesForCoverage)}
 
 Return JSON:
 {
@@ -420,10 +439,21 @@ export async function generateOutcomesWithAI(params: {
   provider?: AIProvider;
   model?: string;
 }): Promise<LearningOutcomesPlan> {
+  const compactModulesForOutcomes = (params.curriculum.modules || []).map(m => ({
+    id: m.id,
+    order: m.order,
+    title: m.title,
+    purpose: m.purpose,
+    objectives: m.objectives,
+    topics: (m.topics || []).map(t => t.title),
+    lessons: (m.lessons || []).map(l => ({ title: l.title, durationMinutes: l.durationMinutes })),
+  }));
   const res = await aiRouter.execute({
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 2400,
+    timeoutMs: 36000,
     systemInstruction: `You are an instructional design specialist writing measurable learning outcomes.
 RULES:
 - Use measurable Bloom's taxonomy action verbs (e.g., Calculate, Diagnose, Demonstrate, Formulate, Evaluate, Implement, Inspect, Resolve).
@@ -439,7 +469,7 @@ Level: ${params.brief.experienceLevel} | Duration: ${params.brief.estimatedDurat
 SA Compliance: ${JSON.stringify(params.brief.saCompliance)}
 
 Approved Curriculum Modules:
-${JSON.stringify(params.curriculum.modules, null, 2)}
+${JSON.stringify(compactModulesForOutcomes)}
 
 Return JSON:
 {
@@ -495,11 +525,21 @@ export async function designAssessmentsWithAI(params: {
   items: AssessmentItem[];
 }> {
   const allOutcomes = [...params.outcomes.courseOutcomes, ...params.outcomes.moduleOutcomes];
+  const compactOutcomes = allOutcomes.map(o => ({
+    id: o.id,
+    code: o.code,
+    scope: o.scope,
+    moduleId: o.moduleId,
+    bloomLevel: o.bloomLevel,
+    statement: o.statement,
+  }));
 
   const res = await aiRouter.execute({
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 3200,
+    timeoutMs: 42000,
     systemInstruction: `You are an Assessment Architect for eStudy South Africa.
 Design a rigorous, balanced assessment strategy BEFORE course content is written.
 CRITICAL RULES:
@@ -526,7 +566,7 @@ Modules:
 ${JSON.stringify(params.curriculum.modules.map(m => ({ id: m.id, title: m.title, order: m.order })))}
 
 All Approved Outcomes (EVERY outcome ID must be assessed):
-${JSON.stringify(allOutcomes)}
+${JSON.stringify(compactOutcomes)}
 
 Return JSON:
 {
@@ -605,8 +645,8 @@ export async function generateModuleContentWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
-    timeoutMs: 45000,
-    maxTokens: 6000,
+    timeoutMs: 42000,
+    maxTokens: 4200,
     systemInstruction: `You are a senior subject-matter educator authoring Module ${params.modulePlan.order} of "${params.brief.title}" for "${params.brief.targetAudience}" (${params.brief.experienceLevel}).
 NON-NEGOTIABLE QUALITY, LEGAL & TECHNICAL ACCURACY STANDARDS:
 1. Teach EVERY topic, subtopic, and lesson in the approved module plan with authentic subject depth.
@@ -957,7 +997,7 @@ Course Outcomes:
 ${JSON.stringify(outcomes.map(o => ({ code: o.code, statement: o.statement })))}
 
 Assessment Overview:
-Knowledge ${assessments.knowledgeWeightPercent}% / Practical ${assessments.practicalWeightPercent}%, Proposed Pass Mark ${assessments.passRequirementPercent}% (Confirmed: ${Boolean(assessments.thresholdsConfirmed)})
+Knowledge ${assessments?.knowledgeWeightPercent ?? 50}% / Practical ${assessments?.practicalWeightPercent ?? 50}%, Proposed Pass Mark ${assessments?.passRequirementPercent ?? 70}% (Confirmed: ${Boolean(assessments?.thresholdsConfirmed)})
 
 Return JSON:
 {
@@ -1003,10 +1043,34 @@ export async function regenerateComponentWithAI(params: {
     currentItem = modContent.knowledgeChecks.find(k => k.id === params.targetId);
   }
 
+  if (params.targetType !== 'module' && !currentItem) {
+    throw new Error(`Target ${params.targetType.replace('_', ' ')} not found in module.`);
+  }
+
+  const promptItem =
+    params.targetType === 'module'
+      ? {
+          ...modContent,
+          lessons: (modContent.lessons || []).map(l => ({
+            ...l,
+            explanation: String(l.explanation || '').slice(0, 900),
+          })),
+        }
+      : currentItem;
+
+  const targetMaxTokens =
+    params.targetType === 'lesson'
+      ? 2400
+      : params.targetType === 'module'
+        ? 4200
+        : 1200;
+
   const res = await aiRouter.execute({
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: targetMaxTokens,
+    timeoutMs: 32000,
     systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
 Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules.
 If regenerating a knowledge_check, provide 4 distinct plausible workplace options without "All/None of the above" and a valid 0-based correctIndex.
@@ -1018,7 +1082,7 @@ Module ${modPlan.order}: ${modPlan.title}
 Developer Revision Request: ${params.instruction || 'Improve clarity, technical depth, workplace realism, and alignment to module outcomes.'}
 
 Current ${params.targetType} JSON to improve (preserve "id"):
-${JSON.stringify(currentItem, null, 2)}
+${JSON.stringify(promptItem, null, 2)}
 
 Return the improved JSON object ONLY.`,
   });
@@ -1392,11 +1456,13 @@ export async function extractTemplateFromDocumentWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 2400,
+    timeoutMs: 32000,
     systemInstruction: `You are an instructional-design template architect.
 Analyse the uploaded document and convert its structure into a reusable eStudy V2 CourseTemplate with modular sections, placeholders ({{...}}), and required/optional field flags.
 Return ONLY valid JSON.`,
     prompt: `Extract a reusable course template from "${params.fileName}":
-${params.extractedText.slice(0, 12000)}
+${params.extractedText.slice(0, 9000)}
 
 Return JSON:
 {
@@ -1469,6 +1535,8 @@ export async function draftCourseFromCopilotPromptWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 2600,
+    timeoutMs: 36000,
     systemInstruction: `You are the eStudy Course Copilot — helping instructional designers and first-time course creators turn a plain-language course idea into a complete, well-structured Stage 1 Course Brief, template placeholder values, and starter module outline.
 
 CRITICAL RULES:
@@ -1618,6 +1686,8 @@ export async function generateOrRefineTemplateWithCopilotAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
+    maxTokens: 2600,
+    timeoutMs: 36000,
     systemInstruction: `You are the eStudy Template Copilot — a senior instructional-design architect who designs reusable, Word-downloadable CourseTemplates for the eStudy Master Course Builder.
 
 CRITICAL DESIGN RULES:

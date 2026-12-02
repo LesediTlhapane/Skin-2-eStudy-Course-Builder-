@@ -150,7 +150,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             Course Development Workspace
           </h1>
           <p className="text-sm opacity-85 leading-relaxed">
-            Build outcomes-based, subject-specific learning programmes through a structured 7-stage process with curriculum coverage verification, outcome-to-assessment alignment, source grounding, and weighted quality assurance.
+            Build outcomes-based, subject-specific learning programmes through a structured 7-stage authoring workflow, aligned with the 12-stage eStudy workplace learning and development methodology.
           </p>
         </div>
 

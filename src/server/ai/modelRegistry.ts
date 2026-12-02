@@ -26,11 +26,22 @@ export const STATIC_MODEL_REGISTRY: AIModelMeta[] = [
     recommendedBadge: 'Backup Model',
   },
   {
-    id: 'qwen/qwen3.8-27b',
+    id: 'meta-llama/llama-4-scout-17b-16e-instruct',
     provider: 'groq',
-    displayName: 'Qwen 3.8 27B (Groq)',
+    displayName: 'Llama 4 Scout 17B (Groq High-TPM Backup)',
     description:
-      'Fast 27B reasoning and structured JSON model on Groq LPU with high throughput.',
+      'High-TPM (30K TPM) backup model on Groq LPU for automatic failover during burst rate limits.',
+    contextWindow: 131072,
+    enabledForCourseGeneration: true,
+    enabledForCopilot: true,
+    recommendedBadge: 'High-TPM Backup',
+  },
+  {
+    id: 'qwen/qwen3-32b',
+    provider: 'groq',
+    displayName: 'Qwen 3 32B (Groq)',
+    description:
+      'Fast 32B reasoning and structured JSON model on Groq LPU with independent quota bucket.',
     contextWindow: 131072,
     enabledForCourseGeneration: true,
     enabledForCopilot: true,

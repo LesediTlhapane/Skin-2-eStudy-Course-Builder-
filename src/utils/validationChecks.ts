@@ -843,6 +843,37 @@ export function runDomainQualityChecks(project: CourseProject): {
     pushUnique(compIssue.id, compIssue);
   }
 
+  // 8. METHODOLOGY STAGE 9: AI ETHICS, BIAS & HUMAN OVERSIGHT CHECK WHEN AI INTEGRATION IS ENABLED
+  const aiMode = project.brief?.aiIntegrationMode || 'none';
+  if (aiMode !== 'none' && modules.length > 0) {
+    const tfv = project.brief?.templateFieldValues || {};
+    const aiGovernanceCorpus = [
+      allText,
+      project.brief?.aiIntegrationRequirements || '',
+      tfv.aiResponsibleUseNotes || '',
+      tfv.privacyGovernanceNotes || '',
+      tfv.aiEthicsComplianceRisk || '',
+    ].join('\n');
+    const hasAiEthicsCoverage =
+      /\b(human oversight|human[- ]in[- ]the[- ]loop|human review|bias|privacy|confidential|hallucinat|verif|ethic|responsible ai|disclos)/i.test(
+        aiGovernanceCorpus
+      );
+    if (!hasAiEthicsCoverage) {
+      pushUnique('missing-ai-ethics-coverage', {
+        id: 'warn-missing-ai-ethics-coverage',
+        severity: 'warning',
+        prioritySeverity: 'high',
+        verificationOrigin: 'automated',
+        rule: 'AI Ethics, Bias & Human Oversight Coverage',
+        description: `AI integration mode is "${aiMode}", yet generated modules and governance notes lack explicit coverage of AI ethics, bias/hallucination risk, confidentiality, or human oversight.`,
+        stage: 5,
+        affectedSection: 'Stage 5 · AI Ethics & Responsible Use',
+        recommendedFix:
+          'Document human oversight checkpoints, data confidentiality limits, and AI bias/accuracy verification safeguards in Stage 1 or Stage 5.',
+      });
+    }
+  }
+
   const unverifiedStatClaims = issues.filter(i => i.id.startsWith('warn-unverified-stat-')).length;
 
   return {
@@ -1217,6 +1248,23 @@ export function runPedagogicalAndQualityChecks(project: CourseProject): {
         });
         termDefinitions.set(termKey, list);
       }
+    }
+
+    // Methodology Stage 6: Ensure every generated module includes workplace scenarios or case studies
+    if ((mod.scenarios?.length || 0) === 0 && (mod.workplaceCaseStudies?.length || 0) === 0) {
+      addIssue({
+        id: `warn-missing-module-scenarios-${mod.moduleNumber}`,
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Module & Scenario Development Coverage',
+        description: `Module ${mod.moduleNumber} ("${mod.title}") has no workplace scenarios or case studies to anchor applied workplace decision-making.`,
+        stage: 5,
+        moduleNumber: mod.moduleNumber,
+        affectedSection: `Stage 5 · Module ${mod.moduleNumber} Scenarios`,
+        recommendedFix:
+          'Add at least one role-specific workplace scenario or case study with model debrief/facilitator notes in Stage 5.',
+      });
     }
 
     // Learner vs Facilitator separation in Stage 5

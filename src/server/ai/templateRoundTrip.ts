@@ -1,9 +1,22 @@
 import { aiRouter } from './aiRouter.js';
 import type {
   AIProvider,
+  AssessmentItem,
+  AssessmentPlan,
+  BloomLevel,
   CourseBrief,
   CourseTemplate,
+  CurriculumLessonPlan,
   CurriculumModulePlan,
+  FieldStatus,
+  GeneratedLessonContent,
+  GeneratedModuleContent,
+  GeneratedScenarioContent,
+  LearningContentPlan,
+  LearningOutcome,
+  LearningOutcomesPlan,
+  SourceDocument,
+  WorkflowStage,
 } from '../../types.js';
 
 export interface ParsedFilledTemplateResult {
@@ -12,8 +25,13 @@ export interface ParsedFilledTemplateResult {
   matchedTemplateName?: string;
   brief: Partial<CourseBrief>;
   templateFieldValues: Record<string, string>;
+  sources: SourceDocument[];
   suggestedModules: CurriculumModulePlan[];
+  outcomes: Partial<LearningOutcomesPlan>;
+  assessments: Partial<AssessmentPlan>;
+  content: Partial<LearningContentPlan>;
   populatedCount: number;
+  populatedStages: WorkflowStage[];
 }
 
 function isPlaceholderValue(val: string): boolean {
@@ -26,6 +44,13 @@ function isPlaceholderValue(val: string): boolean {
   if (/^\{\{[\s\S]*\}\}$/.test(trimmed)) return true;
   if (/^(your entry|type here|insert here|n\/a\s*-\s*placeholder)$/i.test(trimmed)) return true;
   return false;
+}
+
+function stripTemplateHintSuffix(val: string): string {
+  return val
+    .replace(/\s*←\s*e\.g\.[^\n]*$/gim, '')
+    .replace(/\s*←\s*e\.g\..*$/i, '')
+    .trim();
 }
 
 function normalizeAiMode(raw: string): 'none' | 'optional' | 'core' | undefined {
@@ -41,10 +66,34 @@ function normalizeAiMode(raw: string): 'none' | 'optional' | 'core' | undefined 
   ) {
     return 'core';
   }
-  if (lower === 'optional' || lower.startsWith('optional ') || lower.includes('applied') || lower.includes('awareness')) {
+  if (
+    lower === 'optional' ||
+    lower.startsWith('optional ') ||
+    lower.includes('applied') ||
+    lower.includes('awareness')
+  ) {
     return 'optional';
   }
   return undefined;
+}
+
+function deriveFieldStatusFromText(raw: string): FieldStatus {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return 'to_be_confirmed';
+  if (/^(?:not applicable|n\/a)\b/i.test(lower)) return 'not_applicable';
+  if (/\b(?:to be confirmed|tbc)\b/i.test(lower)) return 'to_be_confirmed';
+  if (/\brequires\s+sme\b|\brequires\s+stakeholder\b|\brequires\s+accreditation\b/i.test(lower)) {
+    return 'requires_sme_validation';
+  }
+  return 'confirmed';
+}
+
+function isConcreteValue(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || isPlaceholderValue(trimmed)) return false;
+  const status = deriveFieldStatusFromText(trimmed);
+  return status === 'confirmed';
 }
 
 function extractAndParseJSON<T = any>(rawText: string): T {
@@ -61,6 +110,577 @@ function extractAndParseJSON<T = any>(rawText: string): T {
   }
 }
 
+function cleanLine(line: string): string {
+  return line.replace(/\t\|(?:\t|$)/g, ' ').replace(/\s+$/g, '').trim();
+}
+
+const V9_STRUCTURAL_STOP_PATTERNS: RegExp[] = [
+  /^(?:1\.\s+IDENTIFY|2\.\s+SOURCES|3\.\s+COURSE STRUCTURE|4\.\s+MODULE STRUCTURE|5\.\s+LEARNING DESIGN|6\.\s+ETHICS|7\.\s+OUTPUT FORMAT|8\.\s+FINAL OUTPUT|9\.\s+CUSTOMISATION GUIDE)/i,
+  /^(?:1\.[1-4]|2\.[1-3]|3\.[1-9]|4\.\d+(?:\.\d+)?|5\.[1-3]|6\.[12]|7\.[1-5]|8\.1|9\.1)\s+[A-Z]/i,
+  /^MODULE\s+\d+\s*[:\-–]/i,
+  /^(?:HOW TO USE THIS TEMPLATE|FINAL EXECUTION COMMAND|GLOBAL RULE\b|Reference Course \(Already Built\)|Example \(Financial Literacy|Financial Literacy Example:|WORKPLACE LEARNING AND DEVELOPMENT PROCESS FLOW|STEP-BY-STEP USAGE:|END OF MASTER PROMPT)/i,
+  /^(?:This level must be consistent|Mandatory:|The AI must (?:generate|not claim)|If requirements are missing|For QCTO-aligned occupational|Do not invent qualification codes)/i,
+  // All known v9.0 prompt labels across Sections 1-7
+  /^Complete the following statement:/i,
+  /^Root causes of the problem:/i,
+  /^Process or system failures involved:/i,
+  /^Skills or knowledge gaps:/i,
+  /^Organisational or environmental constraints:/i,
+  /^AI literacy gap\b/i,
+  /^Data and digital readiness\b/i,
+  /^Ethical or compliance risks introduced by AI/i,
+  /^Specify the regulatory or standards framework applicable to this course:/i,
+  /^AI tools or platforms used in this domain:/i,
+  /^Relevant AI ethics framework:/i,
+  /^Industry case studies or use cases:/i,
+  /^Purpose of the course:/i,
+  /^Workplace relevance:/i,
+  /^Expected performance improvement:/i,
+  /^AI or technology angle of this course:/i,
+  /^What the course covers:/i,
+  /^Why it is important in today's AI-enabled workplace:/i,
+  /^How it improves job performance:/i,
+  /^Scope of learning:/i,
+  /^Key competencies developed:/i,
+  /^Real workplace application:/i,
+  /^AI-specific skills built in this course:/i,
+  /^Job roles:/i,
+  /^Departments:/i,
+  /^Experience level:/i,
+  /^AI familiarity assumed:/i,
+  /^Required knowledge:/i,
+  /^Required experience:/i,
+  /^Tool \/ system familiarity:/i,
+  /^Digital literacy minimum:/i,
+  /^Definition of the problem area:/i,
+  /^Workplace context:/i,
+  /^Core concepts and terminology:/i,
+  /^Causes and contributing factors:/i,
+  /^Early warning signs or indicators:/i,
+  /^Organisational impact:/i,
+  /^What AI is and is not \(demystification\):/i,
+  /^How AI is used in this specific domain:/i,
+  /^Key AI tools relevant to this course:/i,
+  /^Responsible and ethical AI use principles:/i,
+  /^Tools and techniques relevant to this role:/i,
+  /^Step-by-step workplace procedures:/i,
+  /^Role responsibilities \(manager vs employee\):/i,
+  /^Communication approaches:/i,
+  /^Support mechanisms available:/i,
+  /^Implementation strategies:/i,
+  /^Workplace rollout methods:/i,
+  /^Monitoring and evaluation approach:/i,
+  /^Continuous improvement practices:/i,
+  /^How learners stay current with AI developments in this domain:/i,
+  /^Organisational AI policy or governance framework:/i,
+  /^Feedback loop — how AI tool performance is reviewed:/i,
+  /^Interactive AI tool demonstrations or simulations:/i,
+  /^Prompt engineering exercises \(if applicable\):/i,
+  /^AI output evaluation tasks/i,
+  /^Human-AI collaboration activities:/i,
+  /^Confidentiality requirements relevant to this domain:/i,
+  /^Data privacy principles:/i,
+  /^Ethical workplace behaviour standards:/i,
+  /^Psychological safety considerations:/i,
+  /^Responsible decision-making principles:/i,
+  /^Accountability in workplace actions:/i,
+  /^Bias and fairness/i,
+  /^Transparency/i,
+  /^Human oversight/i,
+  /^Data sovereignty and consent/i,
+  /^AI and job displacement/i,
+  /^Applicable AI governance framework:/i,
+  /^Reading level appropriate for target audience:/i,
+  /^Accreditation \/ Standards Body:/i,
+  /^Qualification \/ Programme \/ Unit Standard:/i,
+  /^NQF Level:/i,
+  /^Accreditation \/ Standards Requirements:/i,
+  /^Required Learning Structure:/i,
+  /^Assessment Requirements:/i,
+];
+
+function captureBlockFromText(
+  sourceText: string,
+  triggerPattern: RegExp,
+  options?: {
+    stopPatterns?: RegExp[];
+    skipPatterns?: RegExp[];
+    allowColonLabelInline?: boolean;
+  }
+): string {
+  const lines = sourceText.split('\n');
+  const stopPatterns = options?.stopPatterns || [];
+  const skipPatterns = options?.skipPatterns || [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = cleanLine(lines[i]);
+    if (!triggerPattern.test(rawLine)) continue;
+
+    const collected: string[] = [];
+
+    // Check if value is inline on the same line after the trigger label (e.g., "Root causes: Manual data entry")
+    if (options?.allowColonLabelInline !== false) {
+      const m = rawLine.match(triggerPattern);
+      if (m) {
+        const remainder = stripTemplateHintSuffix(rawLine.slice(m[0].length).replace(/^[:\-–\s]+/, '').trim());
+        const isHeadingTag =
+          /^\((?:NEW(?:\s*[—–-][^)]*)?|if available|if applicable|Minimum[^)]*|Optional|Required)\)$/i.test(
+            remainder
+          );
+        if (
+          remainder &&
+          !isHeadingTag &&
+          !isPlaceholderValue(remainder) &&
+          !skipPatterns.some(p => p.test(remainder))
+        ) {
+          collected.push(remainder);
+        }
+      }
+    }
+
+    let inCalloutBox = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const rawNext = lines[j];
+      const line = cleanLine(rawNext);
+
+      if (!line) {
+        if (inCalloutBox && rawNext.includes('\t|')) {
+          inCalloutBox = false;
+        }
+        continue;
+      }
+
+      if (/^(?:Example \(Financial Literacy|Financial Literacy Example:|Reference Course \(Already Built\))/i.test(line)) {
+        inCalloutBox = !rawNext.includes('\t|');
+        if (collected.length > 0) break;
+        continue;
+      }
+      if (inCalloutBox) {
+        if (rawNext.includes('\t|')) {
+          inCalloutBox = false;
+        }
+        continue;
+      }
+
+      if (stopPatterns.some(p => p.test(line))) break;
+      if (skipPatterns.some(p => p.test(line))) continue;
+      if (V9_STRUCTURAL_STOP_PATTERNS.some(p => p.test(line) && !triggerPattern.test(line))) {
+        break;
+      }
+
+      // Also stop if a multi-column table starts (contains >= 2 tab-pipe cell delimiters)
+      if ((rawNext.match(/\t\|/g) || []).length >= 2) break;
+
+      const cleaned = stripTemplateHintSuffix(line);
+      if (!cleaned || isPlaceholderValue(cleaned)) continue;
+      // Ignore template's static instruction lines if accidentally included
+      if (/^←\s*e\.g\./i.test(cleaned)) continue;
+      collected.push(cleaned);
+    }
+
+    const joined = collected.join('\n').trim();
+    if (joined && !isPlaceholderValue(joined)) {
+      return joined;
+    }
+  }
+  return '';
+}
+
+function sliceSection(text: string, startRegex: RegExp | RegExp[], endRegexes: RegExp[]): string {
+  const candidates = Array.isArray(startRegex) ? startRegex : [startRegex];
+  let startMatch: RegExpMatchArray | null = null;
+  for (const rx of candidates) {
+    const m = text.match(rx);
+    if (m && m.index !== undefined) {
+      startMatch = m;
+      break;
+    }
+  }
+  if (!startMatch || startMatch.index === undefined) return '';
+  const startIdx = startMatch.index;
+  let endIdx = text.length;
+  const tail = text.slice(startIdx + startMatch[0].length);
+  for (const endRx of endRegexes) {
+    const em = tail.match(endRx);
+    if (em && em.index !== undefined) {
+      endIdx = Math.min(endIdx, startIdx + startMatch[0].length + em.index);
+    }
+  }
+  return text.slice(startIdx, endIdx);
+}
+
+/**
+ * Extracts table rows from a bounded section slice after a matching header row.
+ * Preserves multi-paragraph cell content because row boundaries end with `\t|\t\n` (or `\t|\n`).
+ */
+function extractStructuredTableRows(
+  sectionSlice: string,
+  headerRowRegex: RegExp,
+  expectedMinCols: number
+): string[][] {
+  if (!sectionSlice) return [];
+  const headerMatch = sectionSlice.match(headerRowRegex);
+  if (!headerMatch || headerMatch.index === undefined) return [];
+
+  const afterHeaderIdx = headerMatch.index + headerMatch[0].length;
+  const rest = sectionSlice.slice(afterHeaderIdx).replace(/^\s*\n/, '');
+  const rawRowChunks = rest.split(/\t\|\t?(?:\n|$)/);
+  const rows: string[][] = [];
+
+  for (const chunk of rawRowChunks) {
+    const trimmedChunk = chunk.trim();
+    if (!trimmedChunk) continue;
+    // Stop as soon as we reach non-table prose (zero cell delimiters inside chunk)
+    const firstPipeIdx = trimmedChunk.indexOf('\t|');
+    if (firstPipeIdx === -1) break;
+    const beforeFirstPipe = trimmedChunk.slice(0, firstPipeIdx);
+    if (beforeFirstPipe.includes('\n')) {
+      const preLines = beforeFirstPipe.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const hasSectionOrProseBreak = preLines
+        .slice(0, -1)
+        .some(l =>
+          /^(?:\d+(?:\.\d+)*\s+[A-Z]|MODULE\s+\d+|END OF MASTER PROMPT|Example \(|Financial Literacy|Reference Course|Mandatory:|Before submitting)/i.test(
+            l
+          )
+        );
+      if (hasSectionOrProseBreak) break;
+    }
+
+    const cells = chunk
+      .split(/\t\|\t?/)
+      .map(c => c.trim());
+
+    if (cells.length < expectedMinCols) break;
+    rows.push(cells);
+  }
+
+  return rows;
+}
+
+function inferBloomLevelFromText(text: string): { verb: string; bloom: BloomLevel } {
+  const lower = text.toLowerCase();
+  const table: Array<{ bloom: BloomLevel; verbs: string[] }> = [
+    { bloom: 'Create', verbs: ['design', 'formulate', 'develop', 'architect', 'construct', 'build', 'create'] },
+    { bloom: 'Evaluate', verbs: ['evaluate', 'critique', 'audit', 'verify', 'assess', 'validate', 'justify'] },
+    { bloom: 'Analyze', verbs: ['analyse', 'analyze', 'diagnose', 'troubleshoot', 'investigate', 'compare', 'differentiate'] },
+    { bloom: 'Apply', verbs: ['apply', 'implement', 'configure', 'execute', 'operate', 'use', 'demonstrate', 'calculate'] },
+    { bloom: 'Understand', verbs: ['explain', 'summarise', 'summarize', 'describe', 'interpret', 'classify'] },
+    { bloom: 'Remember', verbs: ['identify', 'define', 'list', 'recall', 'state'] },
+  ];
+
+  for (const entry of table) {
+    for (const verb of entry.verbs) {
+      if (new RegExp(`\\b${verb}\\b`, 'i').test(lower)) {
+        return {
+          verb: verb.charAt(0).toUpperCase() + verb.slice(1),
+          bloom: entry.bloom,
+        };
+      }
+    }
+  }
+  return { verb: 'Apply', bloom: 'Apply' };
+}
+
+function toObservableOutcomeStatement(rawText: string): { verb: string; bloom: BloomLevel; statement: string } {
+  const cleaned = rawText
+    .replace(/^[-•*\d.)]+\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const normalizedLead = cleaned
+    .replace(/^(?:ability to|learners will be able to|be able to)\s+/i, '')
+    .replace(/^(?:understand|know about|learn about)\s+/i, 'explain and apply ');
+  const { verb, bloom } = inferBloomLevelFromText(normalizedLead);
+  const firstWord = normalizedLead.split(/\s+/)[0]?.toLowerCase() || '';
+  const startsWithObservable = /^(apply|analyse|analyze|assess|audit|build|calculate|classify|compare|configure|construct|create|critique|define|demonstrate|describe|design|develop|diagnose|differentiate|evaluate|execute|explain|formulate|identify|implement|interpret|investigate|justify|list|operate|troubleshoot|use|validate|verify)$/i.test(
+    firstWord
+  );
+  const statement = startsWithObservable
+    ? normalizedLead.charAt(0).toUpperCase() + normalizedLead.slice(1)
+    : `${verb} ${normalizedLead.charAt(0).toLowerCase()}${normalizedLead.slice(1)}`;
+  return { verb, bloom, statement };
+}
+
+function splitListItems(raw: string): string[] {
+  if (!raw || isPlaceholderValue(raw)) return [];
+  const byLines = raw
+    .split(/\n+/)
+    .map(l => l.replace(/^[-•*]\s*/, '').replace(/^\d+[.)]\s*/, '').trim())
+    .filter(l => l.length > 0 && !isPlaceholderValue(l));
+
+  if (byLines.length > 1) return byLines;
+  return raw
+    .split(/[;\n]+/)
+    .map(s => s.replace(/^[-•*]\s*/, '').trim())
+    .filter(s => s.length > 0 && !isPlaceholderValue(s));
+}
+
+function parseEstimatedMinutesFromDuration(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower.includes('to be confirmed') || lower === 'tbc') return null;
+  const hr = lower.match(/(\d+(?:\.\d+)?)\s*(?:hr|hrs|hour|hours)\b/i);
+  if (hr) return Math.round(Number(hr[1]) * 60);
+  const day = lower.match(/(\d+(?:\.\d+)?)\s*(?:day|days)\b/i);
+  if (day) return Math.round(Number(day[1]) * 420);
+  const min = lower.match(/(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes)\b/i);
+  if (min) return Math.round(Number(min[1]));
+  return null;
+}
+
+function parseScenariosFromBlock(
+  rawText: string,
+  contextType: 'Workplace' | 'AI Application'
+): GeneratedScenarioContent[] {
+  if (!rawText || isPlaceholderValue(rawText)) return [];
+  const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
+  const entries: string[] = [];
+  let current: string[] = [];
+
+  for (const line of lines) {
+    const startsNew =
+      /^(?:Scenario\s*\d+|AI\s+Scenario\s*\d+|\d+[.)]\s+[A-Z]|[-•*]\s*(?:Scenario\s*\d+|Title:))/i.test(
+        line
+      );
+    if (startsNew && current.length > 0) {
+      entries.push(current.join('\n'));
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) entries.push(current.join('\n'));
+
+  const chunks = entries.length > 0 ? entries : [rawText.trim()];
+  return chunks
+    .filter(c => !isPlaceholderValue(c))
+    .map((chunk, idx) => {
+      const firstLine = chunk.split('\n')[0].replace(/^\d+[.)]\s*/, '').replace(/^[-•*]\s*/, '').trim();
+      const withoutScenarioPrefix = firstLine.replace(/^(?:AI\s+)?Scenario\s*\d+\s*[:\-–.]\s*/i, '').trim();
+      const titlePart =
+        withoutScenarioPrefix.split(/\s[—–-]\s|\s*(?:Situation|Context)\s*:/i)[0]?.trim() ||
+        firstLine.split(/\s[—–-]\s/)[0]?.trim() ||
+        `${contextType} Scenario ${idx + 1}`;
+      const sitMatch = chunk.match(/Situation\s*:\s*([^\n]+(?:\n(?!(?:Challenge|Decision|Debrief)\s*:)[^\n]+)*)/i);
+      const chalMatch = chunk.match(/Challenge\s*:\s*([^\n]+(?:\n(?!(?:Decision|Debrief)\s*:)[^\n]+)*)/i);
+      const decMatch = chunk.match(/Decision(?:\s+point)?\s*:\s*([^\n]+(?:\n(?!Debrief\s*:)[^\n]+)*)/i);
+      const debMatch = chunk.match(/Debrief\s*:\s*([\s\S]+)$/i);
+
+      return {
+        id: `scen-v9-${contextType === 'AI Application' ? 'ai' : 'wp'}-${idx + 1}`,
+        title: titlePart.slice(0, 120),
+        contextType,
+        situation: sitMatch ? sitMatch[1].trim() : chunk,
+        challenge: chalMatch
+          ? chalMatch[1].trim()
+          : `Evaluate technical and operational trade-offs in "${titlePart.slice(0, 80)}".`,
+        decisionPrompt: decMatch
+          ? decMatch[1].trim()
+          : `What corrective engineering or governance action should be taken before proceeding?`,
+        modelDebrief: debMatch
+          ? debMatch[1].trim()
+          : `Debrief grounded in uploaded template: ${chunk}`,
+        keyTakeaway: firstLine.slice(0, 180),
+      };
+    });
+}
+
+function parseTerminologyPairs(rawText: string): Array<{ term: string; definition: string }> {
+  if (!rawText || isPlaceholderValue(rawText)) return [];
+  const items = splitListItems(rawText);
+  return items.slice(0, 12).map(item => {
+    const colonIdx = item.indexOf(':');
+    const dashMatch = item.match(/\s+[—–-]\s+/);
+    if (colonIdx > 1 && colonIdx < 60) {
+      return {
+        term: item.slice(0, colonIdx).trim(),
+        definition: item.slice(colonIdx + 1).trim() || item.trim(),
+      };
+    }
+    if (dashMatch && dashMatch.index !== undefined && dashMatch.index > 1 && dashMatch.index < 60) {
+      return {
+        term: item.slice(0, dashMatch.index).trim(),
+        definition: item.slice(dashMatch.index + dashMatch[0].length).trim() || item.trim(),
+      };
+    }
+    return {
+      term: item.slice(0, 70),
+      definition: `Core concept defined in the uploaded course specification (${item}).`,
+    };
+  });
+}
+
+function parseAssessmentWeightAndPassMark(
+  weightingText: string,
+  descriptionText: string,
+  extraNotesText: string
+): { weightPercent: number | null; passMarkPercent: number | null; isUngradedOrFormative: boolean } {
+  const combined = `${weightingText}\n${descriptionText}\n${extraNotesText}`;
+  const isUngradedOrFormative =
+    /\bungraded\b/i.test(weightingText) ||
+    (/\bformative\b/i.test(weightingText) && !/\d+\s*%/.test(weightingText));
+
+  let passMarkPercent: number | null = null;
+  const passRegexes = [
+    /pass\s*(?:mark|requirement|threshold|grade)\s*[:=\-of is]*\s*(\d{1,3})\s*%/i,
+    /(\d{1,3})\s*%\s*pass(?:\s*(?:mark|requirement|threshold))?/i,
+    /minimum\s+(?:score|mark)\s*(?:of|:)?\s*(\d{1,3})\s*%/i,
+  ];
+  for (const rx of passRegexes) {
+    const m = combined.match(rx);
+    if (m) {
+      const n = Number(m[1]);
+      if (n >= 1 && n <= 100) {
+        passMarkPercent = n;
+        break;
+      }
+    }
+  }
+
+  let weightPercent: number | null = null;
+  const explicitWeightMatch = weightingText.match(
+    /(?:weight(?:ing)?|counts)\s*[:=\-of]*\s*(\d{1,3})\s*%/i
+  );
+  if (explicitWeightMatch) {
+    const n = Number(explicitWeightMatch[1]);
+    if (n >= 0 && n <= 100) weightPercent = n;
+  } else {
+    // Strip explicit pass-mark substring before reading standalone percentage
+    const withoutPass = weightingText
+      .replace(/pass\s*(?:mark|requirement|threshold|grade)\s*[:=\-of is]*\s*\d{1,3}\s*%/gi, '')
+      .replace(/\d{1,3}\s*%\s*pass(?:\s*(?:mark|requirement|threshold))?/gi, '');
+    const pctMatch = withoutPass.match(/(\d{1,3})\s*%/);
+    if (pctMatch) {
+      const n = Number(pctMatch[1]);
+      if (n >= 0 && n <= 100) weightPercent = n;
+    }
+  }
+
+  return { weightPercent, passMarkPercent, isUngradedOrFormative };
+}
+
+interface ExtractedSection4Module {
+  order: number;
+  title: string;
+  fields: Record<string, string>;
+  rawText: string;
+}
+
+function parseSection4Modules(section4Text: string): ExtractedSection4Module[] {
+  if (!section4Text) return [];
+  const lines = section4Text.split('\n');
+  const markers: Array<{ order: number; title: string; lineIdx: number }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const cleaned = cleanLine(lines[i]);
+    const m = cleaned.match(/^MODULE\s+(\d+)\s*[:\-–]\s*(.+)$/i);
+    if (m) {
+      markers.push({
+        order: Number(m[1]),
+        title: m[2].trim(),
+        lineIdx: i,
+      });
+    }
+  }
+
+  const results: ExtractedSection4Module[] = [];
+  for (let idx = 0; idx < markers.length; idx++) {
+    const startLine = markers[idx].lineIdx;
+    const endLine = idx + 1 < markers.length ? markers[idx + 1].lineIdx : lines.length;
+    const blockText = lines.slice(startLine, endLine).join('\n');
+    const fields: Record<string, string> = {};
+
+    const labelPairs: Array<{ key: string; trigger: RegExp; stops?: RegExp[] }> = [
+      // Module 1 (4.1.x)
+      { key: 'problemDefinition', trigger: /^Definition of the problem area:/i },
+      { key: 'workplaceContext', trigger: /^Workplace context:/i },
+      { key: 'coreTerms', trigger: /^Core concepts and terminology:/i },
+      { key: 'causesAndFactors', trigger: /^Causes and contributing factors:/i },
+      { key: 'warningSigns', trigger: /^Early warning signs or indicators:/i },
+      { key: 'organisationalImpact', trigger: /^Organisational impact:/i },
+      { key: 'aiDemystification', trigger: /^What AI is and is not \(demystification\):/i },
+      { key: 'aiInDomain', trigger: /^How AI is used in this specific domain:/i },
+      { key: 'aiToolsOverview', trigger: /^Key AI tools relevant to this course:/i },
+      { key: 'responsibleAiPrinciples', trigger: /^Responsible and ethical AI use principles:/i },
+      // Module 2 (4.2.x)
+      { key: 'toolsAndTechniques', trigger: /^Tools and techniques relevant to this role:/i },
+      { key: 'procedureSteps', trigger: /^Step-by-step workplace procedures:/i },
+      { key: 'roleResponsibilities', trigger: /^Role responsibilities \(manager vs employee\):/i },
+      { key: 'communicationApproach', trigger: /^Communication approaches:/i },
+      { key: 'supportMechanisms', trigger: /^Support mechanisms available:/i },
+      {
+        key: 'workplaceScenarios',
+        trigger: /^4\.2\.2 Workplace Scenarios/i,
+        stops: [/^4\.2\.3\b/i],
+      },
+      {
+        key: 'aiScenarios',
+        trigger: /^4\.2\.3 AI Application Scenarios/i,
+      },
+      // Module 3 (4.3.x)
+      { key: 'implementationStrategy', trigger: /^Implementation strategies:/i },
+      { key: 'rolloutMethod', trigger: /^Workplace rollout methods:/i },
+      { key: 'monitoringEvaluation', trigger: /^Monitoring and evaluation approach:/i },
+      { key: 'improvementCycle', trigger: /^Continuous improvement practices:/i },
+      {
+        key: 'mandatoryDeliverables',
+        trigger: /^4\.3\.2 Mandatory Deliverables/i,
+        stops: [/^4\.3\.3\b/i],
+      },
+      {
+        key: 'continuousAiLearning',
+        trigger: /^How learners stay current with AI developments in this domain:/i,
+      },
+      {
+        key: 'aiGovernanceFramework',
+        trigger: /^Organisational AI policy or governance framework:/i,
+      },
+      {
+        key: 'aiFeedbackLoop',
+        trigger: /^Feedback loop — how AI tool performance is reviewed:/i,
+      },
+    ];
+
+    for (const pair of labelPairs) {
+      const val = captureBlockFromText(blockText, pair.trigger, {
+        stopPatterns: pair.stops,
+        skipPatterns: [
+          /^Each scenario must include a situation/i,
+          /^Include at least 2 scenarios demonstrating AI tools/i,
+          /^Module \d+ must include all of the following:/i,
+          /^For AI-integrated courses, Module 1 must also include:/i,
+          /^Because AI evolves rapidly, Module 3 must address:/i,
+        ],
+      });
+      if (val) fields[pair.key] = val;
+    }
+
+    // For custom Module 4+ (no standard 4.1/4.2/4.3 prompt labels matched), preserve module body text cleanly
+    if (Object.keys(fields).length === 0) {
+      const genericLines = lines
+        .slice(startLine + 1, endLine)
+        .map(l => stripTemplateHintSuffix(cleanLine(l)))
+        .filter(
+          l =>
+            l.length > 0 &&
+            !isPlaceholderValue(l) &&
+            !/^Example \(Financial Literacy|^Financial Literacy Example:/i.test(l)
+        );
+      if (genericLines.length > 0) {
+        fields.customBody = genericLines.join('\n');
+      }
+    }
+
+    results.push({
+      order: markers[idx].order,
+      title: markers[idx].title,
+      fields,
+      rawText: blockText,
+    });
+  }
+
+  return results;
+}
+
 function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateResult | null {
   const isOfficialV9 =
     /MASTER COURSE GENERATION PROMPT/i.test(extractedText) ||
@@ -72,323 +692,1525 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
   const brief: Partial<CourseBrief> = {};
   const saCompliancePatch: Record<string, any> = {};
   const templateFieldValues: Record<string, string> = {};
-  const suggestedModules: CurriculumModulePlan[] = [];
+  const fieldStatuses: Record<string, FieldStatus> = {};
+  const fieldStatusNotes: Record<string, string> = {};
 
-  const segments = extractedText.split(/\t\|(?:\t|$)/);
+  // Slice major sections for accurate bounded extraction across the full document (with subsection fallbacks for partial v9.0 uploads)
+  const sec1Text = sliceSection(
+    extractedText,
+    [/1\.\s+IDENTIFY PROBLEM/i, /1\.1\s+Required Problem Statement/i],
+    [/2\.\s+SOURCES OF INFORMATION/i, /2\.1\s+Reference Links/i, /3\.\s+COURSE STRUCTURE/i, /3\.1\s+Course Details/i]
+  );
+  const sec2Text = sliceSection(
+    extractedText,
+    [/2\.\s+SOURCES OF INFORMATION/i, /2\.1\s+Reference Links/i, /2\.2\s+Industry/i],
+    [/3\.\s+COURSE STRUCTURE/i, /3\.1\s+Course Details/i]
+  );
+  const sec3Text = sliceSection(
+    extractedText,
+    [/3\.\s+COURSE STRUCTURE/i, /3\.1\s+Course Details/i, /3\.2\s+Course Overview/i],
+    [/4\.\s+MODULE STRUCTURE/i, /4\.1\s+Core Module/i, /5\.\s+LEARNING DESIGN/i, /5\.3\s+Assessment Design/i, /7\.\s+OUTPUT FORMAT/i, /7\.5\s+Accreditation/i]
+  );
+  const sec4Text = sliceSection(
+    extractedText,
+    [/4\.\s+MODULE STRUCTURE/i, /4\.1\s+Core Module/i],
+    [/5\.\s+LEARNING DESIGN/i, /5\.1\s+/i, /5\.2\s+/i, /5\.3\s+Assessment Design/i]
+  );
+  const sec5Text = sliceSection(
+    extractedText,
+    [/5\.\s+LEARNING DESIGN REQUIREMENTS/i, /5\.1\s+Instructional/i, /5\.2\s+AI-Enhanced/i, /5\.3\s+Assessment Design/i],
+    [/6\.\s+ETHICS,\s*COMPLIANCE/i, /6\.1\s+/i, /7\.\s+OUTPUT FORMAT/i, /7\.4\s+/i, /7\.5\s+Accreditation/i]
+  );
+  const sec6Text = sliceSection(
+    extractedText,
+    [/6\.\s+ETHICS,\s*COMPLIANCE/i, /6\.1\s+Core Ethics/i, /6\.2\s+AI Ethics/i],
+    [/7\.\s+OUTPUT FORMAT RULES/i, /7\.4\s+/i, /7\.5\s+Accreditation/i]
+  );
+  const sec7Text = sliceSection(
+    extractedText,
+    [/7\.\s+OUTPUT FORMAT RULES/i, /7\.4\s+Accessibility/i, /7\.5\s+Accreditation/i],
+    [/8\.\s+FINAL OUTPUT REQUIREMENT/i, /8\.1\s+Quality Assurance/i, /9\.\s+CUSTOMISATION/i, /END OF MASTER PROMPT/i]
+  );
+  const sec8Text = sliceSection(
+    extractedText,
+    [/8\.\s+FINAL OUTPUT REQUIREMENT/i, /8\.1\s+Quality Assurance/i],
+    [/9\.\s+CUSTOMISATION GUIDE/i, /9\.1\s+Courses Built/i, /END OF MASTER PROMPT/i]
+  );
+  const sec9Text = sliceSection(
+    extractedText,
+    [/9\.\s+CUSTOMISATION GUIDE/i, /9\.1\s+Courses Built/i],
+    [/END OF MASTER PROMPT/i]
+  );
 
-  // 1. Parse 3.1 Course Details table & 3.9 Module Overview Table via table cell segments
-  if (segments.length >= 2) {
-    for (let i = 0; i < segments.length - 1; i++) {
-      const cellLabel = segments[i].split('\n').pop()?.trim().toLowerCase() || '';
-      const cellVal = segments[i + 1].trim();
+  // ---------------------------------------------------------------------------
+  // STAGE 1: 3.1 Course Details table + Sections 1, 2, 3, 6, 7, 8, 9
+  // ---------------------------------------------------------------------------
+  const detailsRows = extractStructuredTableRows(
+    sec3Text || extractedText,
+    /^Field\t\|\tYour Input\t\|\t?\r?\n/im,
+    2
+  );
+  for (const row of detailsRows) {
+    const cellLabel = (row[0] || '').trim().toLowerCase();
+    const cellVal = stripTemplateHintSuffix((row[1] || '').trim());
+    if (!cellLabel || isPlaceholderValue(cellVal)) continue;
 
-      if (!isPlaceholderValue(cellVal)) {
-        if (cellLabel === 'course name') brief.title = cellVal;
-        else if (cellLabel === 'course code / id') brief.code = cellVal;
-        else if (cellLabel === 'industry / domain') brief.industryDomain = cellVal;
-        else if (cellLabel === 'target role group') {
-          brief.targetJobRoles = cellVal;
-          if (!brief.targetAudience) brief.targetAudience = cellVal;
-        } else if (cellLabel === 'ai integration level') {
-          const mode = normalizeAiMode(cellVal);
-          if (mode) brief.aiIntegrationMode = mode;
-          brief.aiIntegrationRequirements = cellVal;
-        } else if (cellLabel.startsWith('accreditation / qualification')) {
-          templateFieldValues.accreditationAlignmentNotes = cellVal;
-        } else if (cellLabel === 'language(s)') brief.language = cellVal;
-        else if (cellLabel === 'estimated duration') brief.estimatedDuration = cellVal;
-      }
-    }
-
-    // Parse 3.9 Module Overview Table rows: "1\t|\tTitle\t|\tPurpose\t|\tKey Skills\t|\t"
-    for (let i = 0; i < segments.length - 3; i++) {
-      const firstCellTail = segments[i].split('\n').pop()?.trim() || '';
-      const rowMatch = firstCellTail.match(/^(\d+)(?:\s*\(optional\))?$/i);
-      if (!rowMatch) continue;
-
-      const order = Number(rowMatch[1]);
-      if (order < 1 || order > 12) continue;
-
-      const modTitle = (segments[i + 1] || '').trim();
-      const modPurpose = (segments[i + 2] || '').trim();
-      const modSkills = (segments[i + 3] || '').trim();
-
-      if (isPlaceholderValue(modTitle)) continue;
-
-      const topicList = isPlaceholderValue(modSkills)
-        ? []
-        : modSkills
-            .split(/[\n,;]+/)
-            .map(s => s.trim())
-            .filter(Boolean);
-
-      suggestedModules.push({
-        id: `mod-v9-${order}-${Date.now()}`,
-        order,
-        title: modTitle,
-        qctoModuleType: 'Standard Module',
-        purpose: isPlaceholderValue(modPurpose) ? `Module ${order}: ${modTitle}` : modPurpose,
-        objectives: [],
-        competencies: topicList,
-        topics: topicList.map((t, idx) => ({
-          id: `top-v9-${order}-${idx + 1}`,
-          title: t,
-          subtopics: [],
-        })),
-        lessons:
-          topicList.length > 0
-            ? topicList.map((t, lIdx) => ({
-                id: `les-v9-${order}-${lIdx + 1}`,
-                title: t,
-                durationMinutes: 45,
-                purpose: `Develop practical capability in ${t}.`,
-                keyTerms: [],
-              }))
-            : [
-                {
-                  id: `les-v9-${order}-1`,
-                  title: `${modTitle} — Core Concepts & Application`,
-                  durationMinutes: 60,
-                  purpose: isPlaceholderValue(modPurpose) ? `Core content for ${modTitle}.` : modPurpose,
-                  keyTerms: [],
-                },
-              ],
-      });
+    if (cellLabel === 'course name') brief.title = cellVal;
+    else if (cellLabel === 'course code / id') brief.code = cellVal;
+    else if (cellLabel === 'industry / domain') brief.industryDomain = cellVal;
+    else if (cellLabel === 'target role group') {
+      brief.targetJobRoles = cellVal;
+      if (!brief.targetAudience) brief.targetAudience = cellVal;
+    } else if (cellLabel === 'ai integration level') {
+      const mode = normalizeAiMode(cellVal);
+      if (mode) brief.aiIntegrationMode = mode;
+      brief.aiIntegrationRequirements = cellVal;
+    } else if (cellLabel.startsWith('accreditation / qualification')) {
+      templateFieldValues.accreditationAlignmentNotes = cellVal;
+    } else if (cellLabel === 'language(s)' || cellLabel === 'language') {
+      brief.language = cellVal;
+    } else if (cellLabel === 'estimated duration') {
+      brief.estimatedDuration = cellVal;
     }
   }
 
-  // 2. Parse prompt-label -> following non-empty text blocks across sections 1–7
-  const lines = extractedText
-    .split('\n')
-    .map(l => l.replace(/\t\|(?:\t|$)/g, ' ').trim());
-
-  const captureNextBlock = (
-    triggerPattern: RegExp,
-    stopPatterns: RegExp[] = []
-  ): string => {
-    for (let i = 0; i < lines.length; i++) {
-      if (!triggerPattern.test(lines[i])) continue;
-      const collected: string[] = [];
-      for (let j = i + 1; j < Math.min(lines.length, i + 12); j++) {
-        const line = lines[j];
-        if (!line) {
-          if (collected.length > 0) break;
-          continue;
-        }
-        if (
-          /^(?:\d+\.\d+(?:\.\d+)?|MODULE\s+\d+:|\d+\.\s+[A-Z]|HOW TO USE|FINAL EXECUTION|GLOBAL RULE|Example \(|Financial Literacy Example)/i.test(
-            line
-          )
-        ) {
-          break;
-        }
-        if (stopPatterns.some(p => p.test(line))) break;
-        // Stop if we hit the next prompt label ending with colon
-        if (/^[A-Za-z0-9 ,/'—–()-]{6,75}:$/.test(line) && collected.length > 0) break;
-        collected.push(line);
-      }
-      const joined = collected.join('\n').trim();
-      if (joined && !isPlaceholderValue(joined)) {
-        return joined;
-      }
-    }
-    return '';
-  };
-
+  // Fallback for 3.1 if header row wasn't preserved identically
   if (!brief.title) {
-    const cmdTitle = captureNextBlock(
-      /^Generate a complete, structured, industry-ready training programme for:$/i,
-      [/^Ensure the course aligns/i]
+    const cmdTitle = captureBlockFromText(
+      extractedText,
+      /^Generate a complete, structured, industry-ready training programme for:/i,
+      { stopPatterns: [/^Ensure the course aligns/i] }
     );
     if (cmdTitle) brief.title = cmdTitle;
   }
 
-  const probStmt = captureNextBlock(/^Complete the following statement:$/i, [
-    /^Example \(Financial Literacy/i,
-  ]);
+  // Section 1 fields
+  const probStmt = captureBlockFromText(sec1Text || extractedText, /^Complete the following statement:/i);
   if (probStmt) {
     templateFieldValues.problemStatement = probStmt;
-    if (!brief.workplaceProblem) brief.workplaceProblem = probStmt;
+    brief.workplaceProblem = probStmt;
   }
 
-  const fieldMatchers: Array<{
-    trigger: RegExp;
-    assign: (val: string) => void;
-    stops?: RegExp[];
-  }> = [
-    {
-      trigger: /^Root causes of the problem:$/i,
-      assign: v => {
-        templateFieldValues.rootCauses = v;
-      },
-    },
-    {
-      trigger: /^Process or system failures involved:$/i,
-      assign: v => {
-        templateFieldValues.processFailures = v;
-      },
-    },
-    {
-      trigger: /^Skills or knowledge gaps:$/i,
-      assign: v => {
-        templateFieldValues.skillKnowledgeGaps = v;
-      },
-    },
-    {
-      trigger: /^Organisational or environmental constraints:$/i,
-      assign: v => {
-        templateFieldValues.organisationalConstraints = v;
-      },
-    },
-    {
-      trigger: /^AI literacy gap/i,
-      assign: v => {
-        templateFieldValues.aiLiteracyGap = v;
-      },
-    },
-    {
-      trigger: /^Data and digital readiness/i,
-      assign: v => {
-        templateFieldValues.digitalReadinessLevel = v;
-      },
-    },
-    {
-      trigger: /^Ethical or compliance risks introduced by AI/i,
-      assign: v => {
-        templateFieldValues.aiEthicsComplianceRisk = v;
-      },
-    },
-    {
-      trigger: /^2\.1 Reference Links/i,
-      assign: v => {
-        templateFieldValues.referenceLinks = v;
-      },
-    },
-    {
-      trigger: /^Specify the regulatory or standards framework applicable to this course:$/i,
-      assign: v => {
-        templateFieldValues.evidenceStandard = v;
-        saCompliancePatch.industryLegislation = v;
-        saCompliancePatch.enabled = true;
-      },
-    },
-    {
-      trigger: /^AI tools or platforms used in this domain:$/i,
-      assign: v => {
-        templateFieldValues.aiToolsPlatforms = v;
-      },
-    },
-    {
-      trigger: /^Relevant AI ethics framework:$/i,
-      assign: v => {
-        templateFieldValues.aiEthicsFramework = v;
-      },
-    },
-    {
-      trigger: /^Industry case studies or use cases:$/i,
-      assign: v => {
-        templateFieldValues.industryCaseStudies = v;
-      },
-    },
-    {
-      trigger: /^Purpose of the course:$/i,
-      assign: v => {
-        brief.purpose = v;
-      },
-    },
-    {
-      trigger: /^Workplace relevance:$/i,
-      assign: v => {
-        brief.workplaceProblem = v;
-      },
-    },
-    {
-      trigger: /^Expected performance improvement:$/i,
-      assign: v => {
-        brief.learningRequirements = v;
-      },
-    },
-    {
-      trigger: /^AI or technology angle of this course:$/i,
-      assign: v => {
-        templateFieldValues.aiTechAngle = v;
-      },
-    },
-    {
-      trigger: /^What the course covers:$/i,
-      assign: v => {
-        brief.subjectTopicsInput = v;
-      },
-    },
-    {
-      trigger: /^Job roles:$/i,
-      assign: v => {
-        brief.targetJobRoles = v;
-        if (!brief.targetAudience) brief.targetAudience = v;
-      },
-    },
-    {
-      trigger: /^Departments:$/i,
-      assign: v => {
-        templateFieldValues.targetDepartments = v;
-      },
-    },
-    {
-      trigger: /^Experience level:$/i,
-      assign: v => {
-        brief.experienceLevel = v;
-      },
-    },
-    {
-      trigger: /^Required knowledge:$/i,
-      assign: v => {
-        brief.prerequisites = v;
-      },
-    },
-    {
-      trigger: /^Reading level appropriate for target audience:$/i,
-      assign: v => {
-        templateFieldValues.toneAndReadingLevel = v;
-      },
-    },
-    {
-      trigger: /^Accreditation \/ Standards Body:$/i,
-      assign: v => {
-        saCompliancePatch.setaName = v;
-        saCompliancePatch.enabled = true;
-      },
-    },
-    {
-      trigger: /^NQF Level:$/i,
-      assign: v => {
-        saCompliancePatch.nqfLevel = v;
-        saCompliancePatch.enabled = true;
-      },
-    },
-    {
-      trigger: /^Accreditation \/ Standards Requirements:$/i,
-      assign: v => {
-        saCompliancePatch.saqaNotes = v;
-        saCompliancePatch.enabled = true;
-      },
-    },
-  ];
+  const assignIfFound = (
+    slice: string,
+    trigger: RegExp,
+    assign: (val: string) => void,
+    opts?: { stopPatterns?: RegExp[]; skipPatterns?: RegExp[] }
+  ) => {
+    const val = captureBlockFromText(slice || extractedText, trigger, opts);
+    if (val) assign(val);
+  };
 
-  for (const matcher of fieldMatchers) {
-    const extracted = captureNextBlock(matcher.trigger, matcher.stops);
-    if (extracted) {
-      matcher.assign(extracted);
+  // Section 1.2 & 1.3
+  assignIfFound(sec1Text, /^Root causes of the problem:/i, v => {
+    templateFieldValues.rootCauses = v;
+  });
+  assignIfFound(sec1Text, /^Process or system failures involved:/i, v => {
+    templateFieldValues.processFailures = v;
+  });
+  assignIfFound(sec1Text, /^Skills or knowledge gaps:/i, v => {
+    templateFieldValues.skillKnowledgeGaps = v;
+  });
+  assignIfFound(sec1Text, /^Organisational or environmental constraints:/i, v => {
+    templateFieldValues.organisationalConstraints = v;
+  });
+  assignIfFound(sec1Text, /^AI literacy gap\b/i, v => {
+    templateFieldValues.aiLiteracyGap = v;
+  });
+  assignIfFound(sec1Text, /^Data and digital readiness\b/i, v => {
+    templateFieldValues.digitalReadinessLevel = v;
+  });
+  assignIfFound(sec1Text, /^Ethical or compliance risks introduced by AI/i, v => {
+    templateFieldValues.aiEthicsComplianceRisk = v;
+  });
+
+  // Section 2 (Sources)
+  assignIfFound(sec2Text, /^2\.1 Reference Links/i, v => {
+    templateFieldValues.referenceLinks = v;
+  });
+  assignIfFound(sec2Text, /^Specify the regulatory or standards framework applicable to this course:/i, v => {
+    templateFieldValues.evidenceStandard = v;
+    const status = deriveFieldStatusFromText(v);
+    fieldStatuses.industryLegislation = status;
+    if (status === 'confirmed') {
+      saCompliancePatch.industryLegislation = v;
+      saCompliancePatch.enabled = true;
+    } else {
+      fieldStatusNotes.industryLegislation = v;
     }
+  });
+  assignIfFound(sec2Text, /^AI tools or platforms used in this domain:/i, v => {
+    templateFieldValues.aiToolsPlatforms = v;
+    const status = deriveFieldStatusFromText(v);
+    fieldStatuses.approvedAiTools = status;
+    if (status !== 'confirmed') fieldStatusNotes.approvedAiTools = v;
+  });
+  assignIfFound(sec2Text, /^Relevant AI ethics framework:/i, v => {
+    templateFieldValues.aiEthicsFramework = v;
+    const status = deriveFieldStatusFromText(v);
+    fieldStatuses.aiEthicsFramework = status;
+    if (status !== 'confirmed') fieldStatusNotes.aiEthicsFramework = v;
+  });
+  assignIfFound(sec2Text, /^Industry case studies or use cases:/i, v => {
+    templateFieldValues.industryCaseStudies = v;
+  });
+
+  // Section 3.2 Course Overview
+  assignIfFound(sec3Text, /^Purpose of the course:/i, v => {
+    brief.purpose = v;
+  });
+  assignIfFound(sec3Text, /^Workplace relevance:/i, v => {
+    brief.workplaceProblem =
+      brief.workplaceProblem && brief.workplaceProblem !== v
+        ? `${v}\n\nProblem Statement (1.1): ${brief.workplaceProblem}`
+        : v;
+  });
+  assignIfFound(sec3Text, /^Expected performance improvement:/i, v => {
+    brief.learningRequirements = v;
+  });
+  assignIfFound(sec3Text, /^AI or technology angle of this course:/i, v => {
+    templateFieldValues.aiTechAngle = v;
+  });
+
+  // Section 3.3 About the Course (previously missed 2 of 3 fields)
+  assignIfFound(sec3Text, /^What the course covers:/i, v => {
+    brief.subjectTopicsInput = v;
+  });
+  assignIfFound(sec3Text, /^Why it is important in today's AI-enabled workplace:/i, v => {
+    templateFieldValues.aiEraRelevance = v;
+  });
+  assignIfFound(sec3Text, /^How it improves job performance:/i, v => {
+    templateFieldValues.jobPerformanceImpact = v;
+    if (brief.learningRequirements && !brief.learningRequirements.includes(v)) {
+      brief.learningRequirements = `${brief.learningRequirements}\n\nJob Performance Impact: ${v}`;
+    } else if (!brief.learningRequirements) {
+      brief.learningRequirements = v;
+    }
+  });
+
+  // Section 3.4 Benefits of the Course 3-column table (previously missed)
+  const benefitRows = extractStructuredTableRows(
+    sec3Text,
+    /^Organisational Benefits\t\|\tEmployee Benefits\t\|\tRisk Reduction\t\|\t?\r?\n/im,
+    3
+  );
+  const benefitSummaries: string[] = [];
+  for (const bRow of benefitRows) {
+    const org = isPlaceholderValue(bRow[0] || '') ? '' : bRow[0].trim();
+    const emp = isPlaceholderValue(bRow[1] || '') ? '' : bRow[1].trim();
+    const risk = isPlaceholderValue(bRow[2] || '') ? '' : bRow[2].trim();
+    const parts = [
+      org ? `Organisational: ${org}` : '',
+      emp ? `Employee: ${emp}` : '',
+      risk ? `Risk Reduction: ${risk}` : '',
+    ].filter(Boolean);
+    if (parts.length > 0) benefitSummaries.push(parts.join(' | '));
+  }
+  if (benefitSummaries.length > 0) {
+    templateFieldValues.benefitsSummary = benefitSummaries.join('\n');
   }
 
+  // Section 3.5 Course Description (previously missed)
+  assignIfFound(sec3Text, /^Scope of learning:/i, v => {
+    templateFieldValues.courseScopeDescription = v;
+    if (!brief.subjectTopicsInput) brief.subjectTopicsInput = v;
+  });
+  assignIfFound(sec3Text, /^Key competencies developed:/i, v => {
+    templateFieldValues.keyCompetenciesDeveloped = v;
+  });
+  assignIfFound(sec3Text, /^Real workplace application:/i, v => {
+    templateFieldValues.realWorkplaceApplication = v;
+  });
+  assignIfFound(sec3Text, /^AI-specific skills built in this course:/i, v => {
+    templateFieldValues.aiSpecificSkillsBuilt = v;
+  });
+
+  // Section 3.6 Target Audience (fix missing aiFamiliarityLevel)
+  assignIfFound(sec3Text, /^Job roles:/i, v => {
+    brief.targetJobRoles = v;
+    if (!brief.targetAudience) brief.targetAudience = v;
+  });
+  assignIfFound(sec3Text, /^Departments:/i, v => {
+    templateFieldValues.targetDepartments = v;
+  });
+  assignIfFound(sec3Text, /^Experience level:/i, v => {
+    brief.experienceLevel = v;
+  });
+  assignIfFound(
+    sec3Text,
+    /^AI familiarity assumed:/i,
+    v => {
+      templateFieldValues.aiFamiliarityLevel = v;
+      if (!brief.aiIntegrationRequirements) {
+        brief.aiIntegrationRequirements = v;
+      } else if (!brief.aiIntegrationRequirements.includes(v)) {
+        brief.aiIntegrationRequirements = `${brief.aiIntegrationRequirements} | Familiarity: ${v}`;
+      }
+      if (!brief.aiIntegrationMode) {
+        const mode = normalizeAiMode(v);
+        if (mode) brief.aiIntegrationMode = mode;
+      }
+    },
+    {
+      skipPatterns: [
+        /^Select the AI familiarity level/i,
+        /^NONE[\s:—–-]+No assumed prior/i,
+        /^BASIC[\s:—–-]+General awareness/i,
+        /^INTERMEDIATE[\s:—–-]+Regular workplace use/i,
+        /^ADVANCED[\s:—–-]+Substantial professional/i,
+        /^This level must be consistent/i,
+      ],
+    }
+  );
+
+  // Section 3.7 Prerequisites (previously missed 3 of 4 fields)
+  const prereqParts: string[] = [];
+  assignIfFound(sec3Text, /^Required knowledge:/i, v => {
+    templateFieldValues.prerequisiteKnowledge = v;
+    prereqParts.push(`Required knowledge: ${v}`);
+  });
+  assignIfFound(sec3Text, /^Required experience:/i, v => {
+    templateFieldValues.prerequisiteExperience = v;
+    prereqParts.push(`Required experience: ${v}`);
+  });
+  assignIfFound(sec3Text, /^Tool \/ system familiarity:/i, v => {
+    templateFieldValues.prerequisiteToolsSystems = v;
+    prereqParts.push(`Tool / system familiarity: ${v}`);
+  });
+  assignIfFound(sec3Text, /^Digital literacy minimum:/i, v => {
+    templateFieldValues.digitalLiteracyMinimum = v;
+    prereqParts.push(`Digital literacy minimum: ${v}`);
+  });
+  if (prereqParts.length > 0) {
+    brief.prerequisites = prereqParts.join('\n');
+  }
+
+  // Section 3.8 Pre-Course Diagnostic Questions (previously missed)
+  assignIfFound(
+    sec3Text,
+    /^3\.8 Pre-Course Diagnostic Questions/i,
+    v => {
+      templateFieldValues.preCourseDiagnosticQuestions = v;
+    },
+    {
+      skipPatterns: [/^Provide 5–10 questions to assess current knowledge/i],
+      stopPatterns: [/^3\.9\b/i],
+    }
+  );
+
+  // Section 3.9 Module Overview Table
+  const modRows = extractStructuredTableRows(
+    sec3Text,
+    /^#\t\|\tModule Title\t\|\tPurpose\t\|\tKey Skills\t\|\t?\r?\n/im,
+    4
+  );
+  const overviewModules: CurriculumModulePlan[] = [];
+  for (const mRow of modRows) {
+    const rowNumMatch = (mRow[0] || '').match(/(\d+)/);
+    if (!rowNumMatch) continue;
+    const order = Number(rowNumMatch[1]);
+    if (order < 1 || order > 24) continue;
+    const modTitle = (mRow[1] || '').trim();
+    const modPurpose = (mRow[2] || '').trim();
+    const modSkills = (mRow[3] || '').trim();
+    if (isPlaceholderValue(modTitle)) continue;
+
+    const topicList = isPlaceholderValue(modSkills) ? [] : splitListItems(modSkills);
+    overviewModules.push({
+      id: `mod-v9-${order}`,
+      order,
+      title: modTitle,
+      qctoModuleType: 'Standard Module',
+      purpose: isPlaceholderValue(modPurpose) ? `Module ${order}: ${modTitle}` : modPurpose,
+      objectives: [],
+      competencies: topicList,
+      topics: topicList.map((t, idx) => ({
+        id: `top-v9-${order}-${idx + 1}`,
+        title: t,
+        subtopics: [],
+      })),
+      lessons: [],
+    });
+  }
+
+  // Section 4 Module Structure (previously missed completely)
+  const section4Modules = parseSection4Modules(sec4Text);
+  const sec4ByOrder = new Map<number, ExtractedSection4Module>();
+  for (const s4 of section4Modules) {
+    sec4ByOrder.set(s4.order, s4);
+  }
+
+  // Merge Section 3.9 + Section 4 into unified Stage 2 Curriculum Modules
+  const allOrders = Array.from(
+    new Set([...overviewModules.map(m => m.order), ...section4Modules.map(m => m.order)])
+  ).sort((a, b) => a - b);
+
+  const pedagogicalParts: string[] = [];
+  const scenarioNotesParts: string[] = [];
+
+  const suggestedModules: CurriculumModulePlan[] = allOrders.map(order => {
+    const ov = overviewModules.find(m => m.order === order);
+    const s4 = sec4ByOrder.get(order);
+    const title = ov?.title || s4?.title || `Module ${order}`;
+    const f = s4?.fields || {};
+
+    // Build enriched topics & competencies
+    const topicTitles = new Set<string>(ov?.competencies || []);
+    if (f.coreTerms) {
+      for (const pair of parseTerminologyPairs(f.coreTerms).slice(0, 4)) {
+        topicTitles.add(pair.term);
+      }
+    }
+    if (f.aiInDomain) topicTitles.add('AI Applications & Limitations in Domain');
+    if (f.toolsAndTechniques) topicTitles.add('Workplace Tools, Techniques & Procedures');
+    if (f.implementationStrategy) topicTitles.add('Workplace Implementation & Rollout');
+    if (f.aiGovernanceFramework) topicTitles.add('AI Governance & Continuous Learning');
+
+    const competencies = Array.from(topicTitles).filter(Boolean);
+    const topics = competencies.map((t, idx) => ({
+      id: `top-v9-${order}-${idx + 1}`,
+      title: t,
+      subtopics: [],
+    }));
+
+    // Derive specific module objectives from authored Section 3.9 + Section 4 content
+    const objectives: string[] = [];
+    if (ov?.purpose && !ov.purpose.startsWith(`Module ${order}:`)) {
+      objectives.push(ov.purpose);
+    }
+    if (f.problemDefinition) objectives.push(`Define and contextualise ${title}: ${f.problemDefinition.slice(0, 140)}`);
+    if (f.procedureSteps) objectives.push(`Execute standard workplace procedures: ${f.procedureSteps.split('\n')[0].slice(0, 140)}`);
+    if (f.mandatoryDeliverables) objectives.push(`Produce deliverables: ${f.mandatoryDeliverables.split('\n')[0].slice(0, 140)}`);
+    if (objectives.length === 0 && competencies.length > 0) {
+      objectives.push(...competencies.slice(0, 3).map(c => `Apply ${c} in authentic workplace scenarios.`));
+    }
+
+    // Build planned lessons reflecting authored Section 4 subsections + Section 3.9 topics
+    const lessons: CurriculumLessonPlan[] = [];
+    if (f.problemDefinition || f.workplaceContext || f.coreTerms || f.causesAndFactors) {
+      lessons.push({
+        id: `les-v9-${order}-1`,
+        title: `${title}: Core Concepts & Workplace Context`,
+        durationMinutes: 45,
+        purpose:
+          f.problemDefinition || ov?.purpose || `Establish core domain foundations for ${title}.`,
+        keyTerms: parseTerminologyPairs(f.coreTerms || '').map(p => p.term),
+      });
+    }
+    if (f.aiDemystification || f.aiInDomain || f.aiToolsOverview || f.responsibleAiPrinciples) {
+      lessons.push({
+        id: `les-v9-${order}-${lessons.length + 1}`,
+        title: `${title}: AI Literacy, Tools & Responsible Use`,
+        durationMinutes: 45,
+        purpose: f.aiInDomain || f.aiDemystification || 'Build domain-specific AI literacy and ethical awareness.',
+        keyTerms: splitListItems(f.aiToolsOverview || '').slice(0, 6),
+      });
+    }
+    if (f.toolsAndTechniques || f.procedureSteps || f.roleResponsibilities) {
+      lessons.push({
+        id: `les-v9-${order}-${lessons.length + 1}`,
+        title: `${title}: Tools, Techniques & Step-by-Step Procedures`,
+        durationMinutes: 60,
+        purpose: f.toolsAndTechniques || f.procedureSteps || 'Translate concepts into repeatable workplace procedures.',
+        keyTerms: splitListItems(f.toolsAndTechniques || '').slice(0, 6),
+      });
+    }
+    if (f.workplaceScenarios || f.aiScenarios) {
+      lessons.push({
+        id: `les-v9-${order}-${lessons.length + 1}`,
+        title: `${title}: Applied Workplace & AI Decision Scenarios`,
+        durationMinutes: 60,
+        purpose: 'Analyse realistic operational challenges and verify AI outputs with human engineering judgment.',
+        keyTerms: [],
+      });
+    }
+    if (f.implementationStrategy || f.rolloutMethod || f.mandatoryDeliverables) {
+      lessons.push({
+        id: `les-v9-${order}-${lessons.length + 1}`,
+        title: `${title}: Workplace Rollout, Deliverables & M&E`,
+        durationMinutes: 50,
+        purpose: f.implementationStrategy || f.mandatoryDeliverables || 'Operationalise workflows and audit deliverables.',
+        keyTerms: [],
+      });
+    }
+    if (f.continuousAiLearning || f.aiGovernanceFramework || f.aiFeedbackLoop) {
+      lessons.push({
+        id: `les-v9-${order}-${lessons.length + 1}`,
+        title: `${title}: AI Governance & Continuous Monitoring`,
+        durationMinutes: 40,
+        purpose: f.aiGovernanceFramework || f.continuousAiLearning || 'Maintain human oversight and performance review loops.',
+        keyTerms: [],
+      });
+    }
+    if (f.customBody) {
+      lessons.push({
+        id: `les-v9-${order}-${lessons.length + 1}`,
+        title: `${title}: Specialist Application`,
+        durationMinutes: 60,
+        purpose: f.customBody.split('\n')[0].slice(0, 180),
+        keyTerms: [],
+      });
+    }
+
+    if (lessons.length === 0) {
+      if (competencies.length > 0) {
+        competencies.forEach((comp, cIdx) => {
+          lessons.push({
+            id: `les-v9-${order}-${cIdx + 1}`,
+            title: comp,
+            durationMinutes: 45,
+            purpose: `Develop practical capability in ${comp}.`,
+            keyTerms: [comp],
+          });
+        });
+      } else {
+        lessons.push({
+          id: `les-v9-${order}-1`,
+          title: `${title} — Core Concepts & Application`,
+          durationMinutes: 60,
+          purpose: ov?.purpose || `Core content for ${title}.`,
+          keyTerms: [],
+        });
+      }
+    }
+
+    // Summarize into Stage 1 templateFieldValues
+    const modPedSummary = [
+      f.toolsAndTechniques ? `Tools/Techniques: ${f.toolsAndTechniques}` : '',
+      f.procedureSteps ? `Procedures: ${f.procedureSteps}` : '',
+      f.implementationStrategy ? `Implementation: ${f.implementationStrategy}` : '',
+      f.mandatoryDeliverables ? `Deliverables: ${f.mandatoryDeliverables}` : '',
+      f.customBody ? `${title}: ${f.customBody}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    if (modPedSummary) pedagogicalParts.push(`Module ${order} (${title}): ${modPedSummary}`);
+
+    if (f.workplaceScenarios) {
+      scenarioNotesParts.push(`Module ${order} Workplace Scenarios:\n${f.workplaceScenarios}`);
+    }
+    if (f.aiScenarios) {
+      scenarioNotesParts.push(`Module ${order} AI Scenarios:\n${f.aiScenarios}`);
+    }
+
+    return {
+      id: ov?.id || `mod-v9-${order}`,
+      order,
+      title,
+      qctoModuleType: 'Standard Module',
+      purpose: ov?.purpose || f.problemDefinition || `Module ${order}: ${title}`,
+      objectives,
+      competencies,
+      topics,
+      lessons,
+    };
+  });
+
+  if (pedagogicalParts.length > 0) {
+    templateFieldValues.pedagogicalApproach = pedagogicalParts.join('\n\n');
+  }
+  if (scenarioNotesParts.length > 0) {
+    templateFieldValues.workplaceScenariosNotes = scenarioNotesParts.join('\n\n');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section 5: Learning Design & Assessments (5.2 & 5.3)
+  // ---------------------------------------------------------------------------
+  const aiActivitiesParts: string[] = [];
+  assignIfFound(sec5Text, /^Interactive AI tool demonstrations or simulations:/i, v => {
+    aiActivitiesParts.push(`Demonstrations/Simulations: ${v}`);
+  });
+  assignIfFound(sec5Text, /^Prompt engineering exercises \(if applicable\):/i, v => {
+    aiActivitiesParts.push(`Prompt Engineering: ${v}`);
+  });
+  assignIfFound(sec5Text, /^AI output evaluation tasks[^:]*:/i, v => {
+    aiActivitiesParts.push(`AI Output Evaluation: ${v}`);
+  });
+  assignIfFound(sec5Text, /^Human-AI collaboration activities:/i, v => {
+    aiActivitiesParts.push(`Human-AI Collaboration: ${v}`);
+  });
+  if (aiActivitiesParts.length > 0) {
+    templateFieldValues.aiEnhancedActivities = aiActivitiesParts.join('\n');
+  }
+
+  const assessmentRows = extractStructuredTableRows(
+    sec5Text || extractedText,
+    /^Assessment Type\t\|\tDescription\t\|\tWhen\t\|\tWeighting\t\|\t?\r?\n/im,
+    4
+  );
+
+  // ---------------------------------------------------------------------------
+  // Section 6: Ethics, Compliance & AI Responsibility
+  // ---------------------------------------------------------------------------
+  const ethicsCoreParts: string[] = [];
+  assignIfFound(sec6Text, /^Confidentiality requirements relevant to this domain:/i, v => {
+    ethicsCoreParts.push(`Confidentiality: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Data privacy principles:/i, v => {
+    ethicsCoreParts.push(`Data Privacy: ${v}`);
+    templateFieldValues.dataPrivacyFramework = v;
+    const status = deriveFieldStatusFromText(v);
+    fieldStatuses.popiaGdpr = status;
+    if (status === 'confirmed' && /\b(popia|protection of personal information|gdpr)\b/i.test(v)) {
+      saCompliancePatch.popiaRelevant = true;
+      saCompliancePatch.enabled = true;
+    } else if (status !== 'confirmed') {
+      fieldStatusNotes.popiaGdpr = v;
+    }
+  });
+  assignIfFound(sec6Text, /^Ethical workplace behaviour standards:/i, v => {
+    ethicsCoreParts.push(`Ethical Behaviour: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Psychological safety considerations:/i, v => {
+    ethicsCoreParts.push(`Psychological Safety: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Responsible decision-making principles:/i, v => {
+    ethicsCoreParts.push(`Responsible Decision-Making: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Accountability in workplace actions:/i, v => {
+    ethicsCoreParts.push(`Accountability: ${v}`);
+  });
+  if (ethicsCoreParts.length > 0) {
+    templateFieldValues.privacyGovernanceNotes = ethicsCoreParts.join('\n');
+  }
+
+  const aiEthicsParts: string[] = [];
+  assignIfFound(sec6Text, /^Bias and fairness[^:]*:/i, v => {
+    aiEthicsParts.push(`Bias & Fairness: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Transparency[^:]*:/i, v => {
+    aiEthicsParts.push(`Transparency & Disclosure: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Human oversight[^:]*:/i, v => {
+    aiEthicsParts.push(`Human Oversight: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Data sovereignty and consent[^:]*:/i, v => {
+    aiEthicsParts.push(`Data Sovereignty & Consent: ${v}`);
+  });
+  assignIfFound(sec6Text, /^AI and job displacement[^:]*:/i, v => {
+    aiEthicsParts.push(`Workforce & Job Displacement Framing: ${v}`);
+  });
+  assignIfFound(sec6Text, /^Applicable AI governance framework:/i, v => {
+    aiEthicsParts.push(`Governance Framework: ${v}`);
+    if (!templateFieldValues.aiEthicsFramework) {
+      templateFieldValues.aiEthicsFramework = v;
+      const status = deriveFieldStatusFromText(v);
+      fieldStatuses.aiEthicsFramework = status;
+      if (status !== 'confirmed') fieldStatusNotes.aiEthicsFramework = v;
+    }
+  });
+  if (aiEthicsParts.length > 0) {
+    templateFieldValues.aiResponsibleUseNotes = aiEthicsParts.join('\n');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section 7: Accessibility (7.4) & Accreditation Alignment (7.5)
+  // ---------------------------------------------------------------------------
+  assignIfFound(sec7Text, /^Reading level appropriate for target audience:/i, v => {
+    templateFieldValues.toneAndReadingLevel = v;
+  });
+
+  const accredParts: string[] = [];
+  assignIfFound(sec7Text, /^Accreditation \/ Standards Body:/i, v => {
+    accredParts.push(`Body: ${v}`);
+    const status = deriveFieldStatusFromText(v);
+    fieldStatuses.setaSaqaQcto = status;
+    if (status === 'confirmed') {
+      saCompliancePatch.setaName = v;
+      saCompliancePatch.enabled = true;
+      if (/\bsaqa\b/i.test(v)) saCompliancePatch.saqaRelevant = true;
+      if (/\bqcto\b/i.test(v)) saCompliancePatch.qctoRelevant = true;
+    } else {
+      fieldStatusNotes.setaSaqaQcto = v;
+    }
+  });
+  assignIfFound(sec7Text, /^Qualification \/ Programme \/ Unit Standard:/i, v => {
+    templateFieldValues.qualificationUnitStandard = v;
+    accredParts.push(`Qualification / Standard: ${v}`);
+    if (isConcreteValue(v)) {
+      saCompliancePatch.enabled = true;
+      if (/\bsaqa\b|unit standard/i.test(v)) saCompliancePatch.saqaRelevant = true;
+      if (/\bqcto\b/i.test(v)) saCompliancePatch.qctoRelevant = true;
+    }
+  });
+  assignIfFound(sec7Text, /^NQF Level:/i, v => {
+    accredParts.push(`NQF Level: ${v}`);
+    const status = deriveFieldStatusFromText(v);
+    fieldStatuses.nqfLevel = status;
+    if (status === 'confirmed') {
+      saCompliancePatch.nqfLevel = v;
+      saCompliancePatch.enabled = true;
+    } else {
+      fieldStatusNotes.nqfLevel = v;
+    }
+  });
+  assignIfFound(sec7Text, /^Accreditation \/ Standards Requirements:/i, v => {
+    accredParts.push(`Standards Requirements: ${v}`);
+    if (isConcreteValue(v)) {
+      saCompliancePatch.saqaNotes = v;
+      saCompliancePatch.enabled = true;
+    }
+  });
+  assignIfFound(sec7Text, /^Required Learning Structure:/i, v => {
+    templateFieldValues.requiredLearningStructure = v;
+    accredParts.push(`Learning Structure: ${v}`);
+    if (
+      isConcreteValue(v) &&
+      /\bknowledge\b/i.test(v) &&
+      /\bpractical\b/i.test(v)
+    ) {
+      saCompliancePatch.qctoModulePattern = true;
+      saCompliancePatch.enabled = true;
+    }
+  });
+  assignIfFound(sec7Text, /^Assessment Requirements:/i, v => {
+    templateFieldValues.assessmentRequirementsNotes = v;
+    accredParts.push(`Assessment Requirements: ${v}`);
+  });
+
+  if (accredParts.length > 0) {
+    const joinedAccred = accredParts.join('\n');
+    templateFieldValues.accreditationAlignmentNotes =
+      templateFieldValues.accreditationAlignmentNotes &&
+      !joinedAccred.includes(templateFieldValues.accreditationAlignmentNotes)
+        ? `${templateFieldValues.accreditationAlignmentNotes}\n${joinedAccred}`
+        : joinedAccred;
+  }
+
+  // Never fabricate SA compliance flags or accept accreditation disclaimer automatically
+  saCompliancePatch.accreditationDisclaimerAccepted = false;
   if (Object.keys(saCompliancePatch).length > 0) {
     brief.saCompliance = saCompliancePatch as any;
   }
 
-  const populatedCount =
-    Object.keys(brief).filter(k => k !== 'saCompliance').length +
-    Object.keys(saCompliancePatch).length +
+  // ---------------------------------------------------------------------------
+  // Section 8 & Section 9
+  // ---------------------------------------------------------------------------
+  assignIfFound(
+    sec8Text,
+    /^8\.1 Quality Assurance Checklist/i,
+    v => {
+      templateFieldValues.benchmarkQaNotes = v;
+    },
+    {
+      skipPatterns: [
+        /^Before submitting for LMS deployment/i,
+        /^All \[INSERT: \.\.\.\] fields/i,
+        /^Minimum 3 modules/i,
+        /^AI ethics section/i,
+        /^Pre-course diagnostic/i,
+        /^Assessment structure/i,
+        /^Regulatory\/compliance/i,
+        /^Language and accessibility/i,
+        /^Output reviewed/i,
+        /^Accreditation \/ standards/i,
+        /^Qualification \/ programme/i,
+        /^Applicable NQF/i,
+        /^Learning outcomes mapped/i,
+        /^Required knowledge/i,
+        /^Required practical/i,
+        /^Required workplace/i,
+        /^Assessment requirements aligned/i,
+        /^No unsupported accreditation/i,
+        /^Missing accreditation/i,
+        /^All "To Be Confirmed"/i,
+      ],
+    }
+  );
+
+  const customGuideRows = extractStructuredTableRows(
+    sec9Text,
+    /^Template Section\t\|\tWhat Changes Per Course\t\|\tYour Notes\t\|\t?\r?\n/im,
+    3
+  );
+  const customNoteLines: string[] = [];
+  for (const cRow of customGuideRows) {
+    const secLabel = (cRow[0] || '').trim();
+    const note = (cRow[2] || '').trim();
+    if (secLabel && note && !isPlaceholderValue(note)) {
+      customNoteLines.push(`${secLabel}: ${note}`);
+    }
+  }
+  const coursesBuiltRows = extractStructuredTableRows(
+    sec9Text,
+    /^Course Title\t\|\tIndustry\t\|\tDate Built\t\|\tVersion\t\|\t?\r?\n/im,
+    4
+  );
+  for (const cbRow of coursesBuiltRows) {
+    const title = (cbRow[0] || '').trim();
+    if (!title || isPlaceholderValue(title)) continue;
+    if (/Use of Artificial Intelligence in Financial Literacy/i.test(title)) continue;
+    customNoteLines.push(`Tracked Course: ${cbRow.filter(Boolean).join(' · ')}`);
+  }
+  if (customNoteLines.length > 0) {
+    templateFieldValues.customisationPlanningNotes = customNoteLines.join('\n');
+  }
+
+  // ---------------------------------------------------------------------------
+  // SOURCES CONSTRUCTION (Section 2.1, 2.2, 2.3)
+  // ---------------------------------------------------------------------------
+  const nowIso = new Date().toISOString();
+  const sources: SourceDocument[] = [];
+  if (isConcreteValue(templateFieldValues.referenceLinks)) {
+    const refItems = splitListItems(templateFieldValues.referenceLinks);
+    refItems.forEach((item, idx) => {
+      const urlMatch = item.match(/https?:\/\/\S+/i);
+      const url = urlMatch ? urlMatch[0].replace(/[),.;]+$/, '') : 'Reference supplied in Word template (Section 2.1)';
+      const cleanTitle = item.replace(urlMatch?.[0] || '', '').replace(/\(\s*\)/g, '').trim() || `Reference Source ${idx + 1}`;
+      sources.push({
+        id: `src-v9-ref-${idx + 1}`,
+        title: cleanTitle.slice(0, 140),
+        authorOrOrganisation: 'Uploaded Word Template (Section 2.1)',
+        publicationDate: 'To Be Confirmed',
+        version: 'Imported v9.0',
+        referenceOrUrl: url,
+        extractedText: item,
+        relevantSections: ['Section 2.1 Reference Links'],
+        verificationStatus: 'NEEDS REVIEW',
+        summary: item,
+        addedAt: nowIso,
+      });
+    });
+  }
+  if (isConcreteValue(templateFieldValues.evidenceStandard)) {
+    sources.push({
+      id: 'src-v9-reg-1',
+      title: `Regulatory & Standards Framework: ${templateFieldValues.evidenceStandard.slice(0, 100)}`,
+      authorOrOrganisation: 'Uploaded Word Template (Section 2.2)',
+      publicationDate: 'To Be Confirmed',
+      version: 'Imported v9.0',
+      referenceOrUrl: 'Specified in Section 2.2 of uploaded Word template',
+      extractedText: templateFieldValues.evidenceStandard,
+      relevantSections: ['Section 2.2 Industry / Regulatory Sources'],
+      verificationStatus: 'NEEDS REVIEW',
+      summary: templateFieldValues.evidenceStandard,
+      addedAt: nowIso,
+    });
+  }
+  if (isConcreteValue(templateFieldValues.industryCaseStudies)) {
+    sources.push({
+      id: 'src-v9-case-1',
+      title: `Industry Case Studies & Use Cases`,
+      authorOrOrganisation: 'Uploaded Word Template (Section 2.3)',
+      publicationDate: 'To Be Confirmed',
+      version: 'Imported v9.0',
+      referenceOrUrl: 'Specified in Section 2.3 of uploaded Word template',
+      extractedText: templateFieldValues.industryCaseStudies,
+      relevantSections: ['Section 2.3 AI & Technology Sources'],
+      verificationStatus: 'NEEDS REVIEW',
+      summary: templateFieldValues.industryCaseStudies,
+      addedAt: nowIso,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // STAGE 3: LEARNING OUTCOMES (derived faithfully from Sections 3.2, 3.5, 3.9, 4.x)
+  // ---------------------------------------------------------------------------
+  const courseOutcomes: LearningOutcome[] = [];
+  const rawCourseOutcomeCandidates = [
+    ...splitListItems(templateFieldValues.keyCompetenciesDeveloped || ''),
+    ...splitListItems(templateFieldValues.aiSpecificSkillsBuilt || ''),
+  ];
+  if (rawCourseOutcomeCandidates.length === 0 && templateFieldValues.realWorkplaceApplication) {
+    rawCourseOutcomeCandidates.push(templateFieldValues.realWorkplaceApplication);
+  }
+  if (rawCourseOutcomeCandidates.length === 0 && brief.learningRequirements) {
+    rawCourseOutcomeCandidates.push(...splitListItems(brief.learningRequirements).slice(0, 3));
+  }
+
+  rawCourseOutcomeCandidates.slice(0, 6).forEach((cand, idx) => {
+    const parsed = toObservableOutcomeStatement(cand);
+    courseOutcomes.push({
+      id: `co-v9-${idx + 1}`,
+      scope: 'course',
+      code: `CO${idx + 1}`,
+      actionVerb: parsed.verb,
+      bloomLevel: parsed.bloom,
+      statement: parsed.statement,
+      workplacePerformance:
+        templateFieldValues.realWorkplaceApplication ||
+        brief.workplaceProblem ||
+        `Demonstrate ${parsed.statement.toLowerCase()} in workplace operations.`,
+      nqfAlignmentNote: saCompliancePatch.nqfLevel
+        ? `Mapped to ${saCompliancePatch.nqfLevel} (Requires SME/Accreditation-Body Validation if unverified)`
+        : undefined,
+    });
+  });
+
+  // Ensure at least 1 course outcome if modules exist
+  if (courseOutcomes.length === 0 && suggestedModules.length > 0) {
+    suggestedModules.slice(0, 4).forEach((mod, idx) => {
+      const parsed = toObservableOutcomeStatement(mod.purpose || mod.title);
+      courseOutcomes.push({
+        id: `co-v9-${idx + 1}`,
+        scope: 'course',
+        code: `CO${idx + 1}`,
+        actionVerb: parsed.verb,
+        bloomLevel: parsed.bloom,
+        statement: parsed.statement,
+        workplacePerformance: mod.purpose || `Apply ${mod.title} capabilities in workplace practice.`,
+      });
+    });
+  }
+
+  const moduleOutcomes: LearningOutcome[] = [];
+  suggestedModules.forEach((mod, mIdx) => {
+    const seeds =
+      mod.objectives.length > 0
+        ? mod.objectives.slice(0, 3)
+        : mod.competencies.length > 0
+          ? mod.competencies.slice(0, 2)
+          : [mod.purpose || mod.title];
+    const modOutcomeIds: string[] = [];
+    seeds.forEach((seed, oIdx) => {
+      const parsed = toObservableOutcomeStatement(seed);
+      const id = `mo-v9-${mod.order}-${oIdx + 1}`;
+      modOutcomeIds.push(id);
+      moduleOutcomes.push({
+        id,
+        scope: 'module',
+        moduleId: mod.id,
+        code: `M${mIdx + 1}-O${oIdx + 1}`,
+        actionVerb: parsed.verb,
+        bloomLevel: parsed.bloom,
+        statement: parsed.statement,
+        workplacePerformance:
+          mod.purpose || `Apply ${seed} effectively in the learner's workplace role.`,
+      });
+    });
+    // Link module's lessons to its module outcomes
+    mod.lessons = mod.lessons.map(les => ({
+      ...les,
+      outcomeIds: modOutcomeIds.length > 0 ? modOutcomeIds : courseOutcomes.map(co => co.id),
+    }));
+  });
+
+  const outcomes: Partial<LearningOutcomesPlan> = {
+    courseOutcomes,
+    moduleOutcomes,
+    durationRealismNote: brief.estimatedDuration
+      ? `Imported module plan structured to fit declared duration (${brief.estimatedDuration}).`
+      : 'Duration To Be Confirmed in Stage 1.',
+    nqfSummaryNote: saCompliancePatch.nqfLevel
+      ? `Author-supplied NQF level: ${saCompliancePatch.nqfLevel}${saCompliancePatch.setaName ? ` (${saCompliancePatch.setaName})` : ''}. Requires SME/Stakeholder Validation where unverified.`
+      : 'NQF level not specified in uploaded Word template (To Be Confirmed).',
+    approval: { approved: false },
+  };
+
+  // ---------------------------------------------------------------------------
+  // STAGE 4: ASSESSMENTS (Section 3.8 + Section 5.3 + Section 7.5)
+  // ---------------------------------------------------------------------------
+  const assessExtraNotes = templateFieldValues.assessmentRequirementsNotes || '';
+  const diagnosticQuestionsText = templateFieldValues.preCourseDiagnosticQuestions || '';
+  const assessmentItems: AssessmentItem[] = [];
+  let extractedPassMark: number | null = null;
+  const parsedTableSummaries: string[] = [];
+
+  interface ParsedRowInfo {
+    typeLabel: string;
+    description: string;
+    when: string;
+    weightingRaw: string;
+    weightPercent: number | null;
+    passMarkPercent: number | null;
+    isUngradedOrFormative: boolean;
+  }
+
+  const parsedRows: ParsedRowInfo[] = assessmentRows.map(r => {
+    const typeLabel = (r[0] || '').trim();
+    const description = isPlaceholderValue(r[1] || '') ? '' : (r[1] || '').trim();
+    const when = isPlaceholderValue(r[2] || '') ? '' : (r[2] || '').trim();
+    const weightingRaw = isPlaceholderValue(r[3] || '') ? '' : (r[3] || '').trim();
+    const parsedNums = parseAssessmentWeightAndPassMark(
+      weightingRaw,
+      description,
+      assessExtraNotes
+    );
+    if (parsedNums.passMarkPercent !== null && extractedPassMark === null) {
+      extractedPassMark = parsedNums.passMarkPercent;
+    }
+    if (weightingRaw) {
+      parsedTableSummaries.push(`${typeLabel}: ${weightingRaw}`);
+    }
+    return {
+      typeLabel,
+      description,
+      when,
+      weightingRaw,
+      ...parsedNums,
+    };
+  });
+
+  // Check 7.5 Assessment Requirements for pass mark if 5.3 didn't explicitly state one
+  if (extractedPassMark === null && assessExtraNotes) {
+    const fromNotes = parseAssessmentWeightAndPassMark('', '', assessExtraNotes);
+    if (fromNotes.passMarkPercent !== null) extractedPassMark = fromNotes.passMarkPercent;
+  }
+
+  // Resolve Practical vs Final vs Knowledge Checks weighting math cleanly
+  const knowledgeCheckRow = parsedRows.find(r => /knowledge check|formative/i.test(r.typeLabel));
+  const practicalRow = parsedRows.find(r => /practical|workplace/i.test(r.typeLabel));
+  const finalRow = parsedRows.find(r => /final assessment|summative/i.test(r.typeLabel));
+
+  // Detect v9.0 pattern where Final Assessment Weighting cell holds ONLY the pass mark % (because template says "[INSERT: PASS MARK %]")
+  let practicalWeight = practicalRow?.weightPercent ?? null;
+  let finalWeight = finalRow?.weightPercent ?? null;
+  let knowledgeCheckWeight =
+    knowledgeCheckRow && !knowledgeCheckRow.isUngradedOrFormative
+      ? knowledgeCheckRow.weightPercent ?? 0
+      : 0;
+
+  if (
+    practicalWeight !== null &&
+    finalWeight !== null &&
+    practicalWeight + finalWeight + knowledgeCheckWeight !== 100 &&
+    finalRow &&
+    !/weighting/i.test(finalRow.weightingRaw) &&
+    extractedPassMark === null
+  ) {
+    // e.g. Practical = 40%, Final cell = "70%" (which is actually the pass mark!)
+    extractedPassMark = finalWeight;
+    finalWeight = Math.max(0, 100 - practicalWeight - knowledgeCheckWeight);
+  }
+
+  let explicitWeightsConfirmed: boolean;
+  if (
+    practicalWeight !== null &&
+    finalWeight !== null &&
+    practicalWeight + finalWeight + knowledgeCheckWeight === 100
+  ) {
+    explicitWeightsConfirmed = true;
+  } else if (practicalWeight !== null && finalWeight === null && practicalWeight <= 100 - knowledgeCheckWeight) {
+    finalWeight = 100 - practicalWeight - knowledgeCheckWeight;
+    explicitWeightsConfirmed = extractedPassMark !== null;
+  } else if (finalWeight !== null && practicalWeight === null && finalWeight <= 100 - knowledgeCheckWeight) {
+    practicalWeight = 100 - finalWeight - knowledgeCheckWeight;
+    explicitWeightsConfirmed = extractedPassMark !== null;
+  } else {
+    // Fallback deterministic balanced split when author wrote "To Be Confirmed" or left weights unconfirmed
+    knowledgeCheckWeight = 0;
+    practicalWeight = 50;
+    finalWeight = 50;
+    explicitWeightsConfirmed = false;
+  }
+
+  const finalPassMark = extractedPassMark ?? 70;
+  const thresholdsConfirmed = Boolean(explicitWeightsConfirmed && extractedPassMark !== null);
+
+  if (parsedTableSummaries.length > 0) {
+    templateFieldValues.assessmentThresholds = parsedTableSummaries.join(' · ');
+  }
+
+  const allCourseOutcomeIds = courseOutcomes.map(c => c.id);
+  const allModuleOutcomeIds = moduleOutcomes.map(m => m.id);
+  const allOutcomeIds = Array.from(new Set([...allCourseOutcomeIds, ...allModuleOutcomeIds]));
+
+  const diagRow = parsedRows.find(r => /diagnostic/i.test(r.typeLabel));
+  if (diagRow || diagnosticQuestionsText) {
+    assessmentItems.push({
+      id: 'ass-v9-diagnostic',
+      title: diagRow?.typeLabel || 'Pre-Course Diagnostic',
+      type: 'short_answer',
+      assessmentDomain: 'knowledge',
+      classification: 'formative',
+      outcomeIds: allCourseOutcomeIds.slice(0, 3),
+      weightingPercent: 0,
+      durationMinutes: 20,
+      objective:
+        diagRow?.description ||
+        'Baseline diagnostic covering domain readiness, workplace practices, and AI/digital familiarity.',
+      instructions: `${diagRow?.when ? `Timing: ${diagRow.when}. ` : ''}${diagRow?.weightingRaw ? `Grading: ${diagRow.weightingRaw}. ` : ''}Complete all diagnostic questions prior to starting Module 1.`,
+      promptOrQuestion:
+        diagnosticQuestionsText ||
+        diagRow?.description ||
+        'Baseline diagnostic questions (Section 3.8).',
+      modelAnswer:
+        'Baseline responses benchmark starting proficiency and identify targeted coaching areas; no summative penalty applies.',
+      explanation: 'Captures baseline domain and AI readiness per Section 3.8 and 5.3.',
+      feedbackCorrect: 'Thank you for completing the baseline diagnostic. Review highlighted readiness areas before Module 1.',
+      feedbackIncorrect: 'Review foundational concepts and prerequisite tool familiarity noted in Section 3.7.',
+      markingGuide: 'Diagnostic review — verify learner baseline domain and AI readiness prior to Module 1.',
+      rubric: [],
+    });
+  }
+
+  if (knowledgeCheckRow || suggestedModules.length > 0) {
+    const kcMods = suggestedModules.length > 0 ? suggestedModules : [];
+    if (kcMods.length > 0) {
+      const perModWeight =
+        knowledgeCheckWeight > 0 ? Math.floor(knowledgeCheckWeight / kcMods.length) : 0;
+      const kcRemainder =
+        knowledgeCheckWeight > 0 ? knowledgeCheckWeight - perModWeight * kcMods.length : 0;
+
+      kcMods.forEach((mod, idx) => {
+        const modOuts = moduleOutcomes.filter(mo => mo.moduleId === mod.id).map(mo => mo.id);
+        assessmentItems.push({
+          id: `ass-v9-kc-m${mod.order}`,
+          moduleId: mod.id,
+          title: `Module ${mod.order} Knowledge Check — ${mod.title}`,
+          type: 'short_answer',
+          assessmentDomain: 'knowledge',
+          classification: 'formative',
+          outcomeIds: modOuts.length > 0 ? modOuts : allCourseOutcomeIds.slice(0, 2),
+          weightingPercent: perModWeight + (idx === kcMods.length - 1 ? kcRemainder : 0),
+          durationMinutes: 15,
+          objective:
+            knowledgeCheckRow?.description ||
+            `Verify comprehension and critical evaluation for Module ${mod.order}: ${mod.title}.`,
+          instructions: `${knowledgeCheckRow?.when ? `Timing: ${knowledgeCheckRow.when}. ` : ''}Answer the structured module check questions with brief workplace reasoning.`,
+          promptOrQuestion: `Module ${mod.order} (${mod.title}): Explain key principles from ${mod.competencies.slice(0, 3).join(', ') || mod.title} and identify one risk or verification step required before workplace action.`,
+          modelAnswer: `Learner demonstrates accurate understanding of ${mod.title} concepts, boundary conditions, and human verification steps (${mod.purpose}).`,
+          explanation: `Formative check aligned to Module ${mod.order} outcomes (minimum 5 module check questions in final delivery).`,
+          feedbackCorrect: `Strong grasp of Module ${mod.order} principles and workplace verification steps.`,
+          feedbackIncorrect: `Revisit Module ${mod.order} core concepts and scenario debriefs before progressing.`,
+          markingGuide: `Assess accuracy against Module ${mod.order} objectives: ${mod.objectives.join('; ') || mod.purpose}.`,
+          rubric: [],
+        });
+      });
+    } else if (knowledgeCheckRow) {
+      assessmentItems.push({
+        id: 'ass-v9-kc-course',
+        title: knowledgeCheckRow.typeLabel || 'Module Knowledge Checks',
+        type: 'short_answer',
+        assessmentDomain: 'knowledge',
+        classification: 'formative',
+        outcomeIds: allOutcomeIds,
+        weightingPercent: knowledgeCheckWeight,
+        durationMinutes: 20,
+        objective: knowledgeCheckRow.description || 'Per-module formative MCQ / scenario quiz.',
+        instructions: `${knowledgeCheckRow.when || 'End of each module'} (${knowledgeCheckRow.weightingRaw || 'Formative'}).`,
+        promptOrQuestion: knowledgeCheckRow.description || 'End-of-module knowledge checks.',
+        modelAnswer: 'Answers align to each module learning outcome and verification principles.',
+        explanation: 'Formative assessment defined in Section 5.3.',
+        feedbackCorrect: 'Module knowledge confirmed.',
+        feedbackIncorrect: 'Review module concepts and scenario feedback.',
+        markingGuide: 'Score against module objectives (minimum 5 questions per module).',
+        rubric: [],
+      });
+    }
+  }
+
+  if (practicalRow || isConcreteValue(templateFieldValues.aiEnhancedActivities)) {
+    const practicalDetails = [
+      practicalRow?.description,
+      templateFieldValues.realWorkplaceApplication,
+      templateFieldValues.aiEnhancedActivities,
+      sec4ByOrder.get(2)?.fields.workplaceScenarios,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    assessmentItems.push({
+      id: 'ass-v9-practical',
+      moduleId: suggestedModules[1]?.id || suggestedModules[0]?.id,
+      title: practicalRow?.typeLabel || 'Practical Application Task',
+      type: 'practical_task',
+      assessmentDomain: 'practical',
+      classification: 'summative',
+      outcomeIds: allOutcomeIds.length > 0 ? allOutcomeIds : ['co-v9-1'],
+      weightingPercent: practicalWeight ?? 50,
+      durationMinutes: 45,
+      objective:
+        practicalRow?.description ||
+        'Workplace-based practical task demonstrating applied domain capability and critical AI output verification.',
+      instructions: `${practicalRow?.when ? `Timing: ${practicalRow.when}. ` : ''}${practicalRow?.description || 'Complete the workplace-based exercise using approved tools, procedures, and human verification checks.'}`,
+      promptOrQuestion:
+        practicalDetails ||
+        'Execute the practical workplace application task defined in Sections 4.2, 5.2, and 5.3, documenting assumptions, checks, and governance sign-off.',
+      modelAnswer:
+        'Completed workplace submission demonstrating correct workflow execution, critical evaluation of AI/tool outputs, compliance with safety/privacy safeguards, and clear justification.',
+      explanation: `Practical workplace assessment (${practicalWeight}% weighting) per Section 5.3.`,
+      feedbackCorrect: 'Practical deliverable meets operational, analytical, and governance standards.',
+      feedbackIncorrect: 'Address identified gaps in procedure steps, validation checks, or compliance safeguards.',
+      markingGuide: `Evaluate practical execution, verification rigor, and workplace applicability (${practicalWeight}% weighting).`,
+      rubric: [
+        {
+          criterion: 'Technical Accuracy & Workflow Execution',
+          weightPercent: 40,
+          competentStandard: 'Follows workplace procedures accurately with verified assumptions and parameters.',
+          notYetCompetentIndicator: 'Procedural errors, unverified inputs, or unsafe/incorrect outputs.',
+        },
+        {
+          criterion: 'Critical Evaluation & Human Oversight',
+          weightPercent: 35,
+          competentStandard: 'Identifies limitations/anomalies and applies rigorous human verification.',
+          notYetCompetentIndicator: 'Accepts automated/AI output uncritically without human check.',
+        },
+        {
+          criterion: 'Compliance, Safety & Documentation',
+          weightPercent: 25,
+          competentStandard: 'Adheres to confidentiality, privacy, and sector governance rules.',
+          notYetCompetentIndicator: 'Omits required compliance safeguards or audit trail documentation.',
+        },
+      ],
+    });
+  }
+
+  if (finalRow || assessmentRows.length > 0 || suggestedModules.length > 0) {
+    assessmentItems.push({
+      id: 'ass-v9-final',
+      title: finalRow?.typeLabel || 'Final Assessment',
+      type: 'case_study',
+      assessmentDomain: 'knowledge',
+      classification: 'summative',
+      outcomeIds: allOutcomeIds.length > 0 ? allOutcomeIds : ['co-v9-1'],
+      weightingPercent: finalWeight ?? 50,
+      durationMinutes: 60,
+      objective:
+        finalRow?.description ||
+        'Summative evaluation covering all course modules, compliance principles, and workplace decision scenarios.',
+      instructions: `${finalRow?.when ? `Timing: ${finalRow.when}. ` : ''}Summative assessment across all modules. Pass requirement: ${finalPassMark}%.`,
+      promptOrQuestion:
+        [finalRow?.description, assessExtraNotes].filter(Boolean).join('\n\n') ||
+        'Comprehensive summative case evaluation covering all modules, ethical governance, and workplace application.',
+      modelAnswer:
+        'Comprehensive written/case responses addressing root causes, quantitative/operational reasoning, governance constraints, and implementation controls.',
+      explanation: `Summative final assessment (${finalWeight}% weighting; pass requirement ${finalPassMark}%) per Section 5.3.`,
+      feedbackCorrect: `Achieved summative competency standard (>= ${finalPassMark}%).`,
+      feedbackIncorrect: `Score below ${finalPassMark}% pass mark — review flagged outcomes and resubmit per remediation policy.`,
+      markingGuide: `Award marks across domain comprehension, scenario diagnosis, ethics/compliance integration, and practical feasibility (${finalWeight}% weighting; ${finalPassMark}% pass mark).`,
+      rubric: [
+        {
+          criterion: 'Cross-Module Knowledge & Synthesis',
+          weightPercent: 50,
+          competentStandard: 'Integrates core principles across all modules accurately.',
+          notYetCompetentIndicator: 'Fragmented recall or incorrect domain reasoning.',
+        },
+        {
+          criterion: 'Governance, Ethics & Risk Judgement',
+          weightPercent: 50,
+          competentStandard: 'Applies compliance, confidentiality, and human oversight principles consistently.',
+          notYetCompetentIndicator: 'Overlooks regulatory, safety, or AI governance risks.',
+        },
+      ],
+    });
+  }
+
+  const reflectionRow = parsedRows.find(r => /reflection/i.test(r.typeLabel));
+  if (reflectionRow) {
+    assessmentItems.push({
+      id: 'ass-v9-reflection',
+      title: reflectionRow.typeLabel || 'Post-Course Reflection',
+      type: 'reflection',
+      assessmentDomain: 'practical',
+      classification: 'formative',
+      outcomeIds: allCourseOutcomeIds.slice(0, 2),
+      weightingPercent: 0,
+      durationMinutes: 15,
+      objective: reflectionRow.description || 'Self-assessment against learning goals.',
+      instructions: `${reflectionRow.when ? `Timing: ${reflectionRow.when}. ` : ''}${reflectionRow.weightingRaw || 'Ungraded'}.`,
+      promptOrQuestion:
+        reflectionRow.description ||
+        'Reflect on your learning goals, readiness to apply new workflows safely, and next 30-day workplace actions.',
+      modelAnswer: 'Thoughtful personal action commitment aligned to workplace goals.',
+      explanation: 'Post-course reflection activity from Section 5.3.',
+      feedbackCorrect: 'Reflection recorded.',
+      feedbackIncorrect: 'Expand on concrete workplace actions and follow-up milestones.',
+      markingGuide: 'Completion check only (Ungraded formative reflection).',
+      rubric: [],
+    });
+  }
+
+  // Ensure every extra custom row from Section 5.3 table is also preserved
+  const handledLabels = new Set(
+    [diagRow, knowledgeCheckRow, practicalRow, finalRow, reflectionRow]
+      .filter(Boolean)
+      .map(r => r!.typeLabel.toLowerCase())
+  );
+  parsedRows
+    .filter(r => !handledLabels.has(r.typeLabel.toLowerCase()) && r.typeLabel)
+    .forEach((extra, idx) => {
+      assessmentItems.push({
+        id: `ass-v9-extra-${idx + 1}`,
+        title: extra.typeLabel,
+        type: 'short_answer',
+        assessmentDomain: 'knowledge',
+        classification: 'formative',
+        outcomeIds: allCourseOutcomeIds.slice(0, 2),
+        weightingPercent: 0,
+        durationMinutes: 15,
+        objective: extra.description || extra.typeLabel,
+        instructions: `${extra.when ? `Timing: ${extra.when}. ` : ''}${extra.weightingRaw || ''}`.trim(),
+        promptOrQuestion: extra.description || extra.typeLabel,
+        modelAnswer: 'Evaluated against authored Section 5.3 criteria.',
+        explanation: `Imported custom assessment row from Section 5.3 (${extra.typeLabel}).`,
+        feedbackCorrect: 'Assessment criteria met.',
+        feedbackIncorrect: 'Review criteria in Section 5.3 and revise.',
+        markingGuide: extra.description || extra.typeLabel,
+        rubric: [],
+      });
+    });
+
+  // Reconcile declared knowledgeWeightPercent & practicalWeightPercent strictly to equal sum of item weights (100%)
+  const actualKnowledgeWeight = assessmentItems
+    .filter(it => it.assessmentDomain === 'knowledge')
+    .reduce((sum, it) => sum + (Number(it.weightingPercent) || 0), 0);
+  const actualPracticalWeight = assessmentItems
+    .filter(it => it.assessmentDomain === 'practical')
+    .reduce((sum, it) => sum + (Number(it.weightingPercent) || 0), 0);
+
+  const strategyLines: string[] = [
+    `Imported assessment design from Section 3.8 & Section 5.3 (${assessmentItems.length} component(s)).`,
+    `Weighting split: ${actualKnowledgeWeight}% Knowledge / ${actualPracticalWeight}% Practical; pass mark: ${finalPassMark}%${
+      thresholdsConfirmed ? ' (confirmed in uploaded template).' : ' (requires SME/stakeholder confirmation where weights or pass mark were incomplete).'
+    }`,
+  ];
+  if (assessExtraNotes) {
+    strategyLines.push(`Section 7.5 Assessment Requirements: ${assessExtraNotes}`);
+  }
+
+  const assessments: Partial<AssessmentPlan> =
+    assessmentItems.length > 0
+      ? {
+          strategySummary: strategyLines.join('\n'),
+          passRequirementPercent: finalPassMark,
+          knowledgeWeightPercent: actualKnowledgeWeight,
+          practicalWeightPercent: actualPracticalWeight,
+          thresholdsConfirmed,
+          items: assessmentItems,
+          alignmentFlags: [],
+          approval: { approved: false },
+        }
+      : {};
+
+  // ---------------------------------------------------------------------------
+  // Duration Normalization across Planned Lessons (Stage 2)
+  // ---------------------------------------------------------------------------
+  const declaredMinutes = parseEstimatedMinutesFromDuration(brief.estimatedDuration);
+  const assessmentMinutes = assessmentItems.reduce(
+    (sum, it) => sum + (Number(it.durationMinutes) || 0),
+    0
+  );
+  if (declaredMinutes && suggestedModules.length > 0) {
+    const allLessons = suggestedModules.flatMap(m => m.lessons);
+    const targetLessonMinutes = Math.max(allLessons.length * 20, declaredMinutes - assessmentMinutes);
+    const currentLessonTotal = allLessons.reduce((s, l) => s + l.durationMinutes, 0);
+    if (currentLessonTotal > 0 && Math.abs(currentLessonTotal - targetLessonMinutes) > 30) {
+      const scale = targetLessonMinutes / currentLessonTotal;
+      let running = 0;
+      allLessons.forEach((les, idx) => {
+        if (idx === allLessons.length - 1) {
+          les.durationMinutes = Math.max(15, targetLessonMinutes - running);
+        } else {
+          const scaled = Math.max(15, Math.round((les.durationMinutes * scale) / 5) * 5);
+          les.durationMinutes = scaled;
+          running += scaled;
+        }
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // STAGE 5: LEARNING CONTENT (populated faithfully from Section 4, 5.2, 2.1, 2.3)
+  // ---------------------------------------------------------------------------
+  const furtherRefs = [
+    ...splitListItems(templateFieldValues.referenceLinks || ''),
+    ...(isConcreteValue(templateFieldValues.evidenceStandard)
+      ? [`Regulatory & Standards Framework: ${templateFieldValues.evidenceStandard}`]
+      : []),
+    ...(isConcreteValue(templateFieldValues.aiEthicsFramework)
+      ? [`AI Governance Framework: ${templateFieldValues.aiEthicsFramework}`]
+      : []),
+  ];
+
+  const domainCaseStudies = isConcreteValue(templateFieldValues.industryCaseStudies)
+    ? splitListItems(templateFieldValues.industryCaseStudies).map((cs, idx) => ({
+        id: `case-v9-${idx + 1}`,
+        title: cs.split(/\s[—–-]\s|:\s/)[0]?.slice(0, 110) || `Industry Case Study ${idx + 1}`,
+        background: cs,
+        analysisQuestions: [
+          'What operational or technical failure risks arise in this case?',
+          'Which human verification and governance controls prevent recurrence?',
+        ],
+        facilitatorNotes: `Imported from Section 2.3 Industry Case Studies: ${cs}`,
+      }))
+    : [];
+
+  const contentModules: GeneratedModuleContent[] = [];
+  suggestedModules.forEach((mod, modIdx) => {
+    const s4 = sec4ByOrder.get(mod.order);
+    const f = s4?.fields || {};
+    const hasSection4Details = Boolean(s4 && Object.keys(f).length > 0);
+    const hasModContentSignals =
+      hasSection4Details ||
+      (modIdx === 0 && Boolean(templateFieldValues.aiEnhancedActivities || domainCaseStudies.length > 0));
+
+    if (!hasModContentSignals) return;
+
+    const modOutIds = moduleOutcomes.filter(mo => mo.moduleId === mod.id).map(mo => mo.id);
+    const genLessons: GeneratedLessonContent[] = mod.lessons.map((planLes, lIdx) => {
+      const lowerTitle = planLes.title.toLowerCase();
+      let explanationParts: string[] = [];
+      let practicalApp = templateFieldValues.realWorkplaceApplication || '';
+      let guidedAct = templateFieldValues.aiEnhancedActivities || '';
+      let terms = parseTerminologyPairs(f.coreTerms || '');
+      const workedExamples: string[] = [];
+
+      if (lowerTitle.includes('core concepts')) {
+        explanationParts = [
+          f.problemDefinition ? `**Problem Definition**\n${f.problemDefinition}` : '',
+          f.workplaceContext ? `**Workplace Context**\n${f.workplaceContext}` : '',
+          f.causesAndFactors ? `**Causes & Contributing Factors**\n${f.causesAndFactors}` : '',
+          f.warningSigns ? `**Early Warning Signs & Indicators**\n${f.warningSigns}` : '',
+          f.organisationalImpact ? `**Organisational Impact**\n${f.organisationalImpact}` : '',
+        ].filter(Boolean);
+        if (f.warningSigns) workedExamples.push(`Early warning sign diagnostic: ${f.warningSigns}`);
+      } else if (lowerTitle.includes('ai literacy')) {
+        explanationParts = [
+          f.aiDemystification ? `**What AI Is and Is Not**\n${f.aiDemystification}` : '',
+          f.aiInDomain ? `**How AI Is Used in This Domain**\n${f.aiInDomain}` : '',
+          f.aiToolsOverview ? `**Relevant AI Tools**\n${f.aiToolsOverview}` : '',
+          f.responsibleAiPrinciples ? `**Responsible & Ethical AI Principles**\n${f.responsibleAiPrinciples}` : '',
+        ].filter(Boolean);
+        practicalApp = f.aiInDomain || f.aiToolsOverview || practicalApp;
+      } else if (lowerTitle.includes('tools, techniques')) {
+        explanationParts = [
+          f.toolsAndTechniques ? `**Tools & Techniques**\n${f.toolsAndTechniques}` : '',
+          f.procedureSteps ? `**Step-by-Step Workplace Procedures**\n${f.procedureSteps}` : '',
+          f.roleResponsibilities ? `**Role Responsibilities (Manager vs Employee)**\n${f.roleResponsibilities}` : '',
+          f.communicationApproach ? `**Communication Approaches**\n${f.communicationApproach}` : '',
+          f.supportMechanisms ? `**Support Mechanisms**\n${f.supportMechanisms}` : '',
+        ].filter(Boolean);
+        practicalApp = f.procedureSteps || f.toolsAndTechniques || practicalApp;
+        if (f.procedureSteps) workedExamples.push(`Procedure walkthrough: ${f.procedureSteps}`);
+      } else if (lowerTitle.includes('applied workplace & ai decision')) {
+        explanationParts = [
+          f.workplaceScenarios ? `**Workplace Scenarios Overview**\n${f.workplaceScenarios}` : '',
+          f.aiScenarios ? `**AI Application Scenarios**\n${f.aiScenarios}` : '',
+        ].filter(Boolean);
+        guidedAct = f.aiScenarios || f.workplaceScenarios || guidedAct;
+      } else if (lowerTitle.includes('workplace rollout')) {
+        explanationParts = [
+          f.implementationStrategy ? `**Implementation Strategies**\n${f.implementationStrategy}` : '',
+          f.rolloutMethod ? `**Workplace Rollout Methods**\n${f.rolloutMethod}` : '',
+          f.monitoringEvaluation ? `**Monitoring & Evaluation Approach**\n${f.monitoringEvaluation}` : '',
+          f.improvementCycle ? `**Continuous Improvement Practices**\n${f.improvementCycle}` : '',
+          f.mandatoryDeliverables ? `**Mandatory Deliverables (Section 4.3.2)**\n${f.mandatoryDeliverables}` : '',
+        ].filter(Boolean);
+        practicalApp = f.mandatoryDeliverables || f.implementationStrategy || practicalApp;
+        guidedAct = f.mandatoryDeliverables || guidedAct;
+      } else if (lowerTitle.includes('ai governance')) {
+        explanationParts = [
+          f.continuousAiLearning ? `**Continuous AI Learning**\n${f.continuousAiLearning}` : '',
+          f.aiGovernanceFramework ? `**Organisational AI Governance Framework**\n${f.aiGovernanceFramework}` : '',
+          f.aiFeedbackLoop ? `**AI Performance Feedback Loop**\n${f.aiFeedbackLoop}` : '',
+        ].filter(Boolean);
+        if (templateFieldValues.aiResponsibleUseNotes) {
+          explanationParts.push(`**Responsible AI Controls (Section 6.2)**\n${templateFieldValues.aiResponsibleUseNotes}`);
+        }
+      } else if (f.customBody) {
+        explanationParts = [f.customBody];
+      }
+
+      if (explanationParts.length === 0) {
+        explanationParts = [planLes.purpose || `Core instructional material for ${planLes.title}.`];
+      }
+
+      if (terms.length === 0 && planLes.keyTerms.length > 0) {
+        terms = planLes.keyTerms.map(kt => ({
+          term: kt,
+          definition: `Domain term introduced in ${mod.title}.`,
+        }));
+      }
+
+      return {
+        id: `gen-les-v9-${mod.order}-${lIdx + 1}`,
+        lessonPlanId: planLes.id,
+        outcomeIds: planLes.outcomeIds || modOutIds,
+        title: planLes.title,
+        durationMinutes: planLes.durationMinutes,
+        explanation: explanationParts.join('\n\n'),
+        keyTerminology: terms,
+        workedExamples:
+          workedExamples.length > 0
+            ? workedExamples
+            : [`Applied workplace example grounded in ${mod.title}: ${planLes.purpose}`],
+        practicalApplication:
+          practicalApp || `Apply ${planLes.title} in day-to-day ${brief.industryDomain || 'workplace'} operations.`,
+        guidedActivity:
+          guidedAct ||
+          `Complete the guided workplace exercise for ${planLes.title} and document human verification checks.`,
+        sourceClaims: [],
+        editStatus: 'human_edited',
+      };
+    });
+
+    const modScenarios: GeneratedScenarioContent[] = [
+      ...parseScenariosFromBlock(f.workplaceScenarios || '', 'Workplace'),
+      ...parseScenariosFromBlock(f.aiScenarios || '', 'AI Application'),
+    ];
+
+    const modCaseStudies =
+      modIdx === 0 || mod.order === 2
+        ? domainCaseStudies.map(c => ({ ...c, id: `${c.id}-m${mod.order}` }))
+        : [];
+
+    contentModules.push({
+      id: `gen-mod-v9-${mod.order}`,
+      moduleId: mod.id,
+      moduleNumber: mod.order,
+      title: mod.title,
+      introduction:
+        [mod.purpose, f.problemDefinition, f.workplaceContext]
+          .filter(Boolean)
+          .slice(0, 2)
+          .join('\n\n') || `Module ${mod.order}: ${mod.title}`,
+      learningObjectives: mod.objectives,
+      lessons: genLessons,
+      workplaceCaseStudies: modCaseStudies,
+      scenarios: modScenarios,
+      knowledgeChecks: [],
+      summary:
+        f.mandatoryDeliverables ||
+        f.organisationalImpact ||
+        mod.purpose ||
+        `Completed Module ${mod.order}: ${mod.title}.`,
+      furtherLearningResources: furtherRefs,
+      editStatus: 'human_edited',
+      lastGeneratedAt: nowIso,
+    });
+  });
+
+  const content: Partial<LearningContentPlan> =
+    contentModules.length > 0
+      ? {
+          modules: contentModules,
+          generationHistory: [],
+          approval: { approved: false },
+        }
+      : {};
+
+  if (Object.keys(fieldStatuses).length > 0) {
+    brief.fieldStatuses = fieldStatuses;
+  }
+  if (Object.keys(fieldStatusNotes).length > 0) {
+    brief.fieldStatusNotes = fieldStatusNotes;
+  }
+
+  const populatedStages: WorkflowStage[] = [];
+  const briefCount =
+    Object.keys(brief).filter(k => k !== 'saCompliance' && k !== 'fieldStatuses' && k !== 'fieldStatusNotes').length +
+    Object.keys(saCompliancePatch).filter(k => k !== 'accreditationDisclaimerAccepted').length +
     Object.keys(templateFieldValues).length;
+  if (briefCount > 0 || sources.length > 0) populatedStages.push(1);
+  if (suggestedModules.length > 0) populatedStages.push(2);
+  if ((outcomes.courseOutcomes?.length || 0) > 0 || (outcomes.moduleOutcomes?.length || 0) > 0) {
+    populatedStages.push(3);
+  }
+  if ((assessments.items?.length || 0) > 0) populatedStages.push(4);
+  if ((content.modules?.length || 0) > 0) populatedStages.push(5);
+  if (
+    isConcreteValue(templateFieldValues.privacyGovernanceNotes) ||
+    isConcreteValue(templateFieldValues.aiResponsibleUseNotes) ||
+    isConcreteValue(templateFieldValues.toneAndReadingLevel) ||
+    isConcreteValue(templateFieldValues.accreditationAlignmentNotes) ||
+    isConcreteValue(templateFieldValues.benchmarkQaNotes)
+  ) {
+    populatedStages.push(6);
+  }
+  if (isConcreteValue(brief.title) && suggestedModules.length > 0) {
+    populatedStages.push(7);
+  }
 
   return {
     mode: 'structured',
@@ -396,8 +2218,18 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
     matchedTemplateName: 'eStudy Master Course Generation Template v9.0',
     brief,
     templateFieldValues,
+    sources,
     suggestedModules,
-    populatedCount,
+    outcomes,
+    assessments,
+    content,
+    populatedCount:
+      briefCount +
+      sources.length +
+      suggestedModules.length +
+      (assessments.items?.length || 0) +
+      (content.modules?.length || 0),
+    populatedStages,
   };
 }
 
@@ -511,14 +2343,14 @@ export function parseFilledTemplateTextDeterministically(
       }
 
       suggestedModules.push({
-        id: `mod-doc-${order}-${Date.now()}`,
+        id: `mod-doc-${order}`,
         order,
         title: modTitle,
         qctoModuleType: 'Standard Module',
         purpose:
           topicList.length > 0 ? `Cover ${topicList.join(', ')}` : `Module ${order}: ${modTitle}`,
         objectives: [],
-        competencies: [],
+        competencies: topicList,
         topics: topicList.map((t, tIdx) => ({
           id: `top-doc-${order}-${tIdx + 1}`,
           title: t,
@@ -531,7 +2363,7 @@ export function parseFilledTemplateTextDeterministically(
                 title: t,
                 durationMinutes: Math.max(15, Math.round(durationMinutes / topicList.length)),
                 purpose: `Develop practical understanding and workplace capability in ${t}.`,
-                keyTerms: [],
+                keyTerms: [t],
               }))
             : [
                 {
@@ -606,7 +2438,12 @@ export function parseFilledTemplateTextDeterministically(
   const populatedCount =
     Object.keys(brief).filter(k => k !== 'saCompliance').length +
     Object.keys(saCompliancePatch).length +
-    Object.keys(templateFieldValues).length;
+    Object.keys(templateFieldValues).length +
+    suggestedModules.length;
+
+  const populatedStages: WorkflowStage[] = [];
+  if (populatedCount > 0) populatedStages.push(1);
+  if (suggestedModules.length > 0) populatedStages.push(2);
 
   return {
     mode: 'structured',
@@ -614,9 +2451,21 @@ export function parseFilledTemplateTextDeterministically(
     matchedTemplateName,
     brief,
     templateFieldValues,
+    sources: [],
     suggestedModules,
+    outcomes: {},
+    assessments: {},
+    content: {},
     populatedCount,
+    populatedStages,
   };
+}
+
+function buildBalancedDocumentExcerpt(raw: string, maxChars = 18000): string {
+  if (raw.length <= maxChars) return raw;
+  const head = raw.slice(0, Math.floor(maxChars * 0.55));
+  const tail = raw.slice(raw.length - Math.floor(maxChars * 0.42));
+  return `${head}\n\n[... middle excerpt trimmed for context window ...]\n\n${tail}`;
 }
 
 /**
@@ -633,27 +2482,32 @@ export async function parseFilledCourseBriefWithAI(params: {
     sec.fields.map(f => ({
       key: f.key,
       label: f.label,
-      helpText: f.helpText || '',
+      helpText: (f.helpText || '').slice(0, 80),
     }))
   );
+
+  const boundedText = buildBalancedDocumentExcerpt(params.extractedText, 18000);
 
   const res = await aiRouter.execute({
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
-    systemInstruction: `You extract filled course brief information from an uploaded Word/PDF/text template into structured eStudy V2 CourseBrief JSON.
+    maxTokens: 3000,
+    timeoutMs: 40000,
+    systemInstruction: `You extract filled course brief, curriculum, learning outcomes, assessment plan, and module learning content from an uploaded Word/PDF/text template into structured eStudy V2 JSON.
 RULES:
-1. Extract ONLY what the author wrote in the document. Ignore untouched [INSERT: ...] placeholders and benchmark Financial Literacy example text. Do NOT invent facts or codes. Leave missing fields as "".
+1. Extract ONLY what the author wrote in the document. Ignore untouched [INSERT: ...] placeholders and benchmark Financial Literacy example text. Do NOT invent facts, legislation, accreditation codes, or pass marks. Leave missing fields empty or mark "To Be Confirmed" if written that way.
 2. Put template-specific answers into "templateFieldValues" keyed by the matching field key from TEMPLATE FIELDS.
-3. If the document includes a module outline (e.g. 3.9 Module Overview Table), extract starter modules in "suggestedModules". Otherwise return [].
-4. Return ONLY valid JSON.`,
+3. Extract modules into "suggestedModules" and explicit module content/scenarios/deliverables into "contentModules" when present.
+4. Extract explicit assessment strategy, weightings, pass mark (if stated), diagnostics, practical tasks, and summative items into "assessments" when present.
+5. Return ONLY valid JSON.`,
     prompt: `FILE: ${params.fileName}
 TEMPLATE: ${params.template?.name || 'eStudy Master Course Generation Template v9.0'}
 TEMPLATE FIELDS:
 ${JSON.stringify(templateFields, null, 2)}
 
 DOCUMENT TEXT:
-${params.extractedText.slice(0, 16000)}
+${boundedText}
 
 Return JSON:
 {
@@ -675,19 +2529,16 @@ Return JSON:
     "aiIntegrationRequirements": ""
   },
   "templateFieldValues": {},
-  "suggestedModules": [
-    {
-      "id": "mod-1",
-      "order": 1,
-      "title": "Module Title",
-      "qctoModuleType": "Standard Module",
-      "purpose": "Module purpose",
-      "objectives": [],
-      "competencies": [],
-      "topics": [{ "id": "top-1", "title": "Topic 1", "subtopics": [] }],
-      "lessons": [{ "id": "les-1", "title": "Lesson 1", "durationMinutes": 45, "purpose": "Lesson purpose", "keyTerms": [] }]
-    }
-  ]
+  "suggestedModules": [],
+  "assessments": {
+    "strategySummary": "",
+    "passRequirementPercent": 70,
+    "knowledgeWeightPercent": 50,
+    "practicalWeightPercent": 50,
+    "thresholdsConfirmed": false,
+    "items": []
+  },
+  "contentModules": []
 }`,
   });
 
@@ -707,6 +2558,37 @@ Return JSON:
   const suggestedModules: CurriculumModulePlan[] = Array.isArray(parsed?.suggestedModules)
     ? parsed.suggestedModules
     : [];
+  const rawAssess = parsed?.assessments && typeof parsed.assessments === 'object' ? parsed.assessments : {};
+  const assessItems: AssessmentItem[] = Array.isArray(rawAssess.items) ? rawAssess.items : [];
+  const assessments: Partial<AssessmentPlan> =
+    assessItems.length > 0 || rawAssess.strategySummary
+      ? {
+          strategySummary: String(rawAssess.strategySummary || ''),
+          passRequirementPercent: Number(rawAssess.passRequirementPercent) || 70,
+          knowledgeWeightPercent: Number(rawAssess.knowledgeWeightPercent) || 50,
+          practicalWeightPercent: Number(rawAssess.practicalWeightPercent) || 50,
+          thresholdsConfirmed: Boolean(rawAssess.thresholdsConfirmed),
+          items: assessItems,
+          alignmentFlags: [],
+          approval: { approved: false },
+        }
+      : {};
+  const contentModules: GeneratedModuleContent[] = Array.isArray(parsed?.contentModules)
+    ? parsed.contentModules
+    : [];
+  const content: Partial<LearningContentPlan> =
+    contentModules.length > 0
+      ? {
+          modules: contentModules,
+          generationHistory: [],
+          approval: { approved: false },
+        }
+      : {};
+
+  const populatedStages: WorkflowStage[] = [1];
+  if (suggestedModules.length > 0) populatedStages.push(2);
+  if ((assessments.items?.length || 0) > 0) populatedStages.push(4);
+  if (contentModules.length > 0) populatedStages.push(5);
 
   return {
     mode: 'ai_assisted',
@@ -714,7 +2596,17 @@ Return JSON:
     matchedTemplateName: params.template?.name,
     brief: cleanBrief,
     templateFieldValues: cleanFieldValues,
+    sources: [],
     suggestedModules,
-    populatedCount: Object.keys(cleanBrief).length + Object.keys(cleanFieldValues).length,
+    outcomes: {},
+    assessments,
+    content,
+    populatedCount:
+      Object.keys(cleanBrief).length +
+      Object.keys(cleanFieldValues).length +
+      suggestedModules.length +
+      assessItems.length +
+      contentModules.length,
+    populatedStages,
   };
 }

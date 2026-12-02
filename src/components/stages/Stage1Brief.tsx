@@ -15,6 +15,7 @@ import type {
   CourseTemplate,
   FieldStatus,
 } from '../../types';
+import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
 import {
   apiFetchWithAiBackup,
   compactSourcesForApi,
@@ -25,6 +26,8 @@ import {
   getTrackedComplianceRequirements,
   getUnresolvedComplianceRequirements,
 } from '../../utils/complianceGovernance';
+import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
+import { relinkContentModulesToCurriculum } from '../../utils/stage5Helpers';
 import {
   exportTemplateAsDocx,
   uploadAndParseFilledTemplateFile,
@@ -110,9 +113,20 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
         provider: selectedProvider,
         model: selectedModel,
       });
-      if (outcome.populatedFieldCount === 0 && outcome.suggestedModules.length === 0) {
+      const hasParsedAssessments = (outcome.parsedAssessments?.items?.length || 0) > 0;
+      const hasParsedContent = (outcome.parsedContent?.modules?.length || 0) > 0;
+      const hasParsedOutcomes =
+        (outcome.parsedOutcomes?.courseOutcomes?.length || 0) > 0 ||
+        (outcome.parsedOutcomes?.moduleOutcomes?.length || 0) > 0;
+
+      if (
+        outcome.populatedFieldCount === 0 &&
+        outcome.suggestedModules.length === 0 &&
+        !hasParsedAssessments &&
+        !hasParsedContent
+      ) {
         throw new Error(
-          'No filled values were detected in this Word document. Replace the placeholder text inside the right-hand cells before uploading.'
+          'No filled values were detected in this Word document. Replace the placeholder text before uploading.'
         );
       }
 
@@ -137,42 +151,155 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
               ...prev.brief.templateFieldValues,
               ...outcome.parsedFieldValues,
             },
+            fieldStatuses: {
+              ...prev.brief.fieldStatuses,
+              ...(outcome.parsedBrief.fieldStatuses || {}),
+            },
+            fieldStatusNotes: {
+              ...(prev.brief.fieldStatusNotes || {}),
+              ...(outcome.parsedBrief.fieldStatusNotes || {}),
+            },
             approval: { approved: false },
           };
 
           for (const [k, v] of Object.entries(outcome.parsedBrief)) {
-            if (k === 'saCompliance' || k === 'templateFieldValues' || k === 'fieldStatuses') continue;
+            if (
+              k === 'saCompliance' ||
+              k === 'templateFieldValues' ||
+              k === 'fieldStatuses' ||
+              k === 'fieldStatusNotes'
+            ) {
+              continue;
+            }
             if (prev.brief.metadataLocked && protectedKeys.has(k)) continue;
             if (v !== undefined && v !== null && String(v).trim() !== '') {
               (nextBrief as any)[k] = v;
             }
           }
 
+          const existingSourceKeys = new Set(
+            prev.sources.map(s => `${s.title.toLowerCase()}::${s.referenceOrUrl.toLowerCase()}`)
+          );
+          const mergedSources = [
+            ...prev.sources,
+            ...(outcome.parsedSources || []).filter(
+              s =>
+                !existingSourceKeys.has(
+                  `${s.title.toLowerCase()}::${s.referenceOrUrl.toLowerCase()}`
+                )
+            ),
+          ];
+
           const shouldSeedModules =
             prev.curriculum.modules.length === 0 && outcome.suggestedModules.length > 0;
+          const nextCurriculum = shouldSeedModules
+            ? {
+                ...prev.curriculum,
+                rationale: `Imported ${outcome.suggestedModules.length}-module structure from ${file.name}.`,
+                modules: outcome.suggestedModules,
+                coverageChecks: outcome.suggestedModules.flatMap(mod =>
+                  mod.topics.map((top, tIdx) => ({
+                    id: `cov-${mod.id}-${tIdx + 1}`,
+                    originalTopic: top.title,
+                    status: 'mapped' as const,
+                    mappedModuleId: mod.id,
+                    mappedLocation: `Module ${mod.order}: ${mod.title}`,
+                    notes: 'Imported directly from uploaded Word template.',
+                  }))
+                ),
+                approval: { approved: false },
+              }
+            : prev.curriculum;
 
-          return {
+          const shouldSeedOutcomes =
+            prev.outcomes.courseOutcomes.length === 0 &&
+            prev.outcomes.moduleOutcomes.length === 0 &&
+            hasParsedOutcomes;
+          const nextOutcomes = shouldSeedOutcomes
+            ? {
+                ...prev.outcomes,
+                ...outcome.parsedOutcomes,
+                courseOutcomes: outcome.parsedOutcomes.courseOutcomes || [],
+                moduleOutcomes: outcome.parsedOutcomes.moduleOutcomes || [],
+                approval: { approved: false },
+              }
+            : prev.outcomes;
+
+          const draftForSigs: CourseProject = {
+            ...prev,
+            brief: nextBrief,
+            sources: mergedSources,
+            curriculum: nextCurriculum,
+            outcomes: nextOutcomes,
+          };
+          const sigs = computeUpstreamStageSignatures(draftForSigs);
+
+          const shouldSeedAssessments =
+            prev.assessments.items.length === 0 && hasParsedAssessments;
+          const nextAssessments = shouldSeedAssessments
+            ? {
+                ...prev.assessments,
+                ...outcome.parsedAssessments,
+                items: outcome.parsedAssessments.items || [],
+                upstreamOutcomesSignature: sigs.outcomesSignature,
+                approval: { approved: false },
+              }
+            : prev.assessments;
+
+          const shouldSeedContent =
+            prev.content.modules.length === 0 && hasParsedContent;
+          const seededContentModules = shouldSeedContent
+            ? !shouldSeedModules && nextCurriculum.modules.length > 0
+              ? relinkContentModulesToCurriculum(
+                  nextCurriculum.modules,
+                  outcome.parsedContent.modules || [],
+                  { dropUnmatched: false }
+                )
+              : outcome.parsedContent.modules || []
+            : prev.content.modules;
+          const nextContent = shouldSeedContent
+            ? {
+                ...prev.content,
+                ...outcome.parsedContent,
+                modules: seededContentModules,
+                upstreamCurriculumSignature: sigs.curriculumSignature,
+                upstreamOutcomesSignature: sigs.outcomesSignature,
+                approval: { approved: false },
+              }
+            : prev.content;
+
+          const mergedProject: CourseProject = {
             ...prev,
             lifecycleStatus: prev.lifecycleStatus === 'draft' ? 'in_development' : prev.lifecycleStatus,
             brief: nextBrief,
-            curriculum: shouldSeedModules
-              ? {
-                  ...prev.curriculum,
-                  rationale: `Starter ${outcome.suggestedModules.length}-module structure imported from ${file.name}.`,
-                  modules: outcome.suggestedModules,
-                  approval: { approved: false },
-                }
-              : prev.curriculum,
+            sources: mergedSources,
+            curriculum: nextCurriculum,
+            outcomes: nextOutcomes,
+            assessments: nextAssessments,
+            content: nextContent,
           };
+          const report = computeFullAlignmentReport(mergedProject);
+          mergedProject.assessments.alignmentFlags = report.flags;
+          mergedProject.assessments.alignmentScorePercent = report.scorePercent;
+          return mergedProject;
         },
         { trigger: 'ai_generation', summary: `Imported filled Word template (${file.name})` }
       );
 
+      const importedDetails: string[] = [];
+      if (outcome.suggestedModules.length > 0 && project.curriculum.modules.length === 0) {
+        importedDetails.push(`${outcome.suggestedModules.length} module(s)`);
+      }
+      if (hasParsedAssessments && project.assessments.items.length === 0) {
+        importedDetails.push(`${outcome.parsedAssessments.items?.length} assessment item(s)`);
+      }
+      if (hasParsedContent && project.content.modules.length === 0) {
+        importedDetails.push(`${outcome.parsedContent.modules?.length} content module(s)`);
+      }
+
       setCopilotNotice(
         `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
-          outcome.suggestedModules.length > 0 && project.curriculum.modules.length === 0
-            ? ` and ${outcome.suggestedModules.length} starter module(s) into Stage 2`
-            : ''
+          importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
         }.`
       );
     } catch (err: any) {

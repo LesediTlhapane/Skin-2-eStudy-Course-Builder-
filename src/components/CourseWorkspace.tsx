@@ -1,7 +1,10 @@
 import React, { useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   FileText,
   History,
   Lock,
@@ -39,6 +42,10 @@ import {
 import { computeCourseDataSignature } from '../utils/courseValidation';
 import { toExportBrandOptions } from '../utils/exportBranding';
 import { getRolePermissions } from '../utils/rbac';
+import {
+  getMethodologyMappingForStage,
+  WORKFLOW_TO_METHODOLOGY_MAP,
+} from '../data/methodologyAlignment';
 
 interface CourseWorkspaceProps {
   project: CourseProject;
@@ -75,7 +82,7 @@ const STAGES: Array<{ num: WorkflowStage; label: string; desc: string }> = [
   { num: 3, label: '3. Outcomes', desc: 'Measurable Bloom outcomes' },
   { num: 4, label: '4. Assessments', desc: 'Strategy, rubrics & alignment' },
   { num: 5, label: '5. Learning Content', desc: 'Modules, scenarios & editing' },
-  { num: 6, label: '6. Quality Assurance', desc: '7-dimension audit & sign-off' },
+  { num: 6, label: '6. Quality Assurance', desc: '12-dimension audit & sign-off' },
   { num: 7, label: '7. Publish & Export', desc: 'Word, SCORM & LMS packages' },
 ];
 
@@ -113,6 +120,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
   const [isSourcesOpen, setIsSourcesOpen] = useState(false);
   const [isVersionsOpen, setIsVersionsOpen] = useState(false);
   const [isCopilotOpen, setIsCopilotOpen] = useState(false);
+  const [isMethodologyOpen, setIsMethodologyOpen] = useState(false);
   const [pendingSelectionText, setPendingSelectionText] = useState('');
   const [selectedTextContext, setSelectedTextContext] = useState<SelectedTextContext | null>(null);
   const [queuedSelectionPrompt, setQueuedSelectionPrompt] = useState<{
@@ -127,6 +135,8 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
     reason: string;
     source: 'qa' | 'copilot';
   } | null>(null);
+
+  const activeMethodologyMapping = getMethodologyMappingForStage(effectiveStage);
 
   const qa = project.latestQA;
   const isQaStale = Boolean(
@@ -173,6 +183,30 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
       setSectionFocusContext(null);
     }
     onUpdateProject(prev => ({ ...prev, currentStage: stage }));
+  };
+
+  // Stages 1-5 already update currentStage inside their approval onUpdateProject updater;
+  // avoid firing a redundant second onUpdateProject that triggers concurrent save churn.
+  const handleStageAdvanceCleanup = (targetStage: WorkflowStage) => {
+    if (isReadOnly) {
+      if (targetStage === 7 && !isStage7Unlocked) return;
+      setViewerStage(targetStage);
+      return;
+    }
+    if (targetStage === 7 && !isStage7Unlocked) {
+      setSectionFocusContext({
+        stage: 6,
+        reason: getStage7BlockReason(),
+        source: 'qa',
+      });
+      onUpdateProject(prev => ({ ...prev, currentStage: 6 }));
+      return;
+    }
+    if (targetStage === 6 && isStage7Unlocked) {
+      setSectionFocusContext(null);
+    } else if (targetStage !== 6) {
+      setSectionFocusContext(null);
+    }
   };
 
   const handleJumpFromQA = (
@@ -559,6 +593,56 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
         className="flex-1 p-5 sm:p-8 overflow-y-auto relative"
       >
         <div className="max-w-5xl mx-auto">
+          <div className="mb-4 rounded-lg border border-slate-200 bg-white/90 px-3.5 py-2.5 text-xs text-slate-600">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start sm:items-center gap-2 min-w-0">
+                <BookOpen className="w-3.5 h-3.5 text-accent-ink shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  <strong className="text-primary">7-Stage Authoring Workflow</strong> guides course build;{' '}
+                  <strong className="text-primary">12-Stage v9.0 Methodology</strong> governs instructional design and QA requirements.{' '}
+                  <span className="text-slate-500">
+                    ({activeMethodologyMapping.workflowLabel} → {activeMethodologyMapping.methodologyRangeLabel}:{' '}
+                    {activeMethodologyMapping.methodologyStages.map(s => s.title).join(', ')})
+                  </span>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsMethodologyOpen(prev => !prev)}
+                className="text-[11px] font-semibold text-primary hover:text-accent-ink flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <span>{isMethodologyOpen ? 'Hide Mapping' : 'View 7 → 12 Mapping'}</span>
+                {isMethodologyOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+            {isMethodologyOpen && (
+              <div className="mt-2.5 pt-2.5 border-t border-slate-200 grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                {WORKFLOW_TO_METHODOLOGY_MAP.map(row => (
+                  <div
+                    key={row.workflowStage}
+                    className={`p-2 rounded border ${
+                      row.workflowStage === effectiveStage
+                        ? 'bg-accent-tint/50 border-accent-border'
+                        : 'bg-surface border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-bold text-primary">
+                      <span>{row.workflowLabel}</span>
+                      <span className="text-accent-ink">{row.methodologyRangeLabel}</span>
+                    </div>
+                    <div className="text-slate-700 mt-0.5">
+                      {row.methodologyStages.map(ms => `${ms.number}. ${ms.title}`).join(' · ')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {isReadOnly && (
             <div className="mb-5 p-3.5 bg-slate-100 border border-slate-300 rounded-xl text-xs text-slate-700 flex items-center justify-between gap-2">
               <span>
@@ -628,7 +712,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
               selectedModel={selectedModel}
               onUpdateProject={onUpdateProject}
               onOpenSources={() => setIsSourcesOpen(true)}
-              onApproveAndContinue={() => setStage(2)}
+              onApproveAndContinue={() => handleStageAdvanceCleanup(2)}
             />
           )}
           {effectiveStage === 2 && (
@@ -638,7 +722,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
               selectedProvider={selectedProvider}
               selectedModel={selectedModel}
               onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => setStage(3)}
+              onApproveAndContinue={() => handleStageAdvanceCleanup(3)}
             />
           )}
           {effectiveStage === 3 && (
@@ -648,7 +732,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
               selectedProvider={selectedProvider}
               selectedModel={selectedModel}
               onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => setStage(4)}
+              onApproveAndContinue={() => handleStageAdvanceCleanup(4)}
             />
           )}
           {effectiveStage === 4 && (
@@ -658,7 +742,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
               selectedProvider={selectedProvider}
               selectedModel={selectedModel}
               onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => setStage(5)}
+              onApproveAndContinue={() => handleStageAdvanceCleanup(5)}
             />
           )}
           {effectiveStage === 5 && (
@@ -674,7 +758,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
                 sectionFocusContext?.stage === 5 ? sectionFocusContext.reason : undefined
               }
               onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => setStage(6)}
+              onApproveAndContinue={() => handleStageAdvanceCleanup(6)}
             />
           )}
           {effectiveStage === 6 && (
