@@ -172,7 +172,7 @@ describe('Stage 6 QA Rate-Limiting, Backup Failover & Supabase Auth Recovery', (
 
     // Verify getBackupModelForProvider / aiRouter never pick the exact same model as the failed primary
     expect(getBackupModelForProvider('groq', 'llama-3.3-70b-versatile')).toBe(
-      'meta-llama/llama-4-scout-17b-16e-instruct'
+      'openai/gpt-oss-20b'
     );
 
     const { app } = buildTestApp();
@@ -206,7 +206,7 @@ describe('Stage 6 QA Rate-Limiting, Backup Failover & Supabase Auth Recovery', (
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(calledModels[0]).toBe('meta-llama/llama-4-scout-17b-16e-instruct');
+    expect(calledModels[0]).toBe('openai/gpt-oss-20b');
     expect(calledModels).not.toContain('llama-3.3-70b-versatile');
   });
 
@@ -267,12 +267,22 @@ describe('Stage 6 QA Rate-Limiting, Backup Failover & Supabase Auth Recovery', (
     expect(clientFetchCalls).toHaveLength(1);
     expect(clientRes.usedBackupModel).toBe(false);
     expect(classifyAiFailure(clientRes.res, clientRes.data)).toBe('provider_capacity');
-    expect(formatAiErrorMessage(clientRes.res, clientRes.data, clientRes.usedBackupModel)).toContain(
-      'Existing course content was preserved'
+    expect(formatAiErrorMessage(clientRes.res, clientRes.data, clientRes.usedBackupModel)).toMatch(
+      /existing (?:course|saved QA\/content) (?:content was|were) preserved/i
     );
 
-    // Subsequent call when 404-unavailable model is cached must NOT re-call qwen/qwen3-32b
-    const callsBefore = hitCounts.get('qwen/qwen3-32b') || 0;
+    // First call with qwen/qwen3-32b caches 404-unavailable; subsequent call must NOT re-call qwen/qwen3-32b
+    await expect(
+      groqProvider.execute({
+        provider: 'groq',
+        model: 'qwen/qwen3-32b',
+        prompt: 'First call detects 404',
+        timeoutMs: 12000,
+      })
+    ).rejects.toThrow(/rate limit/i);
+    const callsAfterFirst = hitCounts.get('qwen/qwen3-32b') || 0;
+    expect(callsAfterFirst).toBe(1);
+
     await expect(
       groqProvider.execute({
         provider: 'groq',
@@ -281,7 +291,7 @@ describe('Stage 6 QA Rate-Limiting, Backup Failover & Supabase Auth Recovery', (
         timeoutMs: 12000,
       })
     ).rejects.toThrow(/rate limit/i);
-    expect(hitCounts.get('qwen/qwen3-32b')).toBe(callsBefore);
+    expect(hitCounts.get('qwen/qwen3-32b')).toBe(callsAfterFirst);
   });
 
   it('4. Invalid API keys fail over to valid secondary key or return sanitized 502 AI_PROVIDER_AUTH_FAILED', async () => {

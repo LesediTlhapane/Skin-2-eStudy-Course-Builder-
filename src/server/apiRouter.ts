@@ -1,7 +1,10 @@
 import express from 'express';
 import {
+  PRIMARY_GROQ_MODEL,
+  SECONDARY_GROQ_MODEL,
   checkKeysConfigured,
   getBackupModelForProvider,
+  getDefaultModelForProvider,
   getRegisteredModels,
   extractUploadedDocumentText,
   analyseSourceDocumentWithAI,
@@ -20,6 +23,7 @@ import {
   draftCourseFromCopilotPromptWithAI,
   extractTemplateFromDocumentWithAI,
   generateOrRefineTemplateWithCopilotAI,
+  buildDeterministicPartialQAResult,
   evaluateCourseQAWithAI,
   remediateCourseQualityWithAI,
   parseFilledTemplateTextDeterministically,
@@ -57,6 +61,10 @@ function resolveErrorStatus(err: any): number {
   if (typeof err?.status === 'number' && err.status >= 400 && err.status <= 599) {
     return err.status;
   }
+  const code = String(err?.code || '').trim().toUpperCase();
+  if (code === 'AI_INVALID_MODEL_CONFIG') return 400;
+  if (code === 'AI_SERVER_TIMEOUT') return 504;
+  if (code === 'AI_MODEL_UNAVAILABLE' || code === 'AI_PROVIDER_AUTH_FAILED') return 502;
   const msg = String(err?.message || '').toLowerCase();
   if (msg.includes('exceeds the 4.5 mb') || msg.includes('payload too large')) return 413;
   if (msg.includes('missing') || msg.includes('invalid request') || msg.includes('unsupported file')) return 400;
@@ -67,17 +75,72 @@ function resolveErrorStatus(err: any): number {
   return 502;
 }
 
-function sendAiError(res: express.Response, err: any, fallbackMessage: string) {
+function sendAiError(
+  res: express.Response,
+  err: any,
+  fallbackMessage: string,
+  extraPayload?: Record<string, any>
+) {
   const status = resolveErrorStatus(err);
-  if (err?.name === 'GroqAuthError' || err?.code === 'AI_PROVIDER_AUTH_FAILED') {
+  const code = String(err?.code || '').trim().toUpperCase();
+  const extra = extraPayload || {};
+
+  if (err?.name === 'InvalidModelConfigError' || code === 'AI_INVALID_MODEL_CONFIG') {
+    return res.status(400).json({
+      success: false,
+      code: 'AI_INVALID_MODEL_CONFIG',
+      retryable: false,
+      backupAlreadyAttempted: false,
+      error: sanitizeErrorMessage(err, 'Invalid AI model configuration.'),
+      ...extra,
+    });
+  }
+
+  if (err?.name === 'GroqModelUnavailableError' || code === 'AI_MODEL_UNAVAILABLE') {
+    return res.status(502).json({
+      success: false,
+      code: 'AI_MODEL_UNAVAILABLE',
+      retryable: false,
+      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted ?? true),
+      error: sanitizeErrorMessage(err, 'Configured AI model is unavailable.'),
+      ...extra,
+    });
+  }
+
+  if (err?.name === 'GroqAuthError' || code === 'AI_PROVIDER_AUTH_FAILED') {
     return res.status(502).json({
       success: false,
       code: 'AI_PROVIDER_AUTH_FAILED',
+      retryable: false,
       error: sanitizeErrorMessage(err, 'AI provider authentication failed. Please check configured Groq API keys.'),
+      ...extra,
     });
   }
+
+  if (err?.name === 'AIUnavailableError' || code === 'AI_BOTH_PROVIDERS_UNAVAILABLE') {
+    return res.status(status).json({
+      success: false,
+      code: 'AI_BOTH_PROVIDERS_UNAVAILABLE',
+      retryable: Boolean(err?.retryable ?? true),
+      backupAlreadyAttempted: true,
+      error: sanitizeErrorMessage(err, 'Both primary and backup AI providers are unavailable.'),
+      ...extra,
+    });
+  }
+
+  if (status === 504 || err?.name === 'GroqTimeoutError' || code === 'AI_SERVER_TIMEOUT') {
+    return res.status(504).json({
+      success: false,
+      code: 'AI_SERVER_TIMEOUT',
+      retryable: true,
+      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted ?? true),
+      error: sanitizeErrorMessage(err, 'AI evaluation timed out before completion.'),
+      ...extra,
+    });
+  }
+
   const retryAfterRaw = Number(err?.retryAfterSeconds);
-  if (status === 429 || err?.name === 'GroqRateLimitError') {
+  if (status === 429 || err?.name === 'GroqRateLimitError' || code === 'AI_PROVIDER_RATE_LIMIT') {
     const providerRetryAfterSeconds =
       Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
         ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 30)
@@ -86,14 +149,21 @@ function sendAiError(res: express.Response, err: any, fallbackMessage: string) {
     return res.status(429).json({
       success: false,
       code: 'AI_PROVIDER_RATE_LIMIT',
+      retryable: true,
       providerRetryAfterSeconds,
       backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted),
       error: sanitizeErrorMessage(err, fallbackMessage),
+      ...extra,
     });
   }
+
   return res.status(status).json({
     success: false,
+    ...(code ? { code } : {}),
+    retryable: Boolean(err?.retryable ?? (status >= 500 || status === 429)),
+    backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted),
     error: sanitizeErrorMessage(err, fallbackMessage),
+    ...extra,
   });
 }
 
@@ -651,23 +721,41 @@ export function createApiRouter(options?: {
       service: 'eStudy Master Course Builder V2',
       version: '2.0',
       hasGroqKey: keys.groq,
+      hasIndependentBackup: keys.hasIndependentBackup,
       supabaseConfigured: options?.tenantDeps?.isConfiguredFn
         ? options.tenantDeps.isConfiguredFn()
         : isSupabaseServerConfigured(),
-      providers: ['groq'],
+      providers: [
+        'groq',
+        ...(keys.gemini ? ['gemini'] : []),
+        ...(keys.openai ? ['openai'] : []),
+      ],
     });
   });
 
   router.get('/ai/models', (_req, res) => {
     const keys = checkKeysConfigured();
+    let primaryModel: string;
+    let secondaryModel: string;
+    try {
+      primaryModel = getDefaultModelForProvider('groq');
+      secondaryModel = getBackupModelForProvider('groq');
+    } catch {
+      primaryModel = PRIMARY_GROQ_MODEL;
+      secondaryModel = SECONDARY_GROQ_MODEL;
+    }
     res.json({
       providers: [
         { id: 'groq', name: 'Groq Cloud', isConfigured: keys.groq, keyCount: keys.groqKeyCount },
+        ...(keys.gemini ? [{ id: 'gemini', name: 'Google Gemini (Backup)', isConfigured: true, keyCount: 1 }] : []),
+        ...(keys.openai ? [{ id: 'openai', name: 'OpenAI-Compatible (Backup)', isConfigured: true, keyCount: 1 }] : []),
       ],
       models: getRegisteredModels('groq'),
       keysConfigured: keys,
       defaultProvider: 'groq',
-      backupModel: getBackupModelForProvider('groq'),
+      primaryModel,
+      secondaryModel,
+      backupModel: secondaryModel,
     });
   });
 
@@ -1190,14 +1278,46 @@ export function createApiRouter(options?: {
       };
       res.once('close', releaseQa);
 
+      let routeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
+        const QA_ROUTE_DEADLINE_MS = 46_000;
         const report = await runWithAiTelemetry(req, 'qa.evaluate', () =>
-          evaluateCourseQAWithAI({ project, weights, provider, model })
+          Promise.race([
+            evaluateCourseQAWithAI({ project, weights, provider, model }),
+            new Promise<never>((_, reject) => {
+              routeTimeoutHandle = setTimeout(() => {
+                const err: any = new Error(
+                  'Stage 6 QA evaluation reached the server execution budget (46s). Partial deterministic checks completed; existing course and QA history preserved.'
+                );
+                err.status = 504;
+                err.code = 'AI_SERVER_TIMEOUT';
+                err.backupAlreadyAttempted = true;
+                reject(err);
+              }, QA_ROUTE_DEADLINE_MS);
+            }),
+          ])
         );
         return res.json({ success: true, report });
       } catch (err: any) {
-        return sendAiError(res, err, 'QA evaluation failed.');
+        let partialResult: ReturnType<typeof buildDeterministicPartialQAResult> | undefined;
+        try {
+          partialResult = buildDeterministicPartialQAResult({
+            project,
+            weights,
+            failureCode: String(err?.code || (resolveErrorStatus(err) === 504 ? 'AI_SERVER_TIMEOUT' : 'AI_UNAVAILABLE')),
+            failureMessage: sanitizeErrorMessage(err, 'QA evaluation failed.'),
+            retryable: Boolean(err?.retryable ?? (resolveErrorStatus(err) === 429 || resolveErrorStatus(err) === 504 || resolveErrorStatus(err) >= 500)),
+            retryAfterSeconds: typeof err?.retryAfterSeconds === 'number' ? err.retryAfterSeconds : undefined,
+          });
+        } catch {
+          partialResult = undefined;
+        }
+        return sendAiError(res, err, 'QA evaluation failed.', {
+          ...(partialResult ? { partialResult } : {}),
+          preservedExistingQA: Boolean(project?.latestQA),
+        });
       } finally {
+        if (routeTimeoutHandle) clearTimeout(routeTimeoutHandle);
         releaseQa();
       }
     }

@@ -70,10 +70,10 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
     });
 
     expect(firstRes.failoverUsed).toBe(true);
-    expect(firstRes.model).toBe('meta-llama/llama-4-scout-17b-16e-instruct');
+    expect(firstRes.model).toBe('openai/gpt-oss-20b');
     expect(triedModels).toEqual([
       'openai/gpt-oss-120b',
-      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'openai/gpt-oss-20b',
     ]);
 
     // Second request without preferBackupModel should skip cooled-down primary completely!
@@ -86,8 +86,8 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
       timeoutMs: 15000,
     });
 
-    expect(secondRes.model).toBe('meta-llama/llama-4-scout-17b-16e-instruct');
-    expect(triedModels).toEqual(['meta-llama/llama-4-scout-17b-16e-instruct']);
+    expect(secondRes.model).toBe('openai/gpt-oss-20b');
+    expect(triedModels).toEqual(['openai/gpt-oss-20b']);
   });
 
   it('caps default max_tokens to 3200 and shrinks max_tokens immediately on 413 TPM size errors', async () => {

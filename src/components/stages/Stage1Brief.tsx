@@ -520,7 +520,11 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
     onApproveAndContinue();
   };
 
-  const canApprove = !readOnly && Boolean(brief.title.trim() && brief.purpose.trim() && brief.targetAudience.trim());
+  const missingApprovalFields: string[] = [];
+  if (!brief.title.trim()) missingApprovalFields.push('Course Title');
+  if (!brief.purpose.trim()) missingApprovalFields.push('Course Purpose');
+  if (!brief.targetAudience.trim()) missingApprovalFields.push('Target Audience');
+  const canApprove = !readOnly && missingApprovalFields.length === 0;
 
   return (
     <fieldset disabled={readOnly} className="space-y-6">
@@ -1182,26 +1186,33 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
       )}
 
       {/* Stage Footer Action Bar */}
-      <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <button
-          type="button"
-          disabled={isAnalysing}
-          onClick={handleAnalyseBrief}
-          className="px-4 py-2.5 rounded-lg border border-primary/30 bg-accent-tint/50 hover:bg-accent-tint text-primary text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-        >
-          {isAnalysing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4 text-accent-ink" />}
-          <span>Analyse Brief for Gaps & Contradictions</span>
-        </button>
+      <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <button
+            type="button"
+            disabled={isAnalysing}
+            onClick={handleAnalyseBrief}
+            className="px-4 py-2.5 rounded-lg border border-primary/30 bg-accent-tint/50 hover:bg-accent-tint text-primary text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            {isAnalysing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4 text-accent-ink" />}
+            <span>Analyse Brief for Gaps & Contradictions</span>
+          </button>
 
-        <button
-          type="button"
-          disabled={!canApprove}
-          onClick={handleApproveStage1}
-          className="px-5 py-2.5 rounded-lg bg-primary hover:bg-primary-dark disabled:opacity-50 text-primary-contrast border-b-2 border-accent text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-        >
-          <CheckCircle2 className="w-4 h-4 text-accent" />
-          <span>Approve Brief & Continue to Stage 2</span>
-        </button>
+          <button
+            type="button"
+            disabled={!canApprove}
+            onClick={handleApproveStage1}
+            className="px-5 py-2.5 rounded-lg bg-primary hover:bg-primary-dark disabled:opacity-50 text-primary-contrast border-b-2 border-accent text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <CheckCircle2 className="w-4 h-4 text-accent" />
+            <span>Approve Brief & Continue to Stage 2</span>
+          </button>
+        </div>
+        {!readOnly && missingApprovalFields.length > 0 && (
+          <div className="text-xs text-amber-800 font-medium">
+            To continue to Stage 2, fill in: <strong>{missingApprovalFields.join(', ')}</strong>.
+          </div>
+        )}
       </div>
     </fieldset>
   );

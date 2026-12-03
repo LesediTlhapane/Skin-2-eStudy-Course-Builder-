@@ -21,6 +21,7 @@ import type {
   CourseGovernanceApprovalRecord,
   CourseProject,
   GovernanceRole,
+  PartialQAEvaluationResult,
   QADimensionWeight,
   QAIssueItem,
   RoleSignOffRecord,
@@ -65,6 +66,7 @@ interface Stage6QAProps {
     snapshot?: { trigger: 'stage_approval' | 'ai_generation'; summary: string }
   ) => void;
   onSyncServerProject?: (project: CourseProject) => void;
+  onOpenTeamSettings?: () => void;
   onJumpToStage: (
     stage: WorkflowStage,
     context?: { moduleNumber?: number; reason?: string }
@@ -118,6 +120,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   selectedModel,
   onUpdateProject,
   onSyncServerProject,
+  onOpenTeamSettings,
   onJumpToStage,
   onProceedToPublish,
 }) => {
@@ -132,6 +135,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const [isRunning, setIsRunning] = useState(false);
   const [isRemediating, setIsRemediating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [partialResult, setPartialResult] = useState<PartialQAEvaluationResult | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
   const [remediationNotes, setRemediationNotes] = useState<string[] | null>(null);
@@ -140,6 +144,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const [isCompleting, setIsCompleting] = useState(false);
   const qaInFlightRef = useRef(false);
   const remediateInFlightRef = useRef(false);
+  const governanceSectionRef = useRef<HTMLElement | null>(null);
   const [eligibleReviewers, setEligibleReviewers] = useState<EligibleReviewerSummary[]>([]);
   const [serverHumanSignOff, setServerHumanSignOff] = useState<
     NonNullable<CourseProject['latestQA']>['humanSignOff'] | null
@@ -300,6 +305,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     qaInFlightRef.current = true;
     setIsRunning(true);
     setErrorMsg(null);
+    setPartialResult(null);
     setBackupNotice(null);
     try {
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
@@ -312,13 +318,21 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         }
       );
       if (!res.ok || !data.success) {
+        if (data?.partialResult?.isPartialDeterministicOnly) {
+          setPartialResult(data.partialResult as PartialQAEvaluationResult);
+        }
         throw new Error(
           formatAiErrorMessage(res, data, usedBackupModel, 'QA evaluation failed.')
         );
       }
-      if (usedBackupModel) {
+      setPartialResult(null);
+      if (usedBackupModel || data.report?.evaluationMetadata?.failoverUsed) {
+        const usedModel = data.report?.evaluationMetadata?.model;
+        const usedProvider = data.report?.evaluationMetadata?.provider;
         setBackupNotice(
-          'Primary AI request hit temporary capacity — backup AI model completed 12-dimension QA evaluation.'
+          usedProvider && usedProvider !== 'groq'
+            ? `Primary AI provider unavailable — independent backup provider (${usedProvider}${usedModel ? ` · ${usedModel}` : ''}) completed 12-dimension QA evaluation.`
+            : `Primary AI request hit temporary capacity — backup AI model${usedModel ? ` (${usedModel})` : ''} completed 12-dimension QA evaluation.`
         );
       }
       const report = data.report;
@@ -412,6 +426,14 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     courseId: project.id,
   });
   const allThreeRolesApproved = signOffCheck.valid;
+  const approvedRoleCount = [roles.sme, roles.instructionalDesigner, roles.complianceAuthorizer].filter(
+    r => isRoleSignedHuman(r)
+  ).length;
+  const distinctEligibleReviewerCount = new Set(
+    eligibleReviewers
+      .filter(r => r.governanceRoles.length > 0)
+      .map(r => r.userId)
+  ).size;
 
   const handleAutoRepairAlignment = () => {
     if (isReadOnly) return;
@@ -656,6 +678,204 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           </div>
         )}
       </div>
+
+      {/* Clear 4-Step Path to Stage 7 Publish */}
+      {!isCompleted && (
+        <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-primary">
+                Path to Stage 7 Publish
+              </h3>
+              <p className="text-xs text-slate-500">
+                Complete these four gates in order to unlock formal release and Stage 7 exports.
+              </p>
+            </div>
+            {!isReadOnly && (
+              <button
+                type="button"
+                disabled={isCompleting}
+                onClick={() => void handleReleaseCourse()}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                  isReleaseBlocked
+                    ? 'bg-slate-100 border border-slate-300 text-slate-700 hover:border-slate-400 cursor-pointer'
+                    : 'bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent cursor-pointer'
+                }`}
+              >
+                <CheckCircle2 className={`w-3.5 h-3.5 ${isReleaseBlocked ? 'text-slate-500' : 'text-accent'}`} />
+                <span>
+                  {isReleaseBlocked
+                    ? 'Check What Remains'
+                    : 'Release Course & Continue to Stage 7'}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {releaseFeedback && (
+            <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 font-medium">
+              {releaseFeedback}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            {/* Step 1: QA Run */}
+            <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 font-bold text-primary">
+                  <span>1. Stage 6 QA Audit</span>
+                  <span
+                    className={`tabular-nums ${
+                      qa && !isQaStale && qa.verdict !== 'FAIL'
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    {!qa ? 'Pending' : isQaStale ? 'Outdated' : `${qa.weightedScore}%`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  {!qa
+                    ? 'Run the 12-dimension QA check once to generate your verdict.'
+                    : isQaStale
+                    ? 'You edited the course after the last audit — re-run QA to refresh.'
+                    : `Verdict: ${qa.verdict}.`}
+                </p>
+              </div>
+              {!isReadOnly && (!qa || isQaStale || qa.verdict === 'FAIL') && (
+                <button
+                  type="button"
+                  disabled={isRunning || isRemediating || totalWeight !== 100}
+                  onClick={handleRunQA}
+                  className="w-full py-1.5 px-2.5 rounded bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast font-bold text-[11px] cursor-pointer"
+                >
+                  {isRunning ? 'Evaluating...' : qa ? 'Re-run QA Now' : 'Run Quality Assurance'}
+                </button>
+              )}
+            </div>
+
+            {/* Step 2: Blocking Errors */}
+            <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 font-bold text-primary">
+                  <span>2. Blocking Errors</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      activeBlockingErrors.length === 0 ? 'text-emerald-700' : 'text-red-700'
+                    }`}
+                  >
+                    {activeBlockingErrors.length === 0 ? '0 (Clear)' : `${activeBlockingErrors.length} open`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  {activeBlockingErrors.length === 0
+                    ? 'All structural and alignment checks passed.'
+                    : `${activeBlockingErrors[0].rule} (${activeBlockingErrors[0].affectedSection}).`}
+                </p>
+              </div>
+              {!isReadOnly && activeBlockingErrors.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onJumpToStage(activeBlockingErrors[0].stage, {
+                        moduleNumber: activeBlockingErrors[0].moduleNumber,
+                        reason: `${activeBlockingErrors[0].rule}: ${activeBlockingErrors[0].description}`,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded bg-white border border-red-300 hover:border-accent text-primary font-bold text-[11px] cursor-pointer"
+                  >
+                    Fix in Stage {activeBlockingErrors[0].stage} →
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRemediating || isRunning}
+                    onClick={handleGuidedRemediation}
+                    className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] cursor-pointer disabled:opacity-60"
+                  >
+                    {isRemediating ? 'Fixing...' : 'AI Guided Fix'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Step 3: 3-Person Governance */}
+            <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 font-bold text-primary">
+                  <span>3. Governance Sign-Off</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      allThreeRolesApproved ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {approvedRoleCount}/3
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  {allThreeRolesApproved
+                    ? 'SME, Instructional Designer & Compliance approved by 3 distinct users.'
+                    : distinctEligibleReviewerCount > 0 && distinctEligibleReviewerCount < 3
+                    ? `Only ${distinctEligibleReviewerCount} reviewer(s) currently have governance roles; 3 distinct team members are required.`
+                    : 'Requires 3 separate team reviewers (SME, ID, Compliance).'}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {qa && !allThreeRolesApproved && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      governanceSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    }
+                    className="px-2.5 py-1 rounded bg-white border border-slate-300 hover:border-accent text-primary font-bold text-[11px] cursor-pointer"
+                  >
+                    Go to Sign-Off ↓
+                  </button>
+                )}
+                {!allThreeRolesApproved && activeRole === 'company_admin' && onOpenTeamSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenTeamSettings}
+                    className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] cursor-pointer"
+                  >
+                    Team &amp; Roles
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Step 4: Publish Permission */}
+            <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 font-bold text-primary">
+                  <span>4. Release Authority</span>
+                  <span
+                    className={
+                      perms.canPublishCourse ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'
+                    }
+                  >
+                    {perms.canPublishCourse ? 'Authorised' : 'Restricted'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  {perms.canPublishCourse
+                    ? 'Your account can formally release this course once steps 1–3 are complete.'
+                    : 'Requires a Reviewer or governance-authorised Company Admin to click Release.'}
+                </p>
+              </div>
+              {!perms.canPublishCourse && activeRole === 'company_admin' && onOpenTeamSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenTeamSettings}
+                  className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] self-start cursor-pointer"
+                >
+                  Assign Yourself a Role
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       {isRunning && (
         <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center gap-2">
@@ -1207,6 +1427,46 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         </div>
       )}
 
+      {partialResult && (
+        <section className="p-4 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-amber-950">
+              {partialResult.statusLabel}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white border border-amber-300 font-mono text-[11px] font-bold text-amber-900">
+              {partialResult.failureCode}
+            </span>
+          </div>
+          <p className="text-amber-900 leading-relaxed">
+            Deterministic structural, constructive alignment, readability, and source checks completed below, but the 12-dimension AI evaluation could not finish ({partialResult.failureMessage}). No AI dimension scores were fabricated, course release remains gated until full QA completes, and{' '}
+            {partialResult.preservedExistingQA
+              ? 'your previous saved QA report and course content remain intact.'
+              : 'your course content remains intact.'}
+          </p>
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            <span className="px-2 py-0.5 rounded bg-white border border-amber-200 font-semibold">
+              Blocking Errors: {partialResult.blockingErrors.length}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white border border-amber-200 font-semibold">
+              Warnings: {partialResult.warnings.length}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white border border-amber-200 font-semibold">
+              Alignment: {partialResult.alignmentScorePercent}%
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white border border-amber-200 font-semibold">
+              Accessibility: {partialResult.accessibilityAudit.scorePercent}%
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white border border-amber-200 font-semibold">
+              {partialResult.retryable
+                ? partialResult.retryAfterSeconds
+                  ? `Retry Available (~${partialResult.retryAfterSeconds}s)`
+                  : 'Retry Available'
+                : 'Configuration Check Required Before Retry'}
+            </span>
+          </div>
+        </section>
+      )}
+
       {qa && (
         <>
           {/* Verdict Banner */}
@@ -1312,7 +1572,10 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           </section>
 
           {/* Multi-Role Mandatory Human Review Gates (Server-Verified Three-Person Rule) */}
-          <section className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-5 space-y-4">
+          <section
+            ref={governanceSectionRef}
+            className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-5 space-y-4"
+          >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-accent-ink" />
@@ -1334,12 +1597,40 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
             </div>
 
             {!perms.canApproveGovernance && !isCompleted && (
-              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                Your account (<strong>{activeRole || 'viewer'}</strong>
-                {perms.governanceRoles.length > 0
-                  ? ` · ${perms.governanceRoles.map(r => GOVERNANCE_ROLE_LABELS[r]).join(', ')}`
-                  : ' · No governance authority assigned'}
-                ) cannot sign off governance roles directly. A Company Administrator can assign SME, Instructional Designer, or Compliance Authoriser permissions in Organisation Settings → Team &amp; Roles.
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>
+                  Your account (<strong>{activeRole || 'viewer'}</strong>
+                  {perms.governanceRoles.length > 0
+                    ? ` · ${perms.governanceRoles.map(r => GOVERNANCE_ROLE_LABELS[r]).join(', ')}`
+                    : ' · No governance authority assigned'}
+                  ) cannot sign off governance roles directly. A Company Administrator can assign SME, Instructional Designer, or Compliance Authoriser permissions in Organisation Settings → Team &amp; Roles.
+                </span>
+                {activeRole === 'company_admin' && onOpenTeamSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenTeamSettings}
+                    className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    Open Team &amp; Roles
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!allThreeRolesApproved && !isCompleted && distinctEligibleReviewerCount > 0 && distinctEligibleReviewerCount < 3 && (
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>
+                  <strong>Team Coverage Notice:</strong> Only {distinctEligibleReviewerCount} user(s) in this workspace currently hold a governance role. Invite and assign at least 3 separate team members across SME, Instructional Designer, and Compliance Authoriser so all three gates can be approved.
+                </span>
+                {activeRole === 'company_admin' && onOpenTeamSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenTeamSettings}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:border-accent text-primary text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    Manage Team &amp; Roles
+                  </button>
+                )}
               </div>
             )}
 
@@ -1625,12 +1916,13 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                   {!isReadOnly && (
                     <button
                       type="button"
-                      disabled={isReleaseBlocked || isCompleting}
+                      disabled={isCompleting}
+                      aria-disabled={isReleaseBlocked}
                       onClick={() => void handleReleaseCourse()}
-                      className={`px-5 py-2.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors ${
+                      className={`px-5 py-2.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
                         isReleaseBlocked
-                          ? 'bg-slate-400 text-white cursor-not-allowed opacity-70'
-                          : 'bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent cursor-pointer'
+                          ? 'bg-slate-400 hover:bg-slate-500 text-white opacity-85'
+                          : 'bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent'
                       }`}
                     >
                       {isCompleting ? (

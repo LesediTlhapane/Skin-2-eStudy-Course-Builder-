@@ -1993,7 +1993,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       ) : null}
 
       <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="text-xs text-slate-600 space-y-0.5">
+        <div className="text-xs text-slate-600 space-y-1.5">
           {allModulesGenerated ? (
             'All planned modules have complete generated content. Proceed to Quality Assurance.'
           ) : plannedModules.length === 0 ? (
@@ -2003,18 +2003,47 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
               <div>
                 Completed {completionReport.completeCount} of {plannedModules.length} planned modules.
               </div>
-              {completionReport.incompleteLabels.length > 0 && (
-                <div className="text-[11px] text-amber-800 font-medium">
-                  Remaining: {completionReport.incompleteLabels.join(' · ')}
+              {completionReport.moduleStatuses.some(s => s.status !== 'complete') && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-amber-800 font-semibold">Jump to incomplete:</span>
+                  {completionReport.moduleStatuses
+                    .map((status, idx) => ({ status, idx }))
+                    .filter(entry => entry.status.status !== 'complete')
+                    .map(entry => (
+                      <button
+                        key={entry.status.moduleId}
+                        type="button"
+                        onClick={() => setActiveModIdx(entry.idx)}
+                        className="px-2 py-0.5 rounded bg-amber-50 border border-amber-300 hover:border-accent text-amber-900 font-semibold cursor-pointer"
+                      >
+                        M{entry.status.order} ({entry.status.completedLessons}/{entry.status.expectedLessons} lessons)
+                      </button>
+                    ))}
                 </div>
               )}
             </>
           )}
         </div>
         {!readOnly && (
-        <button
-          type="button"
-          disabled={!allModulesGenerated}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!allModulesGenerated && plannedModules.length > 0 && (
+            <button
+              type="button"
+              disabled={Boolean(generatingStatus)}
+              onClick={handleGenerateMissingModules}
+              className="px-3.5 py-2 rounded-lg border border-accent-border bg-accent-tint hover:bg-accent-soft disabled:opacity-60 text-primary text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              {generatingStatus ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-accent-ink" />
+              )}
+              <span>Generate Remaining ({remainingModuleCount})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!allModulesGenerated}
           onClick={() => {
             onUpdateProject(
               prev => {
@@ -2044,6 +2073,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           <CheckCircle2 className="w-4 h-4 text-accent" />
           <span>Approve Content & Continue to Stage 6 QA</span>
         </button>
+        </div>
         )}
       </div>
     </div>

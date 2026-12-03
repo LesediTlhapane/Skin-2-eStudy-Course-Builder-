@@ -66,6 +66,7 @@ interface CourseWorkspaceProps {
   onFlushSaveNow?: () => Promise<boolean | void>;
   onLoadVersions?: (projectId: string) => Promise<CourseVersionSnapshot[] | void>;
   onSyncServerProject?: (project: CourseProject) => void;
+  onOpenTeamSettings?: () => void;
   onUpdateProject: (
     updater: (prev: CourseProject) => CourseProject,
     snapshot?: {
@@ -105,6 +106,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
   onFlushSaveNow,
   onLoadVersions,
   onSyncServerProject,
+  onOpenTeamSettings,
   onUpdateProject,
   onRestoreVersion,
 }) => {
@@ -151,10 +153,10 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
 
   const getStage7BlockReason = (): string => {
     if (!qa) {
-      return 'Run Stage 6 Quality Assurance before accessing Stage 7 Publish.';
+      return 'Step 1 of 2: Click "Run Quality Assurance" in Stage 6, then complete 3-person governance sign-off to unlock Stage 7.';
     }
     if (isQaStale) {
-      return 'Course content changed since the last QA evaluation. Re-run Stage 6 QA before publishing.';
+      return 'Course content changed since the last QA evaluation. Click "Re-run Quality Assurance" in Stage 6 before publishing.';
     }
     if (qa.blockingErrors && qa.blockingErrors.length > 0) {
       return `${qa.blockingErrors.length} blocking error(s) in Stage 6 must be resolved before publishing.`;
@@ -772,6 +774,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
               selectedModel={selectedModel}
               onUpdateProject={onUpdateProject}
               onSyncServerProject={onSyncServerProject}
+              onOpenTeamSettings={onOpenTeamSettings}
               onJumpToStage={handleJumpFromQA}
               onProceedToPublish={() => setSectionFocusContext(null)}
             />

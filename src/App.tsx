@@ -41,6 +41,7 @@ export default function App() {
   const [isNewCourseModalOpen, setIsNewCourseModalOpen] = useState(false);
   const [preselectedTemplateId, setPreselectedTemplateId] = useState<string | undefined>(undefined);
   const [isCompanySettingsOpen, setIsCompanySettingsOpen] = useState(false);
+  const [companySettingsTab, setCompanySettingsTab] = useState<'branding' | 'team' | 'usage'>('branding');
   const [isLocalMigrationOpen, setIsLocalMigrationOpen] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<{
     label: string;
@@ -107,7 +108,10 @@ export default function App() {
           if (companyId === activeCompany.id) return;
           runWithUnsavedGuard('switch company workspace', () => setActiveCompanyId(companyId));
         }}
-        onOpenCompanySettings={() => setIsCompanySettingsOpen(true)}
+        onOpenCompanySettings={() => {
+          setCompanySettingsTab('branding');
+          setIsCompanySettingsOpen(true);
+        }}
         onOpenLocalMigration={() => {
           if (!perms.canCreateOrDeleteCourse) return;
           setIsLocalMigrationOpen(true);
@@ -344,6 +348,10 @@ export default function App() {
           onFlushSaveNow={store.flushSaveNow}
           onLoadVersions={store.loadCourseVersions}
           onSyncServerProject={store.syncProjectFromServer}
+          onOpenTeamSettings={() => {
+            setCompanySettingsTab('team');
+            setIsCompanySettingsOpen(true);
+          }}
           onUpdateProject={(updater, snapshot) => {
             if (perms.isReadOnly) return;
             store.updateProject(store.activeProject!.id, updater, snapshot);
@@ -370,6 +378,7 @@ export default function App() {
 
       <CompanySettingsModal
         isOpen={isCompanySettingsOpen}
+        initialTab={companySettingsTab}
         onClose={() => setIsCompanySettingsOpen(false)}
       />
 

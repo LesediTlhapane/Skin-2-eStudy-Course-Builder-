@@ -37,6 +37,7 @@ import { CompanyLogoUploadSection } from './CompanyLogoUploadSection';
 
 interface CompanySettingsModalProps {
   isOpen: boolean;
+  initialTab?: TabKey;
   onClose: () => void;
 }
 
@@ -44,6 +45,7 @@ type TabKey = 'branding' | 'team' | 'usage';
 
 export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
   isOpen,
+  initialTab,
   onClose,
 }) => {
   const {
@@ -57,7 +59,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
   } = useTenant();
   const isAdmin = activeRole === 'company_admin';
 
-  const [tab, setTab] = useState<TabKey>('branding');
+  const [tab, setTab] = useState<TabKey>(initialTab || 'branding');
   const [companyName, setCompanyName] = useState(activeCompany?.companyName || '');
   const [logoUrl, setLogoUrl] = useState(activeCompany?.logoUrl || '');
   const [pendingLogoFile, setPendingLogoFile] = useState<ValidatedLogoFile | null>(null);
@@ -94,6 +96,10 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
     wasOpenRef.current = true;
     syncedCompanyIdRef.current = activeCompany.id;
 
+    if (justOpened && initialTab) {
+      setTab(initialTab);
+    }
+
     if (justOpened || switchedCompany) {
       setCompanyName(activeCompany.companyName);
       setLogoUrl(activeCompany.logoUrl || '');
@@ -105,7 +111,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
       setNotice(null);
       setErrorMsg(null);
     }
-  }, [isOpen, activeCompany, surfaceMode]);
+  }, [isOpen, activeCompany, surfaceMode, initialTab]);
 
   // Live preview adjustments across the workspace while editing in the modal
   useEffect(() => {

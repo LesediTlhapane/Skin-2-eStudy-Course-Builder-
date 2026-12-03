@@ -59,7 +59,10 @@ export type AiFailureCategory =
   | 'auth_service_unavailable'
   | 'concurrency_limit'
   | 'app_rate_limit'
+  | 'invalid_model_config'
+  | 'model_unavailable'
   | 'ai_provider_auth'
+  | 'both_providers_unavailable'
   | 'provider_capacity'
   | 'timeout'
   | 'auth_or_permission'
@@ -74,7 +77,11 @@ export function classifyAiFailure(
   if (code === 'RATE_LIMIT_UNAVAILABLE') return 'rate_limit_store_unavailable';
   if (code === 'AUTH_SERVICE_UNAVAILABLE') return 'auth_service_unavailable';
   if (code === 'AI_CONCURRENCY_LIMIT') return 'concurrency_limit';
+  if (code === 'AI_INVALID_MODEL_CONFIG') return 'invalid_model_config';
+  if (code === 'AI_MODEL_UNAVAILABLE') return 'model_unavailable';
   if (code === 'AI_PROVIDER_AUTH_FAILED') return 'ai_provider_auth';
+  if (code === 'AI_BOTH_PROVIDERS_UNAVAILABLE') return 'both_providers_unavailable';
+  if (code === 'AI_SERVER_TIMEOUT') return 'timeout';
   if (code === 'APP_RATE_LIMIT') return 'app_rate_limit';
   if (code === 'AI_PROVIDER_RATE_LIMIT') return 'provider_capacity';
   if (!res) return 'provider_capacity';
@@ -98,6 +105,11 @@ export function formatAiErrorMessage(
 ): string {
   const category = classifyAiFailure(res, data);
   const rawError = String(data?.error || '').trim();
+  const hasPartial = Boolean(data?.partialResult);
+  const partialSuffix = hasPartial
+    ? ' Deterministic checks still ran and existing saved QA/content were preserved.'
+    : ' Existing course content was preserved.';
+
   if (category === 'rate_limit_store_unavailable') {
     return (
       rawError ||
@@ -110,11 +122,26 @@ export function formatAiErrorMessage(
       'Authentication verification is temporarily unavailable. Your course content is safe — please retry shortly.'
     );
   }
+  if (category === 'invalid_model_config') {
+    return rawError
+      ? `Invalid AI model configuration: ${rawError}${partialSuffix}`
+      : `Invalid AI model configuration. Select a supported model (openai/gpt-oss-120b or openai/gpt-oss-20b) before retrying.${partialSuffix}`;
+  }
+  if (category === 'model_unavailable') {
+    return rawError
+      ? `AI model unavailable: ${rawError}${partialSuffix}`
+      : `Configured AI model is unavailable.${partialSuffix}`;
+  }
   if (category === 'ai_provider_auth') {
     return (
       rawError ||
-      'AI provider authentication failed. Verify the configured Groq API keys on the server. Existing course content was preserved.'
+      `AI provider authentication failed. Verify configured server API keys.${partialSuffix}`
     );
+  }
+  if (category === 'both_providers_unavailable') {
+    return rawError
+      ? `Primary and backup AI providers are currently unavailable: ${rawError} Retry is available shortly.${partialSuffix}`
+      : `Both primary and backup AI providers are currently unavailable. Please retry shortly.${partialSuffix}`;
   }
   if (category === 'concurrency_limit') {
     return (
@@ -125,18 +152,25 @@ export function formatAiErrorMessage(
   if (category === 'app_rate_limit') {
     return (
       rawError ||
-      `Application request rate limit reached. Please wait ${data?.retryAfterSeconds || 10}s and retry. Existing course content was preserved.`
+      `Application request rate limit reached. Please wait ${data?.retryAfterSeconds || 10}s and retry.${partialSuffix}`
     );
   }
+  if (category === 'provider_capacity') {
+    const waitSec = Number(data?.providerRetryAfterSeconds);
+    const waitNote = Number.isFinite(waitSec) && waitSec > 0 ? ` Retry available in ~${waitSec}s.` : ' Please retry briefly.';
+    return rawError
+      ? `Provider rate limit or capacity reached: ${rawError}${waitNote}${partialSuffix}`
+      : `AI provider capacity reached.${waitNote}${partialSuffix}`;
+  }
   if (category === 'timeout') {
-    return usedBackupModel
-      ? 'Primary and backup AI models timed out. Your existing course content was preserved — please retry.'
-      : 'The AI request timed out. Your existing course content was preserved — please retry.';
+    return usedBackupModel || data?.backupAlreadyAttempted
+      ? `Server timeout: primary and backup AI evaluations exceeded the request time limit. You can safely retry.${partialSuffix}`
+      : `Server timeout: the AI request exceeded the execution window. You can safely retry.${partialSuffix}`;
   }
   if ((usedBackupModel || data?.backupAlreadyAttempted) && (!res || !res.ok)) {
     return rawError
-      ? `${rawError} Existing course content was preserved.`
-      : 'Primary and backup AI models reached capacity. Existing course content was preserved.';
+      ? `${rawError}${partialSuffix}`
+      : `Primary and backup AI models reached capacity.${partialSuffix}`;
   }
   return rawError || fallback;
 }
@@ -184,8 +218,8 @@ export async function apiFetchWithAiBackup<T = any>(
     firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
 
   // Never trigger backup model failover when:
-  // - Infra gates (rate limiter, auth outage, concurrency gate, bad Groq key, validation/409) rejected the call
-  // - The server already exhausted both primary and backup Groq models within this request
+  // - Infra gates (rate limiter, auth outage, concurrency gate, bad API key, invalid/unavailable model config, validation/409) rejected the call
+  // - The server already exhausted both primary and backup models/providers within this request
   // - The provider Retry-After exceeds immediate retry budget (>15s)
   const shouldFailoverToBackupModel =
     !serverAlreadyExhaustedBackup &&

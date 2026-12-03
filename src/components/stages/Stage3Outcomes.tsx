@@ -25,6 +25,33 @@ const BLOOM_LEVELS: BloomLevel[] = [
   'Create',
 ];
 
+const BLOOM_REPLACEMENT_VERB: Record<BloomLevel, string> = {
+  Remember: 'Identify',
+  Understand: 'Explain',
+  Apply: 'Demonstrate',
+  Analyze: 'Analyse',
+  Evaluate: 'Evaluate',
+  Create: 'Design',
+};
+
+const VAGUE_PHRASE_PATTERN =
+  /\b(understand|know about|learn about|be aware of|appreciate|familiarise with|familiarize with)\b/i;
+
+function replaceVagueVerbInStatement(statement: string, bloomLevel: BloomLevel): {
+  statement: string;
+  actionVerb: string;
+} {
+  const replacement = BLOOM_REPLACEMENT_VERB[bloomLevel] || 'Demonstrate';
+  const replaced = statement.replace(VAGUE_PHRASE_PATTERN, match => {
+    const isStart = statement.trimStart().toLowerCase().startsWith(match.toLowerCase());
+    return isStart ? replacement : replacement.toLowerCase();
+  });
+  return {
+    statement: replaced,
+    actionVerb: replacement,
+  };
+}
+
 export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
   project,
   readOnly = false,
@@ -154,12 +181,28 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
   };
 
   const allOutcomes = [...outcomes.courseOutcomes, ...outcomes.moduleOutcomes];
+  const shortOutcomes = allOutcomes.filter(o => o.statement.trim().length <= 5);
   const vagueWarnings = allOutcomes.filter(o => Boolean(detectVagueOutcomeWarning(o.statement)));
   const canApprove =
     !readOnly &&
     allOutcomes.length > 0 &&
-    allOutcomes.every(o => o.statement.trim().length > 5) &&
+    shortOutcomes.length === 0 &&
     vagueWarnings.length === 0;
+
+  const handleFixAllVagueVerbs = () => {
+    updateOutcomes({
+      courseOutcomes: outcomes.courseOutcomes.map(o =>
+        detectVagueOutcomeWarning(o.statement)
+          ? { ...o, ...replaceVagueVerbInStatement(o.statement, o.bloomLevel) }
+          : o
+      ),
+      moduleOutcomes: outcomes.moduleOutcomes.map(o =>
+        detectVagueOutcomeWarning(o.statement)
+          ? { ...o, ...replaceVagueVerbInStatement(o.statement, o.bloomLevel) }
+          : o
+      ),
+    });
+  };
 
   return (
     <fieldset disabled={readOnly} className="space-y-6">
@@ -292,7 +335,24 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
                 className="w-full px-3 py-1.5 text-xs text-slate-600 border border-slate-200 rounded bg-surface"
               />
               {vague && (
-                <p className="text-xs text-amber-700 font-medium">{vague}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 font-medium">
+                  <span>{vague}</span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateItem(
+                          'course',
+                          out.id,
+                          replaceVagueVerbInStatement(out.statement, out.bloomLevel)
+                        )
+                      }
+                      className="px-2.5 py-1 rounded bg-amber-50 border border-amber-300 hover:border-accent text-amber-900 text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Use “{BLOOM_REPLACEMENT_VERB[out.bloomLevel] || 'Demonstrate'}”
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           );
@@ -369,7 +429,24 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
                 className="w-full px-3 py-1.5 text-xs text-slate-600 border border-slate-200 rounded bg-surface"
               />
               {vague && (
-                <p className="text-xs text-amber-700 font-medium">{vague}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 font-medium">
+                  <span>{vague}</span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateItem(
+                          'module',
+                          out.id,
+                          replaceVagueVerbInStatement(out.statement, out.bloomLevel)
+                        )
+                      }
+                      className="px-2.5 py-1 rounded bg-amber-50 border border-amber-300 hover:border-accent text-amber-900 text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Use “{BLOOM_REPLACEMENT_VERB[out.bloomLevel] || 'Demonstrate'}”
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           );
@@ -388,10 +465,34 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
       )}
 
       <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="text-xs text-slate-600">
-          {vagueWarnings.length > 0
-            ? `${vagueWarnings.length} outcome(s) contain vague verbs (e.g. "understand"). Replace with measurable verbs.`
-            : 'All outcomes must be measurable before designing assessments in Stage 4.'}
+        <div className="text-xs text-slate-600 space-y-1">
+          {allOutcomes.length === 0 ? (
+            <span className="text-amber-800 font-semibold">
+              Add at least 1 learning outcome (or click “Generate Measurable Outcomes” above) to continue.
+            </span>
+          ) : shortOutcomes.length > 0 ? (
+            <span className="text-red-700 font-semibold">
+              Write a complete outcome statement (&gt; 5 chars) for:{' '}
+              {shortOutcomes.map(o => o.code || 'Outcome').join(', ')}.
+            </span>
+          ) : vagueWarnings.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 text-amber-800 font-semibold">
+              <span>
+                {vagueWarnings.length} outcome(s) use vague verbs ({vagueWarnings.map(o => o.code).join(', ')}). Replace with measurable verbs before continuing.
+              </span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={handleFixAllVagueVerbs}
+                  className="px-2.5 py-1 rounded bg-amber-100 border border-amber-300 hover:border-accent text-amber-950 text-[11px] font-bold cursor-pointer"
+                >
+                  Fix All Vague Verbs
+                </button>
+              )}
+            </div>
+          ) : (
+            'All outcomes are measurable and ready for Stage 4 Assessment Design.'
+          )}
         </div>
         <button
           type="button"

@@ -3,6 +3,7 @@ import type {
   AlignmentFlag,
   CourseProject,
   GeneratedModuleContent,
+  PartialQAEvaluationResult,
   QACriticalFailure,
   QADimensionId,
   QADimensionResult,
@@ -200,6 +201,49 @@ function applyDeterministicDimensionCaps(
   }
 
   return { score, capReason };
+}
+
+export function buildDeterministicPartialQAResult(params: {
+  project: CourseProject;
+  weights?: QADimensionWeight[];
+  failureCode?: string;
+  failureMessage?: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+}): PartialQAEvaluationResult {
+  const structuralAudit = runStructuralAndConsistencyAudit(params.project);
+  const alignmentReport = computeFullAlignmentReport(params.project);
+  const accessibilityAudit = runAccessibilityChecks(params.project);
+  const technicalValidation = runTechnicalValidationChecks(params.project);
+  const criticalFailures = detectDeterministicCriticalFailures(params.project);
+
+  return {
+    isPartialDeterministicOnly: true,
+    aiEvaluationCompleted: false,
+    statusLabel: 'INCOMPLETE — Deterministic Checks Only (AI Evaluation Unavailable)',
+    evaluatedAt: new Date().toISOString(),
+    evaluatedDataSignature: structuralAudit.dataSignature,
+    failureCode: params.failureCode || 'AI_UNAVAILABLE',
+    failureMessage:
+      params.failureMessage ||
+      'AI 12-dimension evaluation could not complete. Deterministic structural, alignment, accessibility, and source checks ran cleanly without fabricating AI scores.',
+    retryable: params.retryable ?? true,
+    ...(typeof params.retryAfterSeconds === 'number'
+      ? { retryAfterSeconds: params.retryAfterSeconds }
+      : {}),
+    preservedExistingQA: Boolean(params.project?.latestQA),
+    blockingErrors: structuralAudit.blockingErrors,
+    warnings: structuralAudit.warnings,
+    informationalFeedback: structuralAudit.informationalFeedback,
+    criticalFailures,
+    alignmentScorePercent: alignmentReport.scorePercent,
+    alignmentFlagsCount: alignmentReport.flags.length,
+    accessibilityAudit,
+    technicalValidation,
+    durationValidation: structuralAudit.durationValidation,
+    assessmentValidation: structuralAudit.assessmentValidation,
+    sourceVerificationSummary: structuralAudit.sourceVerificationSummary,
+  };
 }
 
 export async function evaluateCourseQAWithAI(params: {
@@ -413,26 +457,39 @@ export async function evaluateCourseQAWithAI(params: {
     })),
   };
 
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    temperature: 0.15,
-    maxTokens: 1950,
-    timeoutMs: 38000,
-    systemInstruction: `You are an independent Principal Quality Assurance Auditor for eStudy South Africa.
-Evaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.
+  const compactJson = JSON.stringify(compactCourseForAudit);
+  const isLargeCourse = totalLessonCount > 4 || compactJson.length > 7000;
+
+  const systemInstructionBase = `You are an independent Principal Quality Assurance Auditor for eStudy South Africa.
 CRITICAL RULES:
 1. Do NOT allow high structural/alignment scores to inflate factual, regulatory, source credibility, technical accuracy, or executive audience scores when defects exist in those areas.
 2. Honour deterministicBlockingErrors, deterministicWarnings, durationValidation, and assessmentValidation as verified automated facts. Never contradict them or hallucinate missing modules/outcomes when they exist.
 3. Explicitly distinguish verification origin: never claim external statutory or empirical verification unless the Source Register shows VERIFIED status.
 4. Only add aiAdditionalCriticalFailures if you detect a severe defect NOT already listed in deterministicBlockingErrors. Include prioritySeverity ("critical"|"high"), verificationOrigin ("automated"|"unverified"|"expert_review_required"), and exampleExcerpt.
-Keep per-dimension arrays concise (1-2 specific, actionable items per array) and return ONLY valid JSON.`,
-    prompt: `Audit this course against ALL ${params.weights.length} QA dimensions and weights:
+Keep per-dimension arrays concise (1-2 specific, actionable items per array) and return ONLY valid JSON.`;
+
+  let rawDimensionsList: any[];
+  let rawAdditionalCriticals: any[];
+  let rawVerdictExplanation: string;
+  let evalProvider: AIProvider;
+  let evalModel: string;
+  let evalFailoverUsed: boolean;
+  let evaluationMode: 'single_pass' | 'batched_2x6';
+
+  if (!isLargeCourse || params.weights.length < 4) {
+    const res = await aiRouter.execute({
+      provider: params.provider,
+      model: params.model,
+      responseFormat: 'json',
+      temperature: 0.15,
+      maxTokens: 2000,
+      timeoutMs: 28000,
+      systemInstruction: `${systemInstructionBase}\nEvaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.`,
+      prompt: `Audit this course against ALL ${params.weights.length} QA dimensions and weights:
 WEIGHTS: ${JSON.stringify(compactWeights)}
 
 COURSE DATA & DETERMINISTIC AUDIT FINDINGS:
-${JSON.stringify(compactCourseForAudit)}
+${compactJson}
 
 Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
 {
@@ -452,9 +509,156 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
   "aiAdditionalCriticalFailures": [],
   "verdictExplanation": "Concise executive summary covering strengths, critical/high findings, duration/assessment reconciliation, and human review obligations"
 }`,
-  });
+    });
 
-  const parsed = extractAndParseJSON<any>(res.text);
+    const parsed = extractAndParseJSON<any>(res.text);
+    rawDimensionsList = Array.isArray(parsed?.dimensions) ? parsed.dimensions : [];
+    rawAdditionalCriticals = Array.isArray(parsed?.aiAdditionalCriticalFailures)
+      ? parsed.aiAdditionalCriticalFailures
+      : [];
+    rawVerdictExplanation = String(parsed?.verdictExplanation || '');
+    evalProvider = res.provider;
+    evalModel = res.model;
+    evalFailoverUsed = Boolean(res.failoverUsed);
+    evaluationMode = 'single_pass';
+  } else {
+    // Two focused dimension batches prevent TPM request-size errors & JSON truncation 502s on full multi-module courses
+    evaluationMode = 'batched_2x6';
+    const splitIndex = Math.ceil(compactWeights.length / 2);
+    const batch1Weights = compactWeights.slice(0, splitIndex);
+    const batch2Weights = compactWeights.slice(splitIndex);
+
+    const batch1Payload = {
+      brief: compactCourseForAudit.brief,
+      durationValidation: compactCourseForAudit.durationValidation,
+      assessmentValidation: compactCourseForAudit.assessmentValidation,
+      sourcesCount: compactCourseForAudit.sourcesCount,
+      sources: compactCourseForAudit.sources,
+      outcomes: compactCourseForAudit.outcomes,
+      assessmentsSummary: compactCourseForAudit.assessmentsSummary,
+      alignmentSummary: compactCourseForAudit.alignmentSummary,
+      contentOutline: compactCourseForAudit.contentModules.map(m => ({
+        mod: m.mod,
+        title: m.title,
+        lessons: m.lessons.map(l => ({ title: l.title, durationMinutes: l.durationMinutes, sourceClaims: l.sourceClaims })),
+      })),
+      deterministicBlockingErrors: compactCourseForAudit.deterministicBlockingErrors,
+      deterministicWarnings: compactCourseForAudit.deterministicWarnings,
+    };
+
+    const batch2Payload = {
+      briefAudienceAndLevel: {
+        title: compactCourseForAudit.brief.title,
+        audience: compactCourseForAudit.brief.audience,
+        jobRoles: compactCourseForAudit.brief.jobRoles,
+        level: compactCourseForAudit.brief.level,
+        digitalReadiness: compactCourseForAudit.brief.digitalReadiness,
+        language: compactCourseForAudit.brief.language,
+        aiMode: compactCourseForAudit.brief.aiMode,
+      },
+      courseIntroduction: compactCourseForAudit.courseIntroduction,
+      sourcesCount: compactCourseForAudit.sourcesCount,
+      sources: compactCourseForAudit.sources,
+      accessibilityAuditSummary: compactCourseForAudit.accessibilityAuditSummary,
+      contentModules: compactCourseForAudit.contentModules,
+      deterministicBlockingErrors: compactCourseForAudit.deterministicBlockingErrors,
+      deterministicWarnings: compactCourseForAudit.deterministicWarnings,
+    };
+
+    const res1 = await aiRouter.execute({
+      provider: params.provider,
+      model: params.model,
+      responseFormat: 'json',
+      temperature: 0.15,
+      maxTokens: 1650,
+      timeoutMs: 22000,
+      systemInstruction: `${systemInstructionBase}\nEvaluate ONLY the ${batch1Weights.length} QA dimensions supplied in WEIGHTS.`,
+      prompt: `Batch 1/2 — Audit ONLY these ${batch1Weights.length} QA dimensions:
+WEIGHTS: ${JSON.stringify(batch1Weights)}
+
+COURSE DATA & DETERMINISTIC FINDINGS:
+${JSON.stringify(batch1Payload)}
+
+Return JSON containing ALL ${batch1Weights.length} dimension IDs from WEIGHTS:
+{
+  "dimensions": [
+    {
+      "id": "${batch1Weights[0]?.id || 'curriculum_coverage'}",
+      "label": "${batch1Weights[0]?.label || 'Curriculum structure'}",
+      "weight": ${batch1Weights[0]?.weight || 10},
+      "score": 82,
+      "findings": ["Concise verified finding"],
+      "supportingEvidence": ["Verified strength"],
+      "weaknesses": ["Concrete weakness if any"],
+      "affectedSections": ["Stage 2"],
+      "recommendedCorrections": ["Specific fix"]
+    }
+  ],
+  "aiAdditionalCriticalFailures": [],
+  "batchSummary": "Concise summary for curriculum, outcomes, alignment, assessments, factual & regulatory audit"
+}`,
+    });
+
+    const parsed1 = extractAndParseJSON<any>(res1.text);
+
+    const res2 = await aiRouter.execute({
+      provider: params.provider,
+      model: params.model,
+      responseFormat: 'json',
+      temperature: 0.15,
+      maxTokens: 1650,
+      timeoutMs: 22000,
+      systemInstruction: `${systemInstructionBase}\nEvaluate ONLY the ${batch2Weights.length} QA dimensions supplied in WEIGHTS.`,
+      prompt: `Batch 2/2 — Audit ONLY these ${batch2Weights.length} QA dimensions:
+WEIGHTS: ${JSON.stringify(batch2Weights)}
+
+COURSE CONTENT & ACCESSIBILITY FINDINGS:
+${JSON.stringify(batch2Payload)}
+
+Return JSON containing ALL ${batch2Weights.length} dimension IDs from WEIGHTS:
+{
+  "dimensions": [
+    {
+      "id": "${batch2Weights[0]?.id || 'source_credibility'}",
+      "label": "${batch2Weights[0]?.label || 'Source credibility'}",
+      "weight": ${batch2Weights[0]?.weight || 8},
+      "score": 80,
+      "findings": ["Concise verified finding"],
+      "supportingEvidence": ["Verified strength"],
+      "weaknesses": ["Concrete weakness if any"],
+      "affectedSections": ["Module 1"],
+      "recommendedCorrections": ["Specific fix"]
+    }
+  ],
+  "aiAdditionalCriticalFailures": [],
+  "verdictExplanation": "Concise executive summary covering strengths, critical/high findings, duration/assessment reconciliation, and human review obligations"
+}`,
+    });
+
+    const parsed2 = extractAndParseJSON<any>(res2.text);
+    rawDimensionsList = [
+      ...(Array.isArray(parsed1?.dimensions) ? parsed1.dimensions : []),
+      ...(Array.isArray(parsed2?.dimensions) ? parsed2.dimensions : []),
+    ];
+    rawAdditionalCriticals = [
+      ...(Array.isArray(parsed1?.aiAdditionalCriticalFailures) ? parsed1.aiAdditionalCriticalFailures : []),
+      ...(Array.isArray(parsed2?.aiAdditionalCriticalFailures) ? parsed2.aiAdditionalCriticalFailures : []),
+    ];
+    rawVerdictExplanation =
+      [parsed1?.batchSummary, parsed2?.verdictExplanation]
+        .map(s => String(s || '').trim())
+        .filter(Boolean)
+        .join(' ') || '';
+    evalProvider = res2.provider || res1.provider;
+    evalModel = res2.model || res1.model;
+    evalFailoverUsed = Boolean(res1.failoverUsed || res2.failoverUsed);
+  }
+
+  const parsed = {
+    dimensions: rawDimensionsList,
+    aiAdditionalCriticalFailures: rawAdditionalCriticals,
+    verdictExplanation: rawVerdictExplanation,
+  };
   const weightMap = new Map(params.weights.map(w => [w.id, w]));
 
   const dimensions: QADimensionResult[] = params.weights.map(w => {
@@ -668,6 +872,12 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
     sourceVerificationSummary: structuralAudit.sourceVerificationSummary,
     verificationSummary,
     humanReviewRequirements,
+    evaluationMetadata: {
+      provider: evalProvider,
+      model: evalModel,
+      failoverUsed: evalFailoverUsed,
+      evaluationMode,
+    },
     humanSignOff: {
       signedOff: false,
       reviewerName: '',

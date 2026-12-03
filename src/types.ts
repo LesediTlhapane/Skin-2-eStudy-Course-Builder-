@@ -1,4 +1,4 @@
-export type AIProvider = 'groq';
+export type AIProvider = 'groq' | 'gemini' | 'openai';
 
 export interface AIModelMeta {
   id: string;
@@ -653,6 +653,12 @@ export interface QAEvaluationReport {
     externalVerificationNote: string;
   };
   humanReviewRequirements?: string[];
+  evaluationMetadata?: {
+    provider: AIProvider;
+    model: string;
+    failoverUsed?: boolean;
+    evaluationMode?: 'single_pass' | 'batched_2x6';
+  };
   humanSignOff: {
     signedOff: boolean;
     reviewerName: string;
@@ -664,6 +670,30 @@ export interface QAEvaluationReport {
       complianceAuthorizer: RoleSignOffRecord;
     };
   };
+}
+
+export interface PartialQAEvaluationResult {
+  isPartialDeterministicOnly: true;
+  aiEvaluationCompleted: false;
+  statusLabel: string;
+  evaluatedAt: string;
+  evaluatedDataSignature: string;
+  failureCode: string;
+  failureMessage: string;
+  retryable: boolean;
+  retryAfterSeconds?: number;
+  preservedExistingQA: boolean;
+  blockingErrors: QAIssueItem[];
+  warnings: QAIssueItem[];
+  informationalFeedback: QAIssueItem[];
+  criticalFailures: QACriticalFailure[];
+  alignmentScorePercent: number;
+  alignmentFlagsCount: number;
+  accessibilityAudit: AccessibilityAuditSummary;
+  technicalValidation: TechnicalValidationSummary;
+  durationValidation: DurationValidationSummary;
+  assessmentValidation: AssessmentValidationSummary;
+  sourceVerificationSummary: SourceVerificationSummary;
 }
 
 /* ---------------- IMPROVE EXISTING COURSE MODE ---------------- */

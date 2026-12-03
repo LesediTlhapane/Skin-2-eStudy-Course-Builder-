@@ -321,7 +321,16 @@ export function useV2Store(options?: UseV2StoreOptions) {
   const [selectedModel, setSelectedModelState] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(AI_MODEL_KEY);
-      if (saved && !saved.toLowerCase().includes('gemini')) return saved;
+      if (
+        saved &&
+        !saved.toLowerCase().includes('gemini') &&
+        saved !== 'llama-3.1-8b-instant'
+      ) {
+        return saved;
+      }
+      if (saved === 'llama-3.1-8b-instant') {
+        localStorage.setItem(AI_MODEL_KEY, 'openai/gpt-oss-120b');
+      }
     } catch {
       /* ignore localStorage unavailable */
     }
@@ -426,7 +435,13 @@ export function useV2Store(options?: UseV2StoreOptions) {
           setAvailableModels(data.models);
           const validIds = new Set(data.models.map((m: AIModelMeta) => m.id));
           if (!validIds.has(selectedModel)) {
-            setSelectedModelState('openai/gpt-oss-120b');
+            const nextPrimary = String(data.primaryModel || 'openai/gpt-oss-120b');
+            setSelectedModelState(nextPrimary);
+            try {
+              localStorage.setItem(AI_MODEL_KEY, nextPrimary);
+            } catch {
+              /* ignore localStorage unavailable */
+            }
           }
         }
         if (data.keysConfigured) {

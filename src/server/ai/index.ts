@@ -1,7 +1,10 @@
 export { aiRouter } from './aiRouter.js';
 export {
+  PRIMARY_GROQ_MODEL,
+  SECONDARY_GROQ_MODEL,
   checkKeysConfigured,
   getBackupModelForProvider,
+  getDefaultModelForProvider,
   getRegisteredModels,
 } from './modelRegistry.js';
 export { extractUploadedDocumentText } from './documentParser.js';
@@ -24,6 +27,7 @@ export {
   generateOrRefineTemplateWithCopilotAI,
 } from './stageTasks.js';
 export {
+  buildDeterministicPartialQAResult,
   computeAssessmentAlignmentFlags,
   detectDeterministicCriticalFailures,
   evaluateCourseQAWithAI,

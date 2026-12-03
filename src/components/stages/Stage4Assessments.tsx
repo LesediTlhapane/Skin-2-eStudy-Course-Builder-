@@ -280,6 +280,66 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   const criticalFlags = liveFlags.filter(f => f.severity === 'critical');
   const canApprove = !readOnly && assessments.items.length > 0 && criticalFlags.length === 0;
 
+  const handleAutoLinkAlignment = () => {
+    if (readOnly || allOutcomes.length === 0) return;
+    onUpdateProject(prev => {
+      const courseOutcomeIds = prev.outcomes.courseOutcomes.map(c => c.id);
+      const modOutcomesByMod = new Map<string, string[]>();
+      for (const mo of prev.outcomes.moduleOutcomes) {
+        if (!mo.moduleId) continue;
+        const list = modOutcomesByMod.get(mo.moduleId) || [];
+        list.push(mo.id);
+        modOutcomesByMod.set(mo.moduleId, list);
+      }
+
+      const nextCurriculumModules = prev.curriculum.modules.map(pm => {
+        const modMos = modOutcomesByMod.get(pm.id) || [];
+        const fallbackIds = Array.from(new Set([...modMos, ...courseOutcomeIds]));
+        return {
+          ...pm,
+          lessons: pm.lessons.map(pl => ({
+            ...pl,
+            outcomeIds: Array.from(
+              new Set([...(Array.isArray(pl.outcomeIds) ? pl.outcomeIds : []), ...fallbackIds])
+            ),
+          })),
+        };
+      });
+
+      const nextItems = [...prev.assessments.items];
+      if (nextItems.length > 0) {
+        for (const out of [...prev.outcomes.courseOutcomes, ...prev.outcomes.moduleOutcomes]) {
+          const alreadyAssessed = nextItems.some(
+            it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id)
+          );
+          if (!alreadyAssessed) {
+            const targetIdx = out.moduleId
+              ? nextItems.findIndex(it => it.moduleId === out.moduleId)
+              : 0;
+            const idx = targetIdx >= 0 ? targetIdx : 0;
+            const existingIds = Array.isArray(nextItems[idx].outcomeIds)
+              ? nextItems[idx].outcomeIds
+              : [];
+            nextItems[idx] = {
+              ...nextItems[idx],
+              outcomeIds: Array.from(new Set([...existingIds, out.id])),
+            };
+          }
+        }
+      }
+
+      const nextProject: CourseProject = {
+        ...prev,
+        curriculum: { ...prev.curriculum, modules: nextCurriculumModules },
+        assessments: { ...prev.assessments, items: nextItems },
+      };
+      const report = computeFullAlignmentReport(nextProject);
+      nextProject.assessments.alignmentFlags = report.flags;
+      nextProject.assessments.alignmentScorePercent = report.scorePercent;
+      return nextProject;
+    });
+  };
+
   return (
     <fieldset disabled={readOnly} className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
@@ -648,7 +708,21 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
         </div>
 
         {liveFlags.length > 0 && (
-          <div className="space-y-1.5 pt-2">
+          <div className="space-y-2 pt-2">
+            {criticalFlags.length > 0 && !readOnly && assessments.items.length > 0 && allOutcomes.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
+                <span>
+                  <strong>{criticalFlags.length} critical alignment gap(s)</strong> block Stage 5 approval. You can auto-link unmapped lessons and outcomes below, then adjust individual items if needed.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAutoLinkAlignment}
+                  className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent text-[11px] font-bold shrink-0 cursor-pointer"
+                >
+                  Auto-Link Outcomes &amp; Lessons
+                </button>
+              </div>
+            )}
             {liveFlags.map(flag => (
               <div
                 key={flag.id}
@@ -1194,10 +1268,29 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
       </section>
 
       <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="text-xs text-slate-600">
-          {criticalFlags.length > 0
-            ? 'Resolve all critical 3-way alignment flags before proceeding to content generation.'
-            : `3-Way Alignment Score: ${alignmentReport.scorePercent}% · Assessment strategy ready for approval.`}
+        <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
+          {assessments.items.length === 0 ? (
+            <span className="text-amber-800 font-semibold">
+              Add at least 1 assessment instrument (or click “Design Assessments with AI” above) to continue to Stage 5.
+            </span>
+          ) : criticalFlags.length > 0 ? (
+            <>
+              <span className="text-red-700 font-semibold">
+                {criticalFlags.length} critical 3-way alignment flag(s) must be resolved before continuing.
+              </span>
+              {!readOnly && allOutcomes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleAutoLinkAlignment}
+                  className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold cursor-pointer"
+                >
+                  Auto-Link Now
+                </button>
+              )}
+            </>
+          ) : (
+            `3-Way Alignment Score: ${alignmentReport.scorePercent}% · Assessment strategy ready for approval.`
+          )}
         </div>
         <button
           type="button"

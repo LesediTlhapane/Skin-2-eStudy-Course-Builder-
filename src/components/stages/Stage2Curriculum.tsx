@@ -648,7 +648,75 @@ export const Stage2Curriculum: React.FC<Stage2CurriculumProps> = ({
                       </span>
                     </td>
                     <td className="py-2.5 px-3 text-slate-700">{item.mappedLocation}</td>
-                    <td className="py-2.5 pl-3 text-slate-600">{item.notes}</td>
+                    <td className="py-2.5 pl-3 text-slate-600 space-y-1.5">
+                      <div>{item.notes}</div>
+                      {item.status === 'omitted' && !readOnly && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {curriculum.modules.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetIdx = curriculum.modules.length - 1;
+                                const targetMod = curriculum.modules[targetIdx];
+                                const nextModules = curriculum.modules.map((m, idx) =>
+                                  idx === targetIdx
+                                    ? {
+                                        ...m,
+                                        lessons: [
+                                          ...m.lessons,
+                                          {
+                                            id: `les-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                            title: item.originalTopic,
+                                            durationMinutes: 30,
+                                            purpose: `Covers ${item.originalTopic}`,
+                                            keyTerms: [],
+                                          },
+                                        ],
+                                      }
+                                    : m
+                                );
+                                const nextChecks = curriculum.coverageChecks.map(c =>
+                                  c.id === item.id
+                                    ? {
+                                        ...c,
+                                        status: 'mapped' as const,
+                                        mappedLocation: `Module ${targetMod.order}: ${targetMod.title}`,
+                                        notes: 'Added lesson directly from coverage check.',
+                                      }
+                                    : c
+                                );
+                                updateCurriculum({
+                                  modules: nextModules,
+                                  coverageChecks: nextChecks,
+                                });
+                              }}
+                              className="px-2 py-1 text-[11px] font-bold bg-primary text-primary-contrast rounded cursor-pointer hover:bg-primary-dark"
+                            >
+                              + Add to M{curriculum.modules[curriculum.modules.length - 1].order}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextChecks = curriculum.coverageChecks.map(c =>
+                                c.id === item.id
+                                  ? {
+                                      ...c,
+                                      status: 'mapped' as const,
+                                      mappedLocation: c.mappedLocation || 'Confirmed covered / out of scope',
+                                      notes: 'Marked addressed by course developer.',
+                                    }
+                                  : c
+                              );
+                              updateCurriculum({ coverageChecks: nextChecks });
+                            }}
+                            className="px-2 py-1 text-[11px] font-semibold bg-white border border-slate-300 text-slate-700 rounded cursor-pointer hover:border-accent"
+                          >
+                            Mark Addressed
+                          </button>
+                        </div>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -705,11 +773,21 @@ export const Stage2Curriculum: React.FC<Stage2CurriculumProps> = ({
       {/* Approval Gate */}
       <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="text-xs text-slate-600">
-          {omittedCount > 0
-            ? `${omittedCount} omitted topic(s) must be mapped before approving.`
-            : unresolvedConflicts > 0
-            ? `${unresolvedConflicts} conflict(s) require resolution before approving.`
-            : 'Verify module sequence and topic coverage before generating outcomes.'}
+          {curriculum.modules.length === 0 ? (
+            <span className="text-amber-800 font-semibold">
+              Add at least 1 module (or click “Propose Curriculum Architecture” above) before continuing to Stage 3.
+            </span>
+          ) : omittedCount > 0 ? (
+            <span className="text-red-700 font-semibold">
+              {omittedCount} omitted topic(s) must be mapped or marked addressed in the Coverage table above before approving.
+            </span>
+          ) : unresolvedConflicts > 0 ? (
+            <span className="text-amber-800 font-semibold">
+              {unresolvedConflicts} conflict(s) above require clicking “Mark Resolved” before approving.
+            </span>
+          ) : (
+            'Verify module sequence and topic coverage before generating outcomes.'
+          )}
         </div>
         <button
           type="button"
