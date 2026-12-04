@@ -19,6 +19,7 @@ Run the SQL migration files in order via Supabase Dashboard -> SQL Editor (or `s
 3. `supabase/migrations/003_company_logos_storage.sql` — Provisions the public-read, company-admin-write `company-logos` Storage bucket (2 MB cap, PNG/JPEG/WebP only) and company-scoped policies.
 4. `supabase/migrations/004_rate_limits.sql` — Creates `public.api_rate_limits` and the `public.consume_rate_limit(p_key, p_max_requests, p_window_ms)` PostgreSQL RPC required for shared production rate limiting (`service_role` execute only).
 5. `supabase/migrations/005_governance_hardening.sql` — Adds `governance_roles` on `company_memberships`, active governance approval uniqueness / three-person rule indexes on `course_approvals`, and aligned source-management RLS policies.
+6. `supabase/migrations/006_single_creator_qa_signoff.sql` — Ensures `course_approvals` tracking columns exist, drops the legacy three-person unique index, and aligns `course_approvals` RLS so Authors, Reviewers, and Company Administrators can sign off Stage 6 QA directly while Viewers remain read-only.
 
 ## 3. Supabase Auth URL Configuration
 In **Supabase Dashboard -> Authentication -> URL Configuration**:

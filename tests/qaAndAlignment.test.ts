@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { computeFullAlignmentReport } from '../src/utils/alignmentHelpers.js';
-import { runStructuralAndConsistencyAudit } from '../src/utils/courseValidation.js';
+import {
+  computeCourseDataSignature,
+  runStructuralAndConsistencyAudit,
+} from '../src/utils/courseValidation.js';
+import { compactProjectForApi } from '../src/utils/apiClient.js';
 import {
   getRolePermissions,
   hasGenuineHumanGovernanceSignOff,
@@ -63,7 +67,7 @@ describe('QA, Regulatory Alignment & Governance Validation Regressions', () => {
     expect(hasConsentWarning).toBe(true);
   });
 
-  it('enforces identity-bound 3-person human governance approvals and aligned RBAC permissions', () => {
+  it('enforces identity-bound QA sign-off and aligned RBAC permissions for creators while blocking viewers and spoofed payloads', () => {
     expect(isAiPlaceholderReviewerName('AI QA Auto-Sign-Off (Provisional)')).toBe(true);
     expect(isAiPlaceholderReviewerName('Pending Human Review')).toBe(true);
     expect(isAiPlaceholderReviewerName('Dr. Thabo Mokoena')).toBe(false);
@@ -74,15 +78,15 @@ describe('QA, Regulatory Alignment & Governance Validation Regressions', () => {
     });
     expect(missingResult.valid).toBe(false);
 
-    // Rejects same userId signing off multiple governance roles (three-person rule)
-    const duplicateUserSignOff = buildGenuineHumanSignOff();
-    duplicateUserSignOff!.roles!.instructionalDesigner!.reviewerUserId = 'user-sme-a';
-    const sameUserCheck = hasGenuineHumanGovernanceSignOff(duplicateUserSignOff, {
+    // Allows the same verified course creator/reviewer userId to sign off all QA checks
+    const singleCreatorSignOff = buildGenuineHumanSignOff();
+    singleCreatorSignOff!.roles!.instructionalDesigner!.reviewerUserId = 'user-sme-a';
+    singleCreatorSignOff!.roles!.complianceAuthorizer!.reviewerUserId = 'user-sme-a';
+    const sameUserCheck = hasGenuineHumanGovernanceSignOff(singleCreatorSignOff, {
       companyId: COMPANY_A_ID,
       courseId: 'course-1',
     });
-    expect(sameUserCheck.valid).toBe(false);
-    expect(sameUserCheck.reason).toMatch(/three-person/i);
+    expect(sameUserCheck.valid).toBe(true);
 
     // Rejects cross-company scoped approval
     const wrongCompanyCheck = hasGenuineHumanGovernanceSignOff(buildGenuineHumanSignOff(), {
@@ -98,30 +102,35 @@ describe('QA, Regulatory Alignment & Governance Validation Regressions', () => {
     expect(genuineResult.valid).toBe(true);
 
     // RBAC permission alignment checks
+    const authorPerms = getRolePermissions('author', []);
+    expect(authorPerms.canEditCourse).toBe(true);
+    expect(authorPerms.canApproveGovernance).toBe(true);
+    expect(authorPerms.canPublishCourse).toBe(true);
+
     const reviewerPerms = getRolePermissions('reviewer', []);
     expect(reviewerPerms.canUploadSource).toBe(false);
     expect(reviewerPerms.canCreateOrDeleteCourse).toBe(false);
     expect(reviewerPerms.canManageTemplates).toBe(false);
     expect(reviewerPerms.canEditCourse).toBe(true);
-    expect(reviewerPerms.canApproveGovernance).toBe(false);
+    expect(reviewerPerms.canApproveGovernance).toBe(true);
     expect(reviewerPerms.canPublishCourse).toBe(true);
 
-    const unassignedAdminPerms = getRolePermissions('company_admin', []);
-    expect(unassignedAdminPerms.canApproveGovernance).toBe(false);
-    expect(unassignedAdminPerms.canPublishCourse).toBe(false);
+    const adminPerms = getRolePermissions('company_admin', []);
+    expect(adminPerms.canApproveGovernance).toBe(true);
+    expect(adminPerms.canPublishCourse).toBe(true);
 
-    const authorisedAdminPerms = getRolePermissions('company_admin', ['sme']);
-    expect(authorisedAdminPerms.canApproveGovernance).toBe(true);
-    expect(authorisedAdminPerms.canPublishCourse).toBe(true);
+    const viewerPerms = getRolePermissions('viewer', []);
+    expect(viewerPerms.canApproveGovernance).toBe(false);
+    expect(viewerPerms.canPublishCourse).toBe(false);
 
-    // Unassigned company_admin cannot complete course even if server holds 3 approvals -> 403
+    // Viewer cannot complete course even if server holds approvals -> 403
     const authoritativeSignOff = buildGenuineHumanSignOff();
     const existingWithApprovals = buildSampleCourseProject({
       lifecycleStatus: 'awaiting_review',
       latestQA: buildSampleQAReport({ humanSignOff: authoritativeSignOff }),
     });
-    const unassignedAdminCompletion = validateCourseGovernanceMutation({
-      actorRole: 'company_admin',
+    const viewerCompletion = validateCourseGovernanceMutation({
+      actorRole: 'viewer',
       actorGovernanceRoles: [],
       incomingProject: buildSampleCourseProject({
         lifecycleStatus: 'completed',
@@ -129,15 +138,26 @@ describe('QA, Regulatory Alignment & Governance Validation Regressions', () => {
       }),
       existingProject: existingWithApprovals,
     });
-    expect(unassignedAdminCompletion.ok).toBe(false);
-    if (unassignedAdminCompletion.ok === false) {
-      expect(unassignedAdminCompletion.status).toBe(403);
+    expect(viewerCompletion.ok).toBe(false);
+    if (viewerCompletion.ok === false) {
+      expect(viewerCompletion.status).toBe(403);
     }
 
-    // Separately authorised company_admin CAN complete course when server holds all 3 distinct approvals
+    // Course creators (author / reviewer / company_admin) CAN complete course when QA sign-off is present
+    const authorCompletion = validateCourseGovernanceMutation({
+      actorRole: 'author',
+      actorGovernanceRoles: [],
+      incomingProject: buildSampleCourseProject({
+        lifecycleStatus: 'completed',
+        latestQA: buildSampleQAReport({ humanSignOff: authoritativeSignOff }),
+      }),
+      existingProject: existingWithApprovals,
+    });
+    expect(authorCompletion).toEqual({ ok: true });
+
     const adminCompletion = validateCourseGovernanceMutation({
       actorRole: 'company_admin',
-      actorGovernanceRoles: ['compliance_authorizer'],
+      actorGovernanceRoles: [],
       incomingProject: buildSampleCourseProject({
         lifecycleStatus: 'completed',
         latestQA: buildSampleQAReport({ humanSignOff: authoritativeSignOff }),
@@ -177,5 +197,37 @@ describe('QA, Regulatory Alignment & Governance Validation Regressions', () => {
     project.assessments.thresholdsConfirmed = true;
     const afterConfirm = detectUnsupportedComplianceClaims(project);
     expect(afterConfirm.some(i => i.id === 'warn-unconfirmed-assessment-thresholds')).toBe(false);
+  });
+
+  it('preserves computeCourseDataSignature when compacting >6 sources for QA evaluation API', () => {
+    const base = buildSampleCourseProject();
+    const sources = Array.from({ length: 8 }, (_, idx) => ({
+      id: `src-${idx + 1}`,
+      title: `Regulatory Source ${idx + 1}`,
+      type: 'regulation' as const,
+      authorOrOrganisation: 'National Regulator',
+      publicationDate: '2026-01-01',
+      version: '1.0',
+      referenceOrUrl: `https://example.org/doc-${idx + 1}`,
+      relevantSections: [`Section ${idx + 1}`],
+      summary: `Summary ${idx + 1}`,
+      extractedText: `Detailed extracted reference text ${idx + 1} `.repeat(150),
+      verificationStatus: 'VERIFIED' as const,
+      verifiedBy: 'Course Creator',
+      verifiedAt: '2026-01-01T00:00:00.000Z',
+      addedAt: '2026-01-01T00:00:00.000Z',
+    }));
+    const projectWithManySources = buildSampleCourseProject({ sources });
+    const compacted = compactProjectForApi(projectWithManySources);
+
+    expect(compacted.sources).toHaveLength(8);
+    expect(compacted.sources[0].extractedText?.length || 0).toBeLessThanOrEqual(2000);
+    expect(compacted.sources[7].extractedText).toBe('');
+    expect(computeCourseDataSignature(compacted)).toBe(
+      computeCourseDataSignature(projectWithManySources)
+    );
+    expect(computeCourseDataSignature(compacted)).not.toBe(
+      computeCourseDataSignature(base)
+    );
   });
 });

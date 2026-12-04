@@ -46,6 +46,7 @@ import {
   GOVERNANCE_ROLE_LABELS,
   governanceRoleToUiKey,
   hasGenuineHumanGovernanceSignOff,
+  isAiPlaceholderReviewerName,
   normalizeGovernanceRole,
   normalizeGovernanceRoles,
   VALID_GOVERNANCE_ROLES,
@@ -1665,12 +1666,48 @@ class SupabaseTenantService implements TenantServiceAdapter {
     };
   }
 
+  private mapEmbeddedSignOffApprovals(
+    companyId: string,
+    courseDisplayId: string,
+    humanSignOff?: QAEvaluationReport['humanSignOff'] | null
+  ): CourseGovernanceApprovalRecord[] {
+    if (!humanSignOff?.roles) return [];
+    const pairs: Array<[GovernanceRole, RoleSignOffRecord | undefined]> = [
+      ['sme', humanSignOff.roles.sme],
+      ['instructional_designer', humanSignOff.roles.instructionalDesigner],
+      ['compliance_authorizer', humanSignOff.roles.complianceAuthorizer],
+    ];
+    const result: CourseGovernanceApprovalRecord[] = [];
+    for (const [govRole, slot] of pairs) {
+      if (!slot || (!slot.signedOff && slot.status !== 'rejected')) continue;
+      if (!slot.reviewerUserId || !slot.signedOffAt) continue;
+      if (slot.companyId && slot.companyId !== companyId) continue;
+      if (slot.courseId && slot.courseId !== courseDisplayId) continue;
+      if (isAiPlaceholderReviewerName(slot.reviewerName)) continue;
+      result.push({
+        id: `embedded-${govRole}`,
+        companyId,
+        courseId: courseDisplayId,
+        governanceRole: govRole,
+        reviewerUserId: slot.reviewerUserId,
+        reviewerName: slot.reviewerName,
+        status: slot.status === 'rejected' ? 'rejected' : 'approved',
+        approvedAt: slot.signedOffAt,
+        notes: slot.notes || '',
+        active: true,
+      });
+    }
+    return result;
+  }
+
   private async loadActiveApprovals(
     companyId: string,
     courseRowId: string,
-    courseDisplayId: string
+    courseDisplayId: string,
+    fallbackSignOff?: QAEvaluationReport['humanSignOff'] | null
   ): Promise<CourseGovernanceApprovalRecord[]> {
     const admin = getSupabaseAdminClient();
+    let legacySchemaFallback = false;
     let { data, error } = await admin
       .from('course_approvals')
       .select('*')
@@ -1681,6 +1718,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
       .order('created_at', { ascending: false });
 
     if (error && isMissingSchemaColumnError(error, 'active')) {
+      legacySchemaFallback = true;
       const fallbackRes = await admin
         .from('course_approvals')
         .select('*')
@@ -1693,7 +1731,33 @@ class SupabaseTenantService implements TenantServiceAdapter {
     }
 
     if (error) throw new Error(error.message);
-    return (data || []).map((row: any) => this.mapApprovalRow(row, courseDisplayId));
+
+    let mapped: CourseGovernanceApprovalRecord[];
+    if (legacySchemaFallback) {
+      const seenRoles = new Set<GovernanceRole>();
+      mapped = [];
+      for (const row of data || []) {
+        const rec = this.mapApprovalRow(row, courseDisplayId);
+        if (seenRoles.has(rec.governanceRole)) continue;
+        seenRoles.add(rec.governanceRole);
+        if (row.decision === 'pending' || row.active === false) continue;
+        mapped.push(rec);
+      }
+    } else {
+      mapped = (data || []).map((row: any) => this.mapApprovalRow(row, courseDisplayId));
+    }
+
+    const embedded = this.mapEmbeddedSignOffApprovals(companyId, courseDisplayId, fallbackSignOff);
+    if (embedded.length > 0) {
+      const presentRoles = new Set(mapped.map(m => m.governanceRole));
+      for (const slotRec of embedded) {
+        if (!presentRoles.has(slotRec.governanceRole)) {
+          mapped.push(slotRec);
+        }
+      }
+    }
+
+    return mapped;
   }
 
   async getCourseGovernance(companyId: string, courseIdParam: string) {
@@ -1702,7 +1766,12 @@ class SupabaseTenantService implements TenantServiceAdapter {
       return { notFound: true, approvals: [] };
     }
     const project = mapCourseRowToProject(row);
-    const approvals = await this.loadActiveApprovals(companyId, row.id, project.id);
+    const approvals = await this.loadActiveApprovals(
+      companyId,
+      row.id,
+      project.id,
+      project.latestQA?.humanSignOff
+    );
     const humanSignOff = this.buildAuthoritativeHumanSignOff(companyId, project.id, approvals);
     return {
       courseId: project.id,
@@ -1753,7 +1822,12 @@ class SupabaseTenantService implements TenantServiceAdapter {
       };
     }
 
-    const activeApprovals = await this.loadActiveApprovals(params.companyId, row.id, project.id);
+    const activeApprovals = await this.loadActiveApprovals(
+      params.companyId,
+      row.id,
+      project.id,
+      project.latestQA?.humanSignOff
+    );
     const existingForSlot = activeApprovals.find(a => a.governanceRole === params.governanceRole);
     if (existingForSlot && existingForSlot.status === 'approved' && existingForSlot.reviewerUserId !== params.actorUserId) {
       return {
@@ -1761,22 +1835,6 @@ class SupabaseTenantService implements TenantServiceAdapter {
         status: 409 as const,
         error: `${GOVERNANCE_ROLE_LABELS[params.governanceRole]} is already approved by ${existingForSlot.reviewerName}. Only that reviewer may revoke their approval before completion.`,
       };
-    }
-
-    if (params.decision === 'approved') {
-      const otherApprovedBySameUser = activeApprovals.find(
-        a =>
-          a.status === 'approved' &&
-          a.reviewerUserId === params.actorUserId &&
-          a.governanceRole !== params.governanceRole
-      );
-      if (otherApprovedBySameUser) {
-        return {
-          ok: false as const,
-          status: 409 as const,
-          error: `Three-person governance rule violated: you already hold the active approval for ${GOVERNANCE_ROLE_LABELS[otherApprovedBySameUser.governanceRole]} on this course.`,
-        };
-      }
     }
 
     const admin = getSupabaseAdminClient();
@@ -1790,8 +1848,8 @@ class SupabaseTenantService implements TenantServiceAdapter {
       };
     }
 
-    if (existingForSlot) {
-      await admin
+    if (existingForSlot && !existingForSlot.id.startsWith('embedded-')) {
+      const { error: deactErr } = await admin
         .from('course_approvals')
         .update({
           active: false,
@@ -1800,9 +1858,23 @@ class SupabaseTenantService implements TenantServiceAdapter {
         })
         .eq('id', existingForSlot.id)
         .eq('company_id', params.companyId);
+
+      if (
+        deactErr &&
+        (isMissingSchemaColumnError(deactErr, 'active') ||
+          isMissingSchemaColumnError(deactErr, 'revoked_at') ||
+          isMissingSchemaColumnError(deactErr, 'revoked_by'))
+      ) {
+        await admin
+          .from('course_approvals')
+          .delete()
+          .eq('id', existingForSlot.id)
+          .eq('company_id', params.companyId);
+      }
     }
 
-    const { data: insertedRow, error: insErr } = await admin
+    let insertedRow: any;
+    const extendedInsertRes = await admin
       .from('course_approvals')
       .insert({
         company_id: params.companyId,
@@ -1819,11 +1891,134 @@ class SupabaseTenantService implements TenantServiceAdapter {
       .select('*')
       .single();
 
-    if (insErr || !insertedRow) {
-      throw new Error(insErr?.message || 'Failed to record governance decision.');
+    if (extendedInsertRes.error) {
+      const insErr = extendedInsertRes.error;
+      const errText = `${insErr.message || ''} ${insErr.details || ''}`;
+
+      if (
+        isMissingSchemaColumnError(insErr, 'active') ||
+        isMissingSchemaColumnError(insErr, 'governance_role')
+      ) {
+        // Legacy 001 schema without migration 005 columns: clear prior row for role_key & insert base columns
+        await admin
+          .from('course_approvals')
+          .delete()
+          .eq('company_id', params.companyId)
+          .eq('course_id', row.id)
+          .eq('stage', 6)
+          .eq('role_key', uiKey);
+
+        const legacyInsertRes = await admin
+          .from('course_approvals')
+          .insert({
+            company_id: params.companyId,
+            course_id: row.id,
+            stage: 6,
+            role_key: uiKey,
+            reviewer_id: params.actorUserId,
+            reviewer_name: verifiedName,
+            decision: params.decision,
+            notes: String(params.notes || '').slice(0, 1000),
+          })
+          .select('*')
+          .single();
+
+        if (legacyInsertRes.error || !legacyInsertRes.data) {
+          throw new Error(
+            legacyInsertRes.error?.message || 'Failed to record governance decision.'
+          );
+        }
+        insertedRow = legacyInsertRes.data;
+      } else if (
+        insErr.code === '23505' &&
+        /uq_course_approvals_three_person_rule/i.test(errText)
+      ) {
+        // DB still enforces legacy three-person unique index before migration 006 is applied:
+        // Record this verified same-user approval into the server-authoritative course_data.latestQA.humanSignOff
+        const nowIso = new Date().toISOString();
+        const syntheticApproval: CourseGovernanceApprovalRecord = {
+          id: `embedded-${params.governanceRole}`,
+          companyId: params.companyId,
+          courseId: project.id,
+          governanceRole: params.governanceRole,
+          reviewerUserId: params.actorUserId,
+          reviewerName: verifiedName,
+          status: params.decision,
+          approvedAt: nowIso,
+          notes: String(params.notes || '').slice(0, 1000),
+          active: true,
+        };
+        const mergedApprovals = [
+          ...activeApprovals.filter(a => a.governanceRole !== params.governanceRole),
+          syntheticApproval,
+        ];
+        const humanSignOff = this.buildAuthoritativeHumanSignOff(
+          params.companyId,
+          project.id,
+          mergedApprovals
+        );
+        const updatedCourseData: CourseProject = {
+          ...project,
+          latestQA: {
+            ...project.latestQA,
+            humanSignOff,
+          },
+          lifecycleStatus:
+            params.decision === 'rejected' && project.lifecycleStatus === 'awaiting_review'
+              ? 'revision_required'
+              : project.lifecycleStatus,
+        };
+        const { data: savedCourseRow, error: updCourseErr } = await admin
+          .from('courses')
+          .update({
+            course_data: updatedCourseData,
+            lifecycle_status: updatedCourseData.lifecycleStatus,
+          })
+          .eq('id', row.id)
+          .eq('company_id', params.companyId)
+          .select('*')
+          .single();
+
+        if (updCourseErr || !savedCourseRow) {
+          throw new Error(updCourseErr?.message || 'Failed to sync governance status to course.');
+        }
+
+        await admin.from('audit_logs').insert({
+          company_id: params.companyId,
+          user_id: params.actorUserId,
+          action: params.decision === 'approved' ? 'governance_approved' : 'governance_rejected',
+          resource_type: 'course',
+          resource_id: row.id,
+          details: {
+            governanceRole: params.governanceRole,
+            reviewerName: verifiedName,
+            decision: params.decision,
+          },
+        });
+
+        return {
+          ok: true as const,
+          course: mapCourseRowToProject(savedCourseRow),
+          approval: syntheticApproval,
+          approvals: mergedApprovals,
+        };
+      } else {
+        throw new Error(insErr.message || 'Failed to record governance decision.');
+      }
+    } else {
+      insertedRow = extendedInsertRes.data;
     }
 
-    const updatedApprovals = await this.loadActiveApprovals(params.companyId, row.id, project.id);
+    if (!insertedRow) {
+      throw new Error('Failed to record governance decision.');
+    }
+
+    const updatedApprovals = await this.loadActiveApprovals(
+      params.companyId,
+      row.id,
+      project.id,
+      project.latestQA?.humanSignOff
+    );
     const humanSignOff = this.buildAuthoritativeHumanSignOff(
       params.companyId,
       project.id,
@@ -1885,11 +2080,15 @@ class SupabaseTenantService implements TenantServiceAdapter {
     actorRole: CompanyRole;
     governanceRole: GovernanceRole;
   }) {
-    if (params.actorRole !== 'reviewer' && params.actorRole !== 'company_admin') {
+    if (
+      params.actorRole !== 'reviewer' &&
+      params.actorRole !== 'company_admin' &&
+      params.actorRole !== 'author'
+    ) {
       return {
         ok: false as const,
         status: 403 as const,
-        error: 'Forbidden: only Reviewers or authorised Company Administrators can revoke approvals.',
+        error: 'Forbidden: only Authors, Reviewers, or Company Administrators can revoke approvals.',
       };
     }
 
@@ -1906,7 +2105,12 @@ class SupabaseTenantService implements TenantServiceAdapter {
     }
 
     const project = mapCourseRowToProject(row);
-    const activeApprovals = await this.loadActiveApprovals(params.companyId, row.id, project.id);
+    const activeApprovals = await this.loadActiveApprovals(
+      params.companyId,
+      row.id,
+      project.id,
+      project.latestQA?.humanSignOff
+    );
     const target = activeApprovals.find(a => a.governanceRole === params.governanceRole);
     if (!target) {
       return {
@@ -1924,17 +2128,57 @@ class SupabaseTenantService implements TenantServiceAdapter {
     }
 
     const admin = getSupabaseAdminClient();
-    await admin
-      .from('course_approvals')
-      .update({
-        active: false,
-        revoked_at: new Date().toISOString(),
-        revoked_by: params.actorUserId,
-      })
-      .eq('id', target.id)
-      .eq('company_id', params.companyId);
+    if (!target.id.startsWith('embedded-')) {
+      const { error: revErr } = await admin
+        .from('course_approvals')
+        .update({
+          active: false,
+          revoked_at: new Date().toISOString(),
+          revoked_by: params.actorUserId,
+        })
+        .eq('id', target.id)
+        .eq('company_id', params.companyId);
 
-    const updatedApprovals = await this.loadActiveApprovals(params.companyId, row.id, project.id);
+      if (
+        revErr &&
+        (isMissingSchemaColumnError(revErr, 'active') ||
+          isMissingSchemaColumnError(revErr, 'revoked_at') ||
+          isMissingSchemaColumnError(revErr, 'revoked_by'))
+      ) {
+        await admin
+          .from('course_approvals')
+          .delete()
+          .eq('id', target.id)
+          .eq('company_id', params.companyId);
+      }
+    }
+
+    const uiKey = governanceRoleToUiKey(params.governanceRole);
+    const clearedFallbackSignOff = project.latestQA?.humanSignOff
+      ? {
+          ...project.latestQA.humanSignOff,
+          roles: project.latestQA.humanSignOff.roles
+            ? {
+                ...project.latestQA.humanSignOff.roles,
+                [uiKey]: {
+                  signedOff: false,
+                  reviewerName: '',
+                  governanceRole: params.governanceRole,
+                  companyId: params.companyId,
+                  courseId: project.id,
+                  status: 'pending' as const,
+                },
+              }
+            : undefined,
+        }
+      : undefined;
+
+    const updatedApprovals = await this.loadActiveApprovals(
+      params.companyId,
+      row.id,
+      project.id,
+      clearedFallbackSignOff
+    );
     const humanSignOff = this.buildAuthoritativeHumanSignOff(
       params.companyId,
       project.id,
@@ -1995,7 +2239,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
         ok: false as const,
         status: 403 as const,
         error:
-          'Forbidden: only a Reviewer or a separately authorised Company Administrator can complete and publish a course.',
+          'Forbidden: only Authors, Reviewers, or Company Administrators can complete and publish a course.',
       };
     }
 
@@ -2027,7 +2271,12 @@ class SupabaseTenantService implements TenantServiceAdapter {
       };
     }
 
-    const activeApprovals = await this.loadActiveApprovals(params.companyId, row.id, project.id);
+    const activeApprovals = await this.loadActiveApprovals(
+      params.companyId,
+      row.id,
+      project.id,
+      project.latestQA?.humanSignOff
+    );
     const humanSignOff = this.buildAuthoritativeHumanSignOff(
       params.companyId,
       project.id,
@@ -2041,7 +2290,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
       return {
         ok: false as const,
         status: 400 as const,
-        error: signOffCheck.reason || 'Three distinct human governance approvals are required.',
+        error: signOffCheck.reason || 'QA review sign-off is required before completing a course.',
       };
     }
 
@@ -3165,15 +3414,17 @@ export function attachTenantRoutes(
           .filter(
             m =>
               m.membershipStatus === 'active' &&
-              (m.role === 'reviewer' || m.role === 'company_admin') &&
-              (m.governanceRoles?.length || 0) > 0
+              (m.role === 'reviewer' || m.role === 'company_admin' || m.role === 'author')
           )
           .map(m => ({
             userId: m.userId,
             fullName: m.profile?.fullName || m.profile?.email || m.userId,
             email: m.profile?.email || '',
             role: m.role,
-            governanceRoles: m.governanceRoles || [],
+            governanceRoles:
+              m.governanceRoles && m.governanceRoles.length > 0
+                ? m.governanceRoles
+                : [...VALID_GOVERNANCE_ROLES],
           }));
 
         return res.json({
@@ -3196,7 +3447,7 @@ export function attachTenantRoutes(
   router.post(
     '/v2/courses/:courseId/governance/approve',
     requireTenantAuth,
-    requireCompanyRole(['company_admin', 'reviewer']),
+    requireCompanyRole(['company_admin', 'author', 'reviewer']),
     async (req: AuthenticatedRequest, res: express.Response) => {
       try {
         if (!service.submitCourseGovernanceDecision) {
@@ -3213,14 +3464,62 @@ export function attachTenantRoutes(
             error: 'Forbidden: reviewer identity is derived from your verified session and cannot be forged.',
           });
         }
+        const decision = body.decision === 'rejected' ? 'rejected' : 'approved';
+        const rawRole = String(body.governanceRole || body.roleKey || '').trim().toLowerCase();
+
+        if (rawRole === 'all') {
+          let lastCourse: any = null;
+          let lastApproval: any = null;
+          let lastApprovals: any[] = [];
+          for (const govRole of VALID_GOVERNANCE_ROLES) {
+            const result = await service.submitCourseGovernanceDecision({
+              companyId: req.tenantAuth!.companyId,
+              courseIdParam: req.params.courseId,
+              actorUserId: req.tenantAuth!.userId,
+              actorName: req.tenantAuth!.fullName || req.tenantAuth!.email,
+              actorRole: req.tenantAuth!.role,
+              actorGovernanceRoles: req.tenantAuth!.governanceRoles,
+              governanceRole: govRole,
+              decision,
+              notes: typeof body.notes === 'string' ? body.notes : undefined,
+            });
+            if (result.ok === false) {
+              // If another reviewer already approved one of the slots and we are approving all remaining, keep going
+              if (result.status === 409 && decision === 'approved' && /already approved/i.test(result.error)) {
+                continue;
+              }
+              return res.status(result.status).json({ success: false, error: result.error });
+            }
+            lastCourse = result.course;
+            lastApproval = result.approval;
+            lastApprovals = result.approvals;
+          }
+          if (!lastCourse && service.getCourseGovernance) {
+            const govState = await service.getCourseGovernance(
+              req.tenantAuth!.companyId,
+              req.params.courseId
+            );
+            const existingCourse = service.getCourse
+              ? await service.getCourse(req.tenantAuth!.companyId, req.params.courseId)
+              : null;
+            lastCourse = existingCourse;
+            lastApprovals = govState.approvals;
+          }
+          return res.status(200).json({
+            success: true,
+            course: lastCourse,
+            approval: lastApproval,
+            approvals: lastApprovals,
+          });
+        }
+
         const normalizedGovRole = normalizeGovernanceRole(body.governanceRole || body.roleKey);
         if (!normalizedGovRole) {
           return res.status(400).json({
             success: false,
-            error: `Invalid governanceRole. Must be one of: ${VALID_GOVERNANCE_ROLES.join(', ')}.`,
+            error: `Invalid governanceRole. Must be one of: ${VALID_GOVERNANCE_ROLES.join(', ')}, or "all".`,
           });
         }
-        const decision = body.decision === 'rejected' ? 'rejected' : 'approved';
         const result = await service.submitCourseGovernanceDecision({
           companyId: req.tenantAuth!.companyId,
           courseIdParam: req.params.courseId,
@@ -3253,7 +3552,7 @@ export function attachTenantRoutes(
   router.post(
     '/v2/courses/:courseId/governance/revoke',
     requireTenantAuth,
-    requireCompanyRole(['company_admin', 'reviewer']),
+    requireCompanyRole(['company_admin', 'author', 'reviewer']),
     async (req: AuthenticatedRequest, res: express.Response) => {
       try {
         if (!service.revokeCourseGovernanceDecision) {
@@ -3293,7 +3592,7 @@ export function attachTenantRoutes(
   router.post(
     '/v2/courses/:courseId/complete',
     requireTenantAuth,
-    requireCompanyRole(['company_admin', 'reviewer']),
+    requireCompanyRole(['company_admin', 'author', 'reviewer']),
     async (req: AuthenticatedRequest, res: express.Response) => {
       try {
         if (!service.completeCourseRelease) {

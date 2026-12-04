@@ -153,10 +153,10 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
 
   const getStage7BlockReason = (): string => {
     if (!qa) {
-      return 'Step 1 of 2: Click "Run Quality Assurance" in Stage 6, then complete 3-person governance sign-off to unlock Stage 7.';
+      return 'Click "Run Quality Assurance" in Stage 6 and clear any blocking errors to unlock Stage 7 Publish.';
     }
     if (isQaStale) {
-      return 'Course content changed since the last QA evaluation. Click "Re-run Quality Assurance" in Stage 6 before publishing.';
+      return 'Course content changed since the last QA evaluation — click "Refresh QA, Approve & Continue to Stage 7 Publish" (or "Re-run Quality Assurance") below to continue.';
     }
     if (qa.blockingErrors && qa.blockingErrors.length > 0) {
       return `${qa.blockingErrors.length} blocking error(s) in Stage 6 must be resolved before publishing.`;
@@ -774,9 +774,15 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
               selectedModel={selectedModel}
               onUpdateProject={onUpdateProject}
               onSyncServerProject={onSyncServerProject}
+              onFlushSaveNow={onFlushSaveNow}
               onOpenTeamSettings={onOpenTeamSettings}
               onJumpToStage={handleJumpFromQA}
-              onProceedToPublish={() => setSectionFocusContext(null)}
+              onProceedToPublish={(alreadySyncedStage7?: boolean) => {
+                setSectionFocusContext(null);
+                if (!alreadySyncedStage7) {
+                  onUpdateProject(prev => ({ ...prev, currentStage: 7 }));
+                }
+              }}
             />
           )}
           {effectiveStage === 7 && (

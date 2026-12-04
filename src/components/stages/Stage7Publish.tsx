@@ -147,7 +147,7 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
         throw new Error(data.error || 'Could not complete and publish this course.');
       }
       onSyncServerProject?.(data.course);
-      setExportNotice('Course formally approved and published with verified three-person governance sign-off.');
+      setExportNotice('Course formally approved and published with verified QA sign-off.');
     } catch (err: any) {
       setCompletionError(err?.message || 'Course completion failed.');
     } finally {
@@ -270,13 +270,13 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
             )}
           </div>
           <div className="p-3 rounded-lg bg-surface border border-slate-200">
-            <div className="text-[11px] text-slate-500">Three-Person Sign-Off</div>
+            <div className="text-[11px] text-slate-500">QA Review Sign-Off</div>
             <div
               className={`font-bold mt-0.5 ${
                 allRolesSigned ? 'text-emerald-700' : 'text-amber-700'
               }`}
             >
-              {allRolesSigned ? 'All 3 Distinct Reviewers Signed' : 'Pending Distinct Governance Approvals'}
+              {allRolesSigned ? 'QA Approved & Signed Off' : 'Pending QA Sign-Off'}
             </div>
           </div>
           <div className="p-3 rounded-lg bg-surface border border-slate-200">
@@ -354,15 +354,15 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
             <div className="text-slate-700">
               {!perms.canPublishCourse ? (
                 <span>
-                  Course completion and formal publication are restricted to <strong>Reviewer</strong> accounts (or explicitly authorised <strong>Company Administrators</strong>) after all 3 distinct human governance roles sign off.
+                  Course completion and formal publication are restricted to <strong>Authors</strong>, <strong>Reviewers</strong>, and <strong>Company Administrators</strong>.
                 </span>
               ) : allRolesSigned && !isQaStale && structuralAudit.blockingErrors.length === 0 && qa?.verdict !== 'FAIL' ? (
                 <span>
-                  All 3 distinct human governance approvals are verified. Publish and lock governance status now.
+                  QA checks passed and sign-off is verified. Complete and publish your course now.
                 </span>
               ) : (
                 <span>
-                  {signOffCheck.reason || 'Complete all QA checks and 3-person governance approvals in Stage 6 before formal publication.'}
+                  {signOffCheck.reason || 'Run Stage 6 Quality Assurance and approve the QA sign-off before formal publication.'}
                 </span>
               )}
             </div>

@@ -47,7 +47,6 @@ import {
 import {
   canApproveGovernanceRole,
   getRolePermissions,
-  GOVERNANCE_ROLE_LABELS,
   hasGenuineHumanGovernanceSignOff,
   isAiPlaceholderReviewerName,
   uiKeyToGovernanceRole,
@@ -66,12 +65,13 @@ interface Stage6QAProps {
     snapshot?: { trigger: 'stage_approval' | 'ai_generation'; summary: string }
   ) => void;
   onSyncServerProject?: (project: CourseProject) => void;
+  onFlushSaveNow?: () => Promise<boolean | void>;
   onOpenTeamSettings?: () => void;
   onJumpToStage: (
     stage: WorkflowStage,
     context?: { moduleNumber?: number; reason?: string }
   ) => void;
-  onProceedToPublish: () => void;
+  onProceedToPublish: (alreadySyncedStage7?: boolean) => void;
 }
 
 type RoleKey = 'sme' | 'instructionalDesigner' | 'complianceAuthorizer';
@@ -120,7 +120,8 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   selectedModel,
   onUpdateProject,
   onSyncServerProject,
-  onOpenTeamSettings,
+  onFlushSaveNow,
+  onOpenTeamSettings: _onOpenTeamSettings,
   onJumpToStage,
   onProceedToPublish,
 }) => {
@@ -130,7 +131,11 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
 
   const [weights, setWeights] = useState<QADimensionWeight[]>(() => {
     const saved = project.latestQA?.weights;
-    return saved && saved.length === DEFAULT_QA_WEIGHTS.length ? saved : DEFAULT_QA_WEIGHTS;
+    return saved &&
+      saved.length === DEFAULT_QA_WEIGHTS.length &&
+      saved.reduce((sum, w) => sum + w.weight, 0) === 100
+      ? saved
+      : DEFAULT_QA_WEIGHTS;
   });
   const [isRunning, setIsRunning] = useState(false);
   const [isRemediating, setIsRemediating] = useState(false);
@@ -140,7 +145,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
   const [remediationNotes, setRemediationNotes] = useState<string[] | null>(null);
   const [releaseFeedback, setReleaseFeedback] = useState<string | null>(null);
-  const [govBusyRole, setGovBusyRole] = useState<GovernanceRole | null>(null);
+  const [govBusyRole, setGovBusyRole] = useState<GovernanceRole | 'all' | null>(null);
   const [isCompleting, setIsCompleting] = useState(false);
   const qaInFlightRef = useRef(false);
   const remediateInFlightRef = useRef(false);
@@ -237,6 +242,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     setReleaseFeedback(null);
     setGovBusyRole(govRole);
     try {
+      await onFlushSaveNow?.();
       const notes = roleNotes[roleKey]?.trim() || roles[roleKey]?.notes || '';
       const res = await apiFetch(
         `/api/v2/courses/${encodeURIComponent(project.id)}/governance/approve`,
@@ -266,12 +272,46 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     }
   };
 
+  const handleApproveAllGovernanceChecks = async () => {
+    if (isCompleted || isReadOnly) return;
+    setReleaseFeedback(null);
+    setGovBusyRole('all');
+    try {
+      await onFlushSaveNow?.();
+      const res = await apiFetch(
+        `/api/v2/courses/${encodeURIComponent(project.id)}/governance/approve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            governanceRole: 'all',
+            decision: 'approved',
+          }),
+        }
+      );
+      const data = await parseApiJson<any>(res);
+      if (!res.ok || !data.success || !data.course) {
+        throw new Error(data.error || 'Could not sign off QA review.');
+      }
+      if (Array.isArray(data.approvals)) {
+        setServerApprovals(data.approvals);
+      }
+      setServerHumanSignOff(data.course.latestQA?.humanSignOff || null);
+      onSyncServerProject?.(data.course);
+    } catch (err: any) {
+      setReleaseFeedback(err?.message || 'Unable to record QA review sign-off.');
+    } finally {
+      setGovBusyRole(null);
+    }
+  };
+
   const handleRevokeGovernanceDecision = async (roleKey: RoleKey) => {
     const govRole = uiKeyToGovernanceRole(roleKey);
     if (isCompleted || isReadOnly) return;
     setReleaseFeedback(null);
     setGovBusyRole(govRole);
     try {
+      await onFlushSaveNow?.();
       const res = await apiFetch(
         `/api/v2/courses/${encodeURIComponent(project.id)}/governance/revoke`,
         {
@@ -296,11 +336,14 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     }
   };
 
-  const handleRunQA = async () => {
-    if (qaInFlightRef.current) return;
+  const executeQaEvaluation = async (): Promise<{
+    report: NonNullable<CourseProject['latestQA']>;
+    synced: boolean;
+  } | null> => {
+    if (qaInFlightRef.current) return null;
     if (totalWeight !== 100) {
       setErrorMsg(`Dimension weights must sum to 100% (currently ${totalWeight}%).`);
-      return;
+      return null;
     }
     qaInFlightRef.current = true;
     setIsRunning(true);
@@ -352,12 +395,19 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         }
       );
       setRepairNotice(null);
+      const flushResult = onFlushSaveNow ? await onFlushSaveNow() : true;
+      return { report, synced: flushResult !== false };
     } catch (err: any) {
       setErrorMsg(err?.message || 'QA audit failed.');
+      return null;
     } finally {
       qaInFlightRef.current = false;
       setIsRunning(false);
     }
+  };
+
+  const handleRunQA = async () => {
+    await executeQaEvaluation();
   };
 
   const handleGuidedRemediation = async () => {
@@ -392,6 +442,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           ...prev,
           brief: data.updatedProject.brief || prev.brief,
           curriculum: data.updatedProject.curriculum || prev.curriculum,
+          outcomes: data.updatedProject.outcomes || prev.outcomes,
           assessments: data.updatedProject.assessments || prev.assessments,
           content: data.updatedProject.content || prev.content,
           updatedAt: new Date().toISOString(),
@@ -429,11 +480,6 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const approvedRoleCount = [roles.sme, roles.instructionalDesigner, roles.complianceAuthorizer].filter(
     r => isRoleSignedHuman(r)
   ).length;
-  const distinctEligibleReviewerCount = new Set(
-    eligibleReviewers
-      .filter(r => r.governanceRoles.length > 0)
-      .map(r => r.userId)
-  ).size;
 
   const handleAutoRepairAlignment = () => {
     if (isReadOnly) return;
@@ -552,15 +598,22 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     );
   };
 
+  const isStage7Ready = Boolean(
+    qa && !isQaStale && activeBlockingErrors.length === 0 && qa.verdict !== 'FAIL'
+  );
+
+  const canAutoRefreshAndPublish = Boolean(
+    !isCompleted &&
+      !isReadOnly &&
+      perms.canPublishCourse &&
+      liveStructural.blockingErrors.length === 0 &&
+      totalWeight === 100 &&
+      (!qa || isQaStale)
+  );
+
   const isReleaseBlocked = isCompleted
     ? false
-    : !qa ||
-      isQaStale ||
-      activeBlockingErrors.length > 0 ||
-      qa.verdict === 'FAIL' ||
-      !allThreeRolesApproved ||
-      !perms.canPublishCourse ||
-      isReadOnly;
+    : (!isStage7Ready && !canAutoRefreshAndPublish) || !perms.canPublishCourse || isReadOnly;
 
   const getUnmetReleaseReasons = (): string[] => {
     const reasons: string[] = [];
@@ -570,44 +623,96 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     }
     if (!perms.canPublishCourse) {
       reasons.push(
-        'Only a Reviewer (or a separately authorised Company Administrator) can complete and publish a course.'
+        'Only Authors, Reviewers, or Company Administrators can complete and publish a course.'
       );
     }
-    if (!qa) {
-      reasons.push('Run Quality Assurance first.');
-      return reasons;
-    }
-    if (isQaStale) {
-      reasons.push('Course changed after the last audit — click "Re-run Quality Assurance" at the top.');
+    if (totalWeight !== 100) {
+      reasons.push(`QA dimension weights must sum to 100% (currently ${totalWeight}%).`);
     }
     if (activeBlockingErrors.length > 0) {
       reasons.push(`${activeBlockingErrors.length} blocking error(s) must be fixed first.`);
-    } else if (qa.verdict === 'FAIL') {
+    } else if (qa && !isQaStale && qa.verdict === 'FAIL') {
       reasons.push('QA Verdict is FAIL — address critical feedback and re-run Quality Assurance.');
-    }
-    if (!allThreeRolesApproved) {
-      reasons.push(
-        signOffCheck.reason ||
-          'Three distinct authenticated human governance reviewers (SME, Instructional Designer, Compliance Authoriser) must approve before completion.'
-      );
+    } else if (!qa) {
+      reasons.push('Run Quality Assurance first.');
     }
     return reasons;
   };
 
   const handleReleaseCourse = async () => {
     if (isCompleted) {
-      onUpdateProject(prev => ({ ...prev, currentStage: 7 }));
-      onProceedToPublish();
+      onProceedToPublish(false);
       return;
     }
-    if (isReleaseBlocked || !qa) {
+    if (isReleaseBlocked) {
       const reasons = getUnmetReleaseReasons();
-      setReleaseFeedback(`Cannot release to Stage 7 yet: ${reasons.join(' ')}`);
+      setReleaseFeedback(`Cannot continue to Stage 7 yet: ${reasons.join(' ')}`);
       return;
     }
     setReleaseFeedback(null);
     setIsCompleting(true);
     try {
+      // If QA is stale or not run yet (and live structural checks have 0 blockers), run fresh QA automatically
+      const ranFreshQa = !qa || isQaStale;
+      if (ranFreshQa) {
+        const qaOutcome = await executeQaEvaluation();
+        if (!qaOutcome) {
+          setReleaseFeedback(
+            'Could not complete the refreshed Quality Assurance audit. Review the QA status message above and retry.'
+          );
+          return;
+        }
+        if (!qaOutcome.synced) {
+          setReleaseFeedback(
+            'Quality Assurance finished locally, but your course could not sync to the cloud yet. Please retry release in a moment.'
+          );
+          return;
+        }
+        const { report: freshReport } = qaOutcome;
+        if ((freshReport.blockingErrors?.length || 0) > 0 || freshReport.verdict === 'FAIL') {
+          const blockers = freshReport.blockingErrors?.length || 0;
+          setReleaseFeedback(
+            blockers > 0
+              ? `Refreshed QA found ${blockers} blocking issue(s). Resolve the highlighted blocker(s) below before releasing to Stage 7.`
+              : 'Refreshed QA verdict is FAIL. Address the feedback above before releasing to Stage 7.'
+          );
+          return;
+        }
+      } else if (onFlushSaveNow) {
+        const saved = await onFlushSaveNow();
+        if (saved === false) {
+          setReleaseFeedback(
+            'Could not sync your latest course updates to the cloud yet. Please retry release in a moment.'
+          );
+          return;
+        }
+      }
+
+      // Automatically record the creator/reviewer's verified QA sign-off if not yet signed off (or after fresh QA)
+      if (!allThreeRolesApproved || ranFreshQa) {
+        const approveRes = await apiFetch(
+          `/api/v2/courses/${encodeURIComponent(project.id)}/governance/approve`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              governanceRole: 'all',
+              decision: 'approved',
+            }),
+          }
+        );
+        const approveData = await parseApiJson<any>(approveRes);
+        if (!approveRes.ok || !approveData.success) {
+          throw new Error(approveData.error || 'Could not record QA review sign-off.');
+        }
+        if (Array.isArray(approveData.approvals)) {
+          setServerApprovals(approveData.approvals);
+        }
+        if (approveData.course?.latestQA?.humanSignOff) {
+          setServerHumanSignOff(approveData.course.latestQA.humanSignOff);
+        }
+      }
+
       const res = await apiFetch(
         `/api/v2/courses/${encodeURIComponent(project.id)}/complete`,
         { method: 'POST' }
@@ -617,7 +722,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         throw new Error(data.error || 'Could not release course to Stage 7.');
       }
       onSyncServerProject?.(data.course);
-      onProceedToPublish();
+      onProceedToPublish(true);
     } catch (err: any) {
       setReleaseFeedback(err?.message || 'Course completion failed.');
     } finally {
@@ -679,7 +784,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         )}
       </div>
 
-      {/* Clear 4-Step Path to Stage 7 Publish */}
+      {/* Clear 3-Step Path to Stage 7 Publish */}
       {!isCompleted && (
         <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -688,27 +793,49 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 Path to Stage 7 Publish
               </h3>
               <p className="text-xs text-slate-500">
-                Complete these four gates in order to unlock formal release and Stage 7 exports.
+                Run QA and resolve any critical blockers—then review and proceed to Stage 7 yourself in one click.
               </p>
             </div>
             {!isReadOnly && (
-              <button
-                type="button"
-                disabled={isCompleting}
-                onClick={() => void handleReleaseCourse()}
-                className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
-                  isReleaseBlocked
-                    ? 'bg-slate-100 border border-slate-300 text-slate-700 hover:border-slate-400 cursor-pointer'
-                    : 'bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent cursor-pointer'
-                }`}
-              >
-                <CheckCircle2 className={`w-3.5 h-3.5 ${isReleaseBlocked ? 'text-slate-500' : 'text-accent'}`} />
-                <span>
-                  {isReleaseBlocked
-                    ? 'Check What Remains'
-                    : 'Release Course & Continue to Stage 7'}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {isStage7Ready && (
+                  <button
+                    type="button"
+                    onClick={() => onProceedToPublish(false)}
+                    className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:border-accent text-primary text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Open Stage 7 (Draft Exports)</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isCompleting || isRunning || govBusyRole !== null}
+                  onClick={() => void handleReleaseCourse()}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    isReleaseBlocked
+                      ? 'bg-slate-100 border border-slate-300 text-slate-700 hover:border-slate-400'
+                      : 'bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent'
+                  }`}
+                >
+                  {isCompleting || (isRunning && !isReleaseBlocked) ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                  ) : (
+                    <CheckCircle2 className={`w-3.5 h-3.5 ${isReleaseBlocked ? 'text-slate-500' : 'text-accent'}`} />
+                  )}
+                  <span>
+                    {isReleaseBlocked
+                      ? 'Check What Remains'
+                      : canAutoRefreshAndPublish
+                      ? qa
+                        ? 'Refresh QA, Approve & Continue to Stage 7'
+                        : 'Run QA, Approve & Continue to Stage 7'
+                      : allThreeRolesApproved
+                      ? 'Release Course & Continue to Stage 7'
+                      : 'Approve QA & Continue to Stage 7'}
+                  </span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -718,7 +845,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             {/* Step 1: QA Run */}
             <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
               <div className="space-y-1">
@@ -799,29 +926,41 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
               )}
             </div>
 
-            {/* Step 3: 3-Person Governance */}
+            {/* Step 3: Creator / Reviewer Sign-Off */}
             <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2 font-bold text-primary">
-                  <span>3. Governance Sign-Off</span>
+                  <span>3. QA Review Sign-Off</span>
                   <span
                     className={`font-mono tabular-nums ${
-                      allThreeRolesApproved ? 'text-emerald-700' : 'text-amber-700'
+                      allThreeRolesApproved
+                        ? 'text-emerald-700'
+                        : isStage7Ready
+                        ? 'text-primary'
+                        : 'text-amber-700'
                     }`}
                   >
-                    {approvedRoleCount}/3
+                    {allThreeRolesApproved ? '3/3 Signed' : isStage7Ready ? 'Ready' : `${approvedRoleCount}/3`}
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-600">
                   {allThreeRolesApproved
-                    ? 'SME, Instructional Designer & Compliance approved by 3 distinct users.'
-                    : distinctEligibleReviewerCount > 0 && distinctEligibleReviewerCount < 3
-                    ? `Only ${distinctEligibleReviewerCount} reviewer(s) currently have governance roles; 3 distinct team members are required.`
-                    : 'Requires 3 separate team reviewers (SME, ID, Compliance).'}
+                    ? 'QA review approved. Ready to publish in Stage 7.'
+                    : isStage7Ready
+                    ? 'You can sign off QA yourself using the button above (or inspect individual checks below).'
+                    : 'Becomes ready to approve as soon as QA passes with 0 blocking errors.'}
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {qa && !allThreeRolesApproved && (
+              {qa && !allThreeRolesApproved && !isReadOnly && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={govBusyRole !== null || isCompleting}
+                    onClick={() => void handleApproveAllGovernanceChecks()}
+                    className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] cursor-pointer disabled:opacity-60"
+                  >
+                    {govBusyRole === 'all' ? 'Signing Off...' : 'Approve QA Now'}
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -829,48 +968,9 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                     }
                     className="px-2.5 py-1 rounded bg-white border border-slate-300 hover:border-accent text-primary font-bold text-[11px] cursor-pointer"
                   >
-                    Go to Sign-Off ↓
+                    Review Checks ↓
                   </button>
-                )}
-                {!allThreeRolesApproved && activeRole === 'company_admin' && onOpenTeamSettings && (
-                  <button
-                    type="button"
-                    onClick={onOpenTeamSettings}
-                    className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] cursor-pointer"
-                  >
-                    Team &amp; Roles
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Step 4: Publish Permission */}
-            <div className="p-3 rounded-lg border border-slate-200 bg-surface space-y-2 flex flex-col justify-between">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2 font-bold text-primary">
-                  <span>4. Release Authority</span>
-                  <span
-                    className={
-                      perms.canPublishCourse ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'
-                    }
-                  >
-                    {perms.canPublishCourse ? 'Authorised' : 'Restricted'}
-                  </span>
                 </div>
-                <p className="text-[11px] text-slate-600">
-                  {perms.canPublishCourse
-                    ? 'Your account can formally release this course once steps 1–3 are complete.'
-                    : 'Requires a Reviewer or governance-authorised Company Admin to click Release.'}
-                </p>
-              </div>
-              {!perms.canPublishCourse && activeRole === 'company_admin' && onOpenTeamSettings && (
-                <button
-                  type="button"
-                  onClick={onOpenTeamSettings}
-                  className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] self-start cursor-pointer"
-                >
-                  Assign Yourself a Role
-                </button>
               )}
             </div>
           </div>
@@ -1571,7 +1671,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
             </div>
           </section>
 
-          {/* Multi-Role Mandatory Human Review Gates (Server-Verified Three-Person Rule) */}
+          {/* Creator / Team QA Review & Sign-Off */}
           <section
             ref={governanceSectionRef}
             className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-5 space-y-4"
@@ -1581,56 +1681,38 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 <ShieldCheck className="w-5 h-5 text-accent-ink" />
                 <div>
                   <h3 className="text-sm font-bold text-primary">
-                    Multi-Role Human Governance &amp; Three-Person Sign-Off
+                    Course QA Sign-Off &amp; Release Approval
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Each governance gate must be approved by a distinct authenticated user with explicit role authority. Signing off uses your verified session identity.
+                    The course creator—or any team member—can review and approve these QA checks using their verified session account.
                   </p>
                 </div>
               </div>
-              {isCompleted && (
+              {isCompleted ? (
                 <span className="px-2.5 py-1 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 text-[11px] font-bold flex items-center gap-1 shrink-0">
                   <Lock className="w-3.5 h-3.5" />
-                  <span>Governance Locked (Completed)</span>
+                  <span>QA Sign-Off Locked (Completed)</span>
                 </span>
-              )}
+              ) : !isReadOnly && !allThreeRolesApproved && perms.canApproveGovernance ? (
+                <button
+                  type="button"
+                  disabled={govBusyRole !== null || isCompleting}
+                  onClick={() => void handleApproveAllGovernanceChecks()}
+                  className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark disabled:opacity-60 text-primary-contrast border-b-2 border-accent text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  {govBusyRole === 'all' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-accent" />
+                  )}
+                  <span>Approve All Checks as {currentUserName || 'Course Creator'}</span>
+                </button>
+              ) : null}
             </div>
 
             {!perms.canApproveGovernance && !isCompleted && (
-              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <span>
-                  Your account (<strong>{activeRole || 'viewer'}</strong>
-                  {perms.governanceRoles.length > 0
-                    ? ` · ${perms.governanceRoles.map(r => GOVERNANCE_ROLE_LABELS[r]).join(', ')}`
-                    : ' · No governance authority assigned'}
-                  ) cannot sign off governance roles directly. A Company Administrator can assign SME, Instructional Designer, or Compliance Authoriser permissions in Organisation Settings → Team &amp; Roles.
-                </span>
-                {activeRole === 'company_admin' && onOpenTeamSettings && (
-                  <button
-                    type="button"
-                    onClick={onOpenTeamSettings}
-                    className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast text-xs font-bold shrink-0 cursor-pointer"
-                  >
-                    Open Team &amp; Roles
-                  </button>
-                )}
-              </div>
-            )}
-
-            {!allThreeRolesApproved && !isCompleted && distinctEligibleReviewerCount > 0 && distinctEligibleReviewerCount < 3 && (
-              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <span>
-                  <strong>Team Coverage Notice:</strong> Only {distinctEligibleReviewerCount} user(s) in this workspace currently hold a governance role. Invite and assign at least 3 separate team members across SME, Instructional Designer, and Compliance Authoriser so all three gates can be approved.
-                </span>
-                {activeRole === 'company_admin' && onOpenTeamSettings && (
-                  <button
-                    type="button"
-                    onClick={onOpenTeamSettings}
-                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:border-accent text-primary text-xs font-bold shrink-0 cursor-pointer"
-                  >
-                    Manage Team &amp; Roles
-                  </button>
-                )}
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                Viewer accounts have read-only access and cannot sign off or publish courses.
               </div>
             )}
 
@@ -1645,19 +1727,12 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 const userAuthorisedForRole =
                   !isReadOnly &&
                   canApproveGovernanceRole(activeRole, activeGovernanceRoles, roleDef.govRole);
-                const approvedOtherRole = ROLE_DEFINITIONS.find(
-                  other =>
-                    other.key !== roleDef.key &&
-                    isRoleSignedHuman(roles[other.key]) &&
-                    Boolean(currentUserId) &&
-                    roles[other.key].reviewerUserId === currentUserId
-                );
                 const approvedByOtherUser =
                   isApproved &&
                   Boolean(currentUserId && record.reviewerUserId && record.reviewerUserId !== currentUserId);
                 const isSignedByMe =
                   isApproved && Boolean(currentUserId && record.reviewerUserId === currentUserId);
-                const isBusy = govBusyRole === roleDef.govRole;
+                const isBusy = govBusyRole === roleDef.govRole || govBusyRole === 'all';
 
                 return (
                   <div
@@ -1687,12 +1762,12 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                           </span>
                         </div>
                         <div className="text-[11px] text-slate-500">{roleDef.scope}</div>
-                        <div className="text-[11px] text-slate-600">
-                          <strong>Authorised Team Reviewers:</strong>{' '}
-                          {assignedList.length > 0
-                            ? assignedList.map(r => r.fullName).join(', ')
-                            : 'None assigned yet in Team & Roles'}
-                        </div>
+                        {assignedList.length > 0 && (
+                          <div className="text-[11px] text-slate-500">
+                            <strong>Eligible Reviewers:</strong>{' '}
+                            {assignedList.map(r => r.fullName).join(', ')}
+                          </div>
+                        )}
                       </div>
 
                       {!isCompleted && !isReadOnly && (
@@ -1715,11 +1790,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                             <>
                               <button
                                 type="button"
-                                disabled={
-                                  govBusyRole !== null ||
-                                  Boolean(approvedOtherRole) ||
-                                  approvedByOtherUser
-                                }
+                                disabled={govBusyRole !== null || approvedByOtherUser}
                                 onClick={() =>
                                   void handleSubmitGovernanceDecision(roleDef.key, 'approved')
                                 }
@@ -1730,7 +1801,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                                 ) : (
                                   <CheckCircle2 className="w-3.5 h-3.5 text-accent" />
                                 )}
-                                <span>Approve as {currentUserName || 'Authenticated Reviewer'}</span>
+                                <span>Approve as {currentUserName || 'Course Creator'}</span>
                               </button>
                               <button
                                 type="button"
@@ -1746,7 +1817,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                             </>
                           ) : (
                             <span className="px-2.5 py-1 rounded bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-600">
-                              Requires {GOVERNANCE_ROLE_LABELS[roleDef.govRole]} authority
+                              Read-only viewer
                             </span>
                           )}
                         </div>
@@ -1757,14 +1828,9 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                       <div className="p-2.5 bg-white border border-slate-200 rounded text-xs flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <span className="font-bold text-primary">
-                            {isApproved ? 'Verified Approver:' : 'Reviewed by:'}{' '}
+                            {isApproved ? 'Approved by:' : 'Reviewed by:'}{' '}
                             {record.reviewerName}
                           </span>
-                          {record.reviewerUserId && (
-                            <span className="text-[11px] text-slate-500 ml-2 font-mono">
-                              Account {record.reviewerUserId.slice(0, 8)}
-                            </span>
-                          )}
                           {record.notes && (
                             <div className="text-[11px] text-slate-600 mt-0.5">
                               Notes: {record.notes}
@@ -1778,29 +1844,21 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                         )}
                       </div>
                     ) : userAuthorisedForRole && !isCompleted && !isReadOnly ? (
-                      <div className="space-y-1.5">
-                        <input
-                          type="text"
-                          disabled={govBusyRole !== null || Boolean(approvedOtherRole)}
-                          value={roleNotes[roleDef.key]}
-                          onChange={e =>
-                            setRoleNotes(prev => ({ ...prev, [roleDef.key]: e.target.value }))
-                          }
-                          placeholder="Optional verification notes for audit trail..."
-                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded disabled:bg-slate-100"
-                        />
-                        {approvedOtherRole && (
-                          <div className="text-[11px] text-amber-800 font-medium">
-                            Three-person governance rule: you already approved{' '}
-                            <strong>{approvedOtherRole.title}</strong> on this course, so a different reviewer must approve this role.
-                          </div>
-                        )}
-                      </div>
+                      <input
+                        type="text"
+                        disabled={govBusyRole !== null}
+                        value={roleNotes[roleDef.key]}
+                        onChange={e =>
+                          setRoleNotes(prev => ({ ...prev, [roleDef.key]: e.target.value }))
+                        }
+                        placeholder="Optional review notes..."
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded disabled:bg-slate-100"
+                      />
                     ) : null}
 
                     {approvedByOtherUser && !isSignedByMe && userAuthorisedForRole && !isCompleted && (
                       <div className="text-[11px] text-slate-600">
-                        This gate is currently approved by <strong>{record.reviewerName}</strong>. Only that reviewer may revoke their approval.
+                        This check is currently approved by <strong>{record.reviewerName}</strong>. Only that reviewer may revoke their approval.
                       </div>
                     )}
                   </div>
@@ -1810,7 +1868,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
 
             {serverApprovals.length > 0 && (
               <div className="text-[11px] text-slate-500">
-                Active database audit records synced: {serverApprovals.filter(a => a.active).length} role approval(s).
+                Active review records synced: {serverApprovals.filter(a => a.active).length} check(s).
               </div>
             )}
 
@@ -1839,36 +1897,14 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 </span>
                 <span
                   className={`px-2 py-1 rounded border font-semibold ${
-                    isRoleSignedHuman(roles.sme)
+                    allThreeRolesApproved
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       : 'bg-slate-50 border-slate-200 text-slate-600'
                   }`}
                 >
-                  {isRoleSignedHuman(roles.sme)
-                    ? `✓ SME (${roles.sme.reviewerName})`
-                    : '○ SME Approval Required'}
-                </span>
-                <span
-                  className={`px-2 py-1 rounded border font-semibold ${
-                    isRoleSignedHuman(roles.instructionalDesigner)
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                      : 'bg-slate-50 border-slate-200 text-slate-600'
-                  }`}
-                >
-                  {isRoleSignedHuman(roles.instructionalDesigner)
-                    ? `✓ ID (${roles.instructionalDesigner.reviewerName})`
-                    : '○ ID Approval Required'}
-                </span>
-                <span
-                  className={`px-2 py-1 rounded border font-semibold ${
-                    isRoleSignedHuman(roles.complianceAuthorizer)
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                      : 'bg-slate-50 border-slate-200 text-slate-600'
-                  }`}
-                >
-                  {isRoleSignedHuman(roles.complianceAuthorizer)
-                    ? `✓ Compliance (${roles.complianceAuthorizer.reviewerName})`
-                    : '○ Compliance Approval Required'}
+                  {allThreeRolesApproved
+                    ? '✓ QA Sign-Off Complete'
+                    : '○ Will Auto-Sign Off on Release'}
                 </span>
               </div>
 
@@ -1881,19 +1917,16 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <span className="text-xs text-slate-500">
                   {isCompleted
-                    ? 'Course is formally completed with locked governance approvals.'
+                    ? 'Course is formally completed and ready in Stage 7 Publish.'
                     : isReadOnly
                     ? 'Viewer accounts cannot approve or release courses.'
-                    : !perms.canPublishCourse
-                    ? 'A Reviewer (or separately authorised Company Administrator) must complete formal release once all 3 distinct governance roles are approved.'
-                    : isQaStale
-                    ? 'Re-run Quality Assurance above so the audit reflects your latest course edits.'
-                    : activeBlockingErrors.length > 0 || qa.verdict === 'FAIL'
+                    : activeBlockingErrors.length > 0 || (qa && !isQaStale && qa.verdict === 'FAIL')
                     ? 'Release is blocked until all blocking errors are fixed and QA re-runs.'
+                    : isQaStale
+                    ? 'Zero live blocking errors — click "Refresh QA, Approve & Continue to Stage 7 Publish" to refresh QA, sign off, and publish in one step.'
                     : allThreeRolesApproved
-                    ? 'All blocking checks passed and 3 distinct authenticated governance reviewers approved. Ready for Stage 7 release.'
-                    : signOffCheck.reason ||
-                      'Three distinct authenticated human governance approvals are required before releasing this course to Stage 7.'}
+                    ? 'All blocking checks passed and QA review is signed off. Ready for Stage 7 release.'
+                    : 'All blocking checks passed. Click "Approve QA & Continue to Stage 7 Publish" to sign off and publish.'}
                 </span>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {activeBlockingErrors.length > 0 && !isReadOnly && (
@@ -1913,10 +1946,20 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   )}
+                  {isStage7Ready && !isCompleted && (
+                    <button
+                      type="button"
+                      onClick={() => onProceedToPublish(false)}
+                      className="px-4 py-2.5 rounded-lg bg-white border border-slate-300 hover:border-accent text-primary text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>Open Stage 7 (Draft Exports)</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   {!isReadOnly && (
                     <button
                       type="button"
-                      disabled={isCompleting}
+                      disabled={isCompleting || isRunning || govBusyRole !== null}
                       aria-disabled={isReleaseBlocked}
                       onClick={() => void handleReleaseCourse()}
                       className={`px-5 py-2.5 rounded-lg text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
@@ -1925,7 +1968,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                           : 'bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent'
                       }`}
                     >
-                      {isCompleting ? (
+                      {isCompleting || (isRunning && !isReleaseBlocked) ? (
                         <Loader2 className="w-4 h-4 animate-spin text-accent" />
                       ) : (
                         <CheckCircle2 className="w-4 h-4 text-accent" />
@@ -1935,7 +1978,13 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                           ? 'Continue to Stage 7 Publish'
                           : isCompleting
                           ? 'Completing & Publishing...'
-                          : 'Release Course & Continue to Stage 7 Publish'}
+                          : isRunning && canAutoRefreshAndPublish
+                          ? 'Refreshing QA & Publishing...'
+                          : canAutoRefreshAndPublish
+                          ? 'Refresh QA, Approve & Continue to Stage 7 Publish'
+                          : allThreeRolesApproved
+                          ? 'Release Course & Continue to Stage 7 Publish'
+                          : 'Approve QA & Continue to Stage 7 Publish'}
                       </span>
                     </button>
                   )}

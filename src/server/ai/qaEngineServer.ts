@@ -925,7 +925,96 @@ export async function remediateCourseQualityWithAI(params: {
   const changesSummary: string[] = [];
 
   // Deep clone project safely
-  let nextProject: CourseProject = JSON.parse(JSON.stringify(params.project));
+  const nextProject: CourseProject = JSON.parse(JSON.stringify(params.project));
+
+  // 0. Deterministically upgrade vague outcome verbs and auto-link unmapped outcomes/lessons
+  const vaguePhrases: Array<[RegExp, string]> = [
+    [/\bbe familiar with\b/gi, 'demonstrate'],
+    [/\bgain familiarity with\b/gi, 'apply'],
+    [/\bbecome familiar with\b/gi, 'apply'],
+    [/\bhave knowledge of\b/gi, 'identify'],
+    [/\bfamiliari[sz]e with\b/gi, 'apply'],
+    [/\bbe aware of\b/gi, 'identify'],
+    [/\bknow about\b/gi, 'identify'],
+    [/\blearn about\b/gi, 'apply'],
+    [/\bunderstand\b/gi, 'explain'],
+    [/\bappreciate\b/gi, 'evaluate'],
+    [/\bcomprehend\b/gi, 'interpret'],
+    [/\bgrasp\b/gi, 'analyse'],
+  ];
+  const allOutcomesList = [
+    ...(nextProject.outcomes?.courseOutcomes || []),
+    ...(nextProject.outcomes?.moduleOutcomes || []),
+  ];
+  let fixedOutcomeCount = 0;
+  for (const out of allOutcomesList) {
+    let stmt = String(out.statement || '');
+    let replacedVerb: string | null = null;
+    for (const [pattern, verb] of vaguePhrases) {
+      if (pattern.test(stmt)) {
+        stmt = stmt.replace(pattern, (matched, offset) => {
+          const isStart = offset === 0 || (matched[0] >= 'A' && matched[0] <= 'Z');
+          return isStart ? verb.charAt(0).toUpperCase() + verb.slice(1) : verb;
+        });
+        replacedVerb = verb.charAt(0).toUpperCase() + verb.slice(1);
+      }
+    }
+    if (replacedVerb) {
+      out.statement = stmt;
+      out.actionVerb = replacedVerb;
+      out.vagueWarning = undefined;
+      fixedOutcomeCount++;
+    }
+  }
+  if (fixedOutcomeCount > 0) {
+    changesSummary.push(
+      `Upgraded ${fixedOutcomeCount} vague learning outcome verb(s) to measurable Bloom action verbs.`
+    );
+  }
+
+  // Auto-link unmapped outcomes to lessons and assessments if any critical alignment gaps exist
+  const preAlign = computeFullAlignmentReport(nextProject);
+  if (preAlign.flags.some(f => f.severity === 'critical')) {
+    const cloIds = (nextProject.outcomes?.courseOutcomes || []).map(c => c.id);
+    const modOutMap = new Map<string, string[]>();
+    for (const mo of nextProject.outcomes?.moduleOutcomes || []) {
+      if (!mo.moduleId) continue;
+      modOutMap.set(mo.moduleId, [...(modOutMap.get(mo.moduleId) || []), mo.id]);
+    }
+    for (const pm of nextProject.curriculum?.modules || []) {
+      const ids = Array.from(new Set([...(modOutMap.get(pm.id) || []), ...cloIds]));
+      for (const pl of pm.lessons || []) {
+        pl.outcomeIds = Array.from(new Set([...(pl.outcomeIds || []), ...ids]));
+      }
+    }
+    for (const cm of nextProject.content?.modules || []) {
+      const ids = Array.from(new Set([...(modOutMap.get(cm.moduleId) || []), ...cloIds]));
+      for (const gl of cm.lessons || []) {
+        gl.outcomeIds = Array.from(new Set([...(gl.outcomeIds || []), ...ids]));
+      }
+    }
+    if ((nextProject.assessments?.items || []).length > 0) {
+      const assessItems = nextProject.assessments.items;
+      for (const out of allOutcomesList) {
+        const covered = assessItems.some(
+          it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id)
+        );
+        if (!covered) {
+          const targetIdx = out.moduleId
+            ? assessItems.findIndex(it => it.moduleId === out.moduleId)
+            : 0;
+          const idx = targetIdx >= 0 ? targetIdx : 0;
+          assessItems[idx].outcomeIds = Array.from(
+            new Set([...(assessItems[idx].outcomeIds || []), out.id])
+          );
+        }
+      }
+    }
+    const postAlign = computeFullAlignmentReport(nextProject);
+    nextProject.assessments.alignmentFlags = postAlign.flags;
+    nextProject.assessments.alignmentScorePercent = postAlign.scorePercent;
+    changesSummary.push('Linked unmapped learning outcomes across Stage 2 lessons, Stage 5 content, and Stage 4 assessments.');
+  }
 
   // 1. Deterministically reconcile Assessment Weightings (strict 100% total + domain split)
   const items = nextProject.assessments?.items || [];

@@ -13,6 +13,7 @@ import { CompanySettingsModal } from './components/CompanySettingsModal';
 import { LocalMigrationModal } from './components/LocalMigrationModal';
 
 import { getRolePermissions } from './utils/rbac';
+import { getBackgroundAssetSrc } from './utils/brandTheme';
 
 export default function App() {
   const {
@@ -28,6 +29,7 @@ export default function App() {
     isPasswordSetupMode,
     workspaceNotice,
     setWorkspaceNotice,
+    backgroundSettings,
     setActiveCompanyId,
     signOut,
   } = useTenant();
@@ -80,9 +82,32 @@ export default function App() {
   const activeTemplate = store.activeProject
     ? store.allTemplates.find(t => t.id === store.activeProject?.templateId)
     : undefined;
+  const backgroundSrc = getBackgroundAssetSrc(backgroundSettings.imageId);
+  const backgroundOpacity =
+    backgroundSettings.imageId === 'none'
+      ? 0
+      : Math.max(0, Math.min(40, backgroundSettings.opacity)) / 100;
 
   return (
-    <div className="min-h-screen bg-surface text-slate-900 flex flex-col">
+    <div className="relative min-h-screen bg-surface text-slate-900 flex flex-col">
+      {backgroundSrc && backgroundOpacity > 0 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden print:hidden"
+        >
+          <img
+            src={backgroundSrc}
+            alt=""
+            referrerPolicy="no-referrer"
+            onError={e => {
+              (e.currentTarget as HTMLImageElement).style.display = 'none';
+            }}
+            className="w-full h-full object-cover object-center transition-opacity duration-200"
+            style={{ opacity: backgroundOpacity }}
+          />
+        </div>
+      )}
+      <div className="relative z-10 flex-1 flex flex-col">
       <TopBar
         route={store.route}
         activeProject={store.activeProject}
@@ -391,6 +416,7 @@ export default function App() {
           onMigrationComplete={store.reloadCloudWorkspace}
         />
       )}
+      </div>
     </div>
   );
 }

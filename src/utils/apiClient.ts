@@ -265,9 +265,9 @@ export async function apiFetchWithAiBackup<T = any>(
 }
 
 export function compactSourcesForApi(sources: SourceDocument[] = []): SourceDocument[] {
-  return sources.slice(0, 6).map(s => ({
+  return sources.map((s, idx) => ({
     ...s,
-    extractedText: (s.extractedText || s.summary || '').slice(0, 2000),
+    extractedText: idx < 6 ? (s.extractedText || s.summary || '').slice(0, 2000) : '',
   }));
 }
 

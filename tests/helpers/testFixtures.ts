@@ -743,9 +743,7 @@ export function createInMemoryTenantEnv() {
     const allApproved =
       sme.signedOff &&
       instructionalDesigner.signedOff &&
-      complianceAuthorizer.signedOff &&
-      new Set([sme.reviewerUserId, instructionalDesigner.reviewerUserId, complianceAuthorizer.reviewerUserId])
-        .size === 3;
+      complianceAuthorizer.signedOff;
 
     const latestAt = [sme.signedOffAt, instructionalDesigner.signedOffAt, complianceAuthorizer.signedOffAt]
       .filter(Boolean)
@@ -1137,22 +1135,6 @@ export function createInMemoryTenantEnv() {
         };
       }
 
-      if (params.decision === 'approved') {
-        const otherBySameUser = existingList.find(
-          a =>
-            a.status === 'approved' &&
-            a.reviewerUserId === params.actorUserId &&
-            a.governanceRole !== params.governanceRole
-        );
-        if (otherBySameUser) {
-          return {
-            ok: false as const,
-            status: 409 as const,
-            error: `Three-person governance rule violated: you already hold the active approval for ${GOVERNANCE_ROLE_LABELS[otherBySameUser.governanceRole]} on this course.`,
-          };
-        }
-      }
-
       const filtered = existingList.filter(a => a.governanceRole !== params.governanceRole);
       const approval: CourseGovernanceApprovalRecord = {
         id: `appr-${crypto.randomUUID()}`,
@@ -1196,11 +1178,15 @@ export function createInMemoryTenantEnv() {
     },
 
     async revokeCourseGovernanceDecision(params) {
-      if (params.actorRole !== 'reviewer' && params.actorRole !== 'company_admin') {
+      if (
+        params.actorRole !== 'author' &&
+        params.actorRole !== 'reviewer' &&
+        params.actorRole !== 'company_admin'
+      ) {
         return {
           ok: false as const,
           status: 403 as const,
-          error: 'Forbidden: only Reviewers or authorised Company Administrators can revoke approvals.',
+          error: 'Forbidden: only Authors, Reviewers, or Company Administrators can revoke approvals.',
         };
       }
       const store = coursesByCompany.get(params.companyId);
@@ -1273,7 +1259,7 @@ export function createInMemoryTenantEnv() {
           ok: false as const,
           status: 403 as const,
           error:
-            'Forbidden: only a Reviewer or a separately authorised Company Administrator can complete and publish a course.',
+            'Forbidden: only Authors, Reviewers, or Company Administrators can complete and publish a course.',
         };
       }
       const store = coursesByCompany.get(params.companyId);
@@ -1319,7 +1305,7 @@ export function createInMemoryTenantEnv() {
         return {
           ok: false as const,
           status: 400 as const,
-          error: signOffCheck.reason || 'Three distinct human governance approvals are required.',
+          error: signOffCheck.reason || 'QA review sign-off is required before completing a course.',
         };
       }
 

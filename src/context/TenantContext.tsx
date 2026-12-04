@@ -18,9 +18,13 @@ import {
 import { parseApiJson, setApiAuthContext } from '../utils/apiClient';
 import {
   applyBrandThemeToDocument,
+  clampBackgroundOpacity,
+  getStoredBackgroundSettings,
   getStoredSurfaceMode,
+  saveStoredBackgroundSettings,
   saveStoredSurfaceMode,
   type BrandSurfaceMode,
+  type WorkspaceBackgroundSettings,
 } from '../utils/brandTheme';
 
 const ACTIVE_COMPANY_STORAGE_KEY = 'estudy_active_company_id';
@@ -45,6 +49,11 @@ interface TenantContextValue {
   setSurfaceMode: (mode: BrandSurfaceMode) => void;
   previewTheme: (primaryColour: string, secondaryColour: string, mode?: BrandSurfaceMode) => void;
   resetThemePreview: () => void;
+  backgroundSettings: WorkspaceBackgroundSettings;
+  savedBackgroundSettings: WorkspaceBackgroundSettings;
+  setBackgroundSettings: (settings: WorkspaceBackgroundSettings) => void;
+  previewBackground: (settings: WorkspaceBackgroundSettings) => void;
+  resetBackgroundPreview: () => void;
   setActiveCompanyId: (companyId: string) => Promise<void>;
   refreshTenantContext: (overrideToken?: string, preferredCompanyId?: string) => Promise<void>;
   acceptPendingInvitations: (overrideToken?: string) => Promise<number>;
@@ -80,6 +89,10 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [surfaceMode, setSurfaceModeState] = useState<BrandSurfaceMode>(() =>
     getStoredSurfaceMode(null)
   );
+  const [savedBackgroundSettings, setSavedBackgroundSettings] =
+    useState<WorkspaceBackgroundSettings>(() => getStoredBackgroundSettings(null));
+  const [previewBackgroundSettings, setPreviewBackgroundSettings] =
+    useState<WorkspaceBackgroundSettings | null>(null);
 
   const tokenRef = useRef<string | null>(null);
   const companyIdRef = useRef<string | null>(null);
@@ -99,10 +112,12 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, []);
 
-  // Load saved surface mode whenever activeCompany switches
+  // Load saved surface mode and background preference whenever activeCompany switches
   useEffect(() => {
     if (activeCompany?.id) {
       setSurfaceModeState(getStoredSurfaceMode(activeCompany.id));
+      setSavedBackgroundSettings(getStoredBackgroundSettings(activeCompany.id));
+      setPreviewBackgroundSettings(null);
     }
   }, [activeCompany?.id]);
 
@@ -141,6 +156,30 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const secondary = activeCompany.secondaryColour || '#45CC42';
     applyBrandThemeToDocument(primary, secondary, surfaceMode);
   }, [activeCompany, isPasswordRecoveryMode, isPasswordSetupMode, surfaceMode]);
+
+  const setBackgroundSettings = useCallback(
+    (settings: WorkspaceBackgroundSettings) => {
+      const normalized: WorkspaceBackgroundSettings = {
+        imageId: settings.imageId,
+        opacity: clampBackgroundOpacity(settings.opacity),
+      };
+      setSavedBackgroundSettings(normalized);
+      setPreviewBackgroundSettings(null);
+      saveStoredBackgroundSettings(activeCompany?.id, normalized);
+    },
+    [activeCompany?.id]
+  );
+
+  const previewBackground = useCallback((settings: WorkspaceBackgroundSettings) => {
+    setPreviewBackgroundSettings({
+      imageId: settings.imageId,
+      opacity: clampBackgroundOpacity(settings.opacity),
+    });
+  }, []);
+
+  const resetBackgroundPreview = useCallback(() => {
+    setPreviewBackgroundSettings(null);
+  }, []);
 
   // Query backend health once for server Supabase status
   useEffect(() => {
@@ -546,6 +585,11 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setSurfaceMode,
         previewTheme,
         resetThemePreview,
+        backgroundSettings: previewBackgroundSettings || savedBackgroundSettings,
+        savedBackgroundSettings,
+        setBackgroundSettings,
+        previewBackground,
+        resetBackgroundPreview,
         setActiveCompanyId,
         refreshTenantContext,
         acceptPendingInvitations,

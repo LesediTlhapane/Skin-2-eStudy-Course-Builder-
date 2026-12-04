@@ -581,11 +581,12 @@ export const AuthScreens: React.FC = () => {
                 referrerPolicy="no-referrer"
               />
               <h1 className="text-lg sm:text-xl font-bold tracking-tight pt-1">
-                Complete Workspace Onboarding
+                Join or Create a Company Workspace
               </h1>
               <p className="text-xs text-slate-200 leading-relaxed">
-                Signed in as <strong>{profile?.email || session.user.email}</strong>. Configure your
-                company workspace and branding below, or ask your company administrator to invite you.
+                Signed in as <strong>{profile?.email || session.user.email}</strong>, which is not
+                linked to an active company workspace yet. Join via an admin invite or create a new
+                company below.
               </p>
             </div>
             <button
@@ -607,8 +608,16 @@ export const AuthScreens: React.FC = () => {
             )}
 
             {session.user?.email_confirmed_at ? (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
-                <span>Waiting on a team invitation? Check for pending company invites.</span>
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-slate-700">
+                <div className="space-y-0.5 max-w-md">
+                  <div className="font-bold text-[#052B66]">Joining an Existing Company?</div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Ask your Company Administrator to add{' '}
+                    <strong>{profile?.email || session.user.email}</strong> in{' '}
+                    <strong>Team &amp; Roles</strong>, then click below to enter directly without
+                    creating a new company.
+                  </p>
+                </div>
                 <button
                   type="button"
                   disabled={busy}
@@ -618,7 +627,9 @@ export const AuthScreens: React.FC = () => {
                     try {
                       const count = await acceptPendingInvitations();
                       if (count === 0) {
-                        setErrorMsg('No pending company invitations found for your account yet.');
+                        setErrorMsg(
+                          'No pending invitation found for this email yet. Ask your Company Administrator to invite this exact email in Team & Roles.'
+                        );
                       }
                     } catch (err: any) {
                       setErrorMsg(err?.message || 'Could not check pending invitations.');
@@ -626,9 +637,9 @@ export const AuthScreens: React.FC = () => {
                       setBusy(false);
                     }
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-[#052B66] text-white font-semibold hover:bg-[#042150] cursor-pointer"
+                  className="px-3.5 py-2 rounded-lg bg-[#052B66] text-white font-semibold hover:bg-[#042150] cursor-pointer shrink-0"
                 >
-                  Accept Pending Invitation
+                  Check &amp; Accept Invitation
                 </button>
               </div>
             ) : (
@@ -643,6 +654,11 @@ export const AuthScreens: React.FC = () => {
 
             {session.user?.email_confirmed_at && (
             <form onSubmit={handleRegisterCompany} className="space-y-5">
+              <div className="flex items-center gap-3 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span>Or Create a New Company Workspace</span>
+                <div className="h-px flex-1 bg-slate-200" />
+              </div>
               <label className="block space-y-1.5 text-xs font-semibold text-slate-700">
                 <span>Company / Organisation Name</span>
                 <input
@@ -1091,8 +1107,9 @@ export const AuthScreens: React.FC = () => {
           {tab === 'register_user' && (
             <form onSubmit={handleRegisterUser} className="space-y-4">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Invited to an existing organisation? Register using the exact email address your
-                company administrator invited to unlock access automatically.
+                Joining an existing company? Ask your Company Administrator to add your email in{' '}
+                <strong>Team &amp; Roles</strong> first, then register with that exact email here to
+                unlock access automatically without needing to create a new company.
               </p>
               <label className="block space-y-1.5 text-xs font-semibold text-slate-700">
                 <span>Full Name</span>

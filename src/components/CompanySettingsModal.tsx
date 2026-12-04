@@ -4,8 +4,11 @@ import {
   BarChart3,
   Building2,
   CheckCircle2,
+  Image as ImageIcon,
   Loader2,
+  Minus,
   Palette,
+  Plus,
   RotateCcw,
   Save,
   Sparkles,
@@ -25,8 +28,14 @@ import { useTenant } from '../context/TenantContext';
 import { apiFetch, parseApiJson } from '../utils/apiClient';
 import {
   BRAND_THEME_PRESETS,
+  clampBackgroundOpacity,
   computeBrandThemeTokens,
+  DEFAULT_BACKGROUND_OPACITY,
+  getBackgroundAssetSrc,
+  WORKSPACE_BACKGROUND_ASSETS,
+  type BackgroundAssetId,
   type BrandSurfaceMode,
+  type WorkspaceBackgroundSettings,
 } from '../utils/brandTheme';
 import {
   removeCompanyLogoOnServer,
@@ -55,6 +64,10 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
     setSurfaceMode,
     previewTheme,
     resetThemePreview,
+    savedBackgroundSettings,
+    setBackgroundSettings,
+    previewBackground,
+    resetBackgroundPreview,
     updateLocalActiveCompany,
   } = useTenant();
   const isAdmin = activeRole === 'company_admin';
@@ -69,6 +82,12 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
     activeCompany?.secondaryColour || '#45CC42'
   );
   const [draftSurfaceMode, setDraftSurfaceMode] = useState<BrandSurfaceMode>(surfaceMode);
+  const [draftBackground, setDraftBackground] = useState<WorkspaceBackgroundSettings>(
+    savedBackgroundSettings
+  );
+  const [lastActiveBgId, setLastActiveBgId] = useState<Exclude<BackgroundAssetId, 'none'>>(() =>
+    savedBackgroundSettings.imageId === 'none' ? 'bg8' : savedBackgroundSettings.imageId
+  );
 
   const [members, setMembers] = useState<CompanyMembership[]>([]);
   const [usage, setUsage] = useState<AiUsageSummary | null>(null);
@@ -108,10 +127,14 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
       setPrimaryColour(activeCompany.primaryColour || '#052B66');
       setSecondaryColour(activeCompany.secondaryColour || '#45CC42');
       setDraftSurfaceMode(surfaceMode);
+      setDraftBackground(savedBackgroundSettings);
+      if (savedBackgroundSettings.imageId !== 'none') {
+        setLastActiveBgId(savedBackgroundSettings.imageId);
+      }
       setNotice(null);
       setErrorMsg(null);
     }
-  }, [isOpen, activeCompany, surfaceMode, initialTab]);
+  }, [isOpen, activeCompany, surfaceMode, savedBackgroundSettings, initialTab]);
 
   // Live preview adjustments across the workspace while editing in the modal
   useEffect(() => {
@@ -119,7 +142,18 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
     if (/^#[0-9A-Fa-f]{6}$/.test(primaryColour) && /^#[0-9A-Fa-f]{6}$/.test(secondaryColour)) {
       previewTheme(primaryColour, secondaryColour, draftSurfaceMode);
     }
-  }, [isOpen, activeCompany, tab, primaryColour, secondaryColour, draftSurfaceMode, previewTheme]);
+    previewBackground(draftBackground);
+  }, [
+    isOpen,
+    activeCompany,
+    tab,
+    primaryColour,
+    secondaryColour,
+    draftSurfaceMode,
+    draftBackground,
+    previewTheme,
+    previewBackground,
+  ]);
 
   useEffect(() => {
     if (!isOpen || !activeCompany) return;
@@ -188,7 +222,8 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
 
       updateLocalActiveCompany(latestCompany);
       setSurfaceMode(draftSurfaceMode);
-      setNotice('Company branding, logo, and theme settings saved across your workspace.');
+      setBackgroundSettings(draftBackground);
+      setNotice('Company branding, background, and theme settings saved across your workspace.');
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to update company settings.');
     } finally {
@@ -196,10 +231,31 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
     }
   };
 
+  const applyBackgroundDraft = (next: WorkspaceBackgroundSettings) => {
+    const normalized: WorkspaceBackgroundSettings = {
+      imageId: next.imageId,
+      opacity: clampBackgroundOpacity(next.opacity),
+    };
+    if (normalized.imageId !== 'none') {
+      setLastActiveBgId(normalized.imageId);
+    }
+    setDraftBackground(normalized);
+    if (!isAdmin) {
+      setBackgroundSettings(normalized);
+    }
+  };
+
   const handleCloseModal = () => {
     resetThemePreview();
+    resetBackgroundPreview();
     onClose();
   };
+
+  const previewBgSrc = getBackgroundAssetSrc(draftBackground.imageId);
+  const previewBgOpacity =
+    draftBackground.imageId === 'none'
+      ? 0
+      : clampBackgroundOpacity(draftBackground.opacity) / 100;
 
   const previewTokens = computeBrandThemeTokens(
     primaryColour,
@@ -352,7 +408,8 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
               {!isAdmin && (
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
                   Only a <strong className="text-primary">company_admin</strong> can permanently
-                  save company branding colours, though you can adjust your workspace theme mode below.
+                  save company branding colours, though you can adjust your workspace theme mode and
+                  background visual preferences below.
                 </div>
               )}
 
@@ -558,13 +615,215 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* Optional Workspace Background Visual & Opacity */}
+              <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-primary flex items-center gap-1.5">
+                      <ImageIcon className="w-3.5 h-3.5 text-accent-ink" />
+                      <span>Workspace Background Image (Optional)</span>
+                    </span>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Enhance your workspace with a subtle low-opacity image, adjust intensity, or keep pure brand colours.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyBackgroundDraft({
+                          imageId:
+                            draftBackground.imageId === 'none'
+                              ? lastActiveBgId
+                              : draftBackground.imageId,
+                          opacity:
+                            draftBackground.opacity === 0
+                              ? DEFAULT_BACKGROUND_OPACITY
+                              : draftBackground.opacity,
+                        })
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        draftBackground.imageId !== 'none'
+                          ? 'bg-primary text-primary-contrast'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Image On
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyBackgroundDraft({
+                          imageId: 'none',
+                          opacity: draftBackground.opacity,
+                        })
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        draftBackground.imageId === 'none'
+                          ? 'bg-primary text-primary-contrast'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Brand Colours Only
+                    </button>
+                  </div>
+                </div>
+
+                {/* Opacity Controls */}
+                <div className="flex flex-wrap items-center gap-3 p-3 bg-white border border-slate-200 rounded-lg">
+                  <span className="text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0">
+                    Background Opacity
+                  </span>
+                  <div className="flex-1 min-w-[180px] flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="Decrease background opacity"
+                      disabled={draftBackground.imageId === 'none' || draftBackground.opacity <= 0}
+                      onClick={() =>
+                        applyBackgroundDraft({
+                          ...draftBackground,
+                          opacity: draftBackground.opacity - 2,
+                        })
+                      }
+                      className="p-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      type="range"
+                      aria-label="Background image opacity percentage"
+                      min={0}
+                      max={40}
+                      step={1}
+                      disabled={draftBackground.imageId === 'none'}
+                      value={draftBackground.imageId === 'none' ? 0 : draftBackground.opacity}
+                      onChange={e =>
+                        applyBackgroundDraft({
+                          ...draftBackground,
+                          opacity: Number(e.target.value),
+                        })
+                      }
+                      className="flex-1 accent-primary cursor-pointer disabled:opacity-40"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Increase background opacity"
+                      disabled={draftBackground.imageId === 'none' || draftBackground.opacity >= 40}
+                      onClick={() =>
+                        applyBackgroundDraft({
+                          ...draftBackground,
+                          opacity: draftBackground.opacity + 2,
+                        })
+                      }
+                      className="p-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-xs font-mono font-bold tabular-nums text-primary w-10 text-right">
+                      {draftBackground.imageId === 'none' ? '0%' : `${draftBackground.opacity}%`}
+                    </span>
+                    {draftBackground.imageId !== 'none' &&
+                      draftBackground.opacity !== DEFAULT_BACKGROUND_OPACITY && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            applyBackgroundDraft({
+                              ...draftBackground,
+                              opacity: DEFAULT_BACKGROUND_OPACITY,
+                            })
+                          }
+                          className="text-[11px] font-semibold text-slate-500 hover:text-primary whitespace-nowrap cursor-pointer"
+                        >
+                          Reset ({DEFAULT_BACKGROUND_OPACITY}%)
+                        </button>
+                      )}
+                  </div>
+                </div>
+
+                {/* Image Picker Grid */}
+                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applyBackgroundDraft({
+                        imageId: 'none',
+                        opacity: draftBackground.opacity,
+                      })
+                    }
+                    className={`rounded-lg border p-1.5 text-left transition-all cursor-pointer ${
+                      draftBackground.imageId === 'none'
+                        ? 'border-primary ring-2 ring-accent/40 bg-white'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div
+                      className="aspect-[4/3] w-full rounded border border-slate-200/80 flex items-center justify-center"
+                      style={{ backgroundColor: previewTokens.surface }}
+                    >
+                      <Palette className="w-4 h-4 text-slate-500" />
+                    </div>
+                    <div className="text-[10px] font-semibold text-slate-700 mt-1 truncate">
+                      Brand Colours
+                    </div>
+                  </button>
+
+                  {WORKSPACE_BACKGROUND_ASSETS.map(asset => {
+                    const selected = draftBackground.imageId === asset.id;
+                    return (
+                      <button
+                        key={asset.id}
+                        type="button"
+                        onClick={() =>
+                          applyBackgroundDraft({
+                            imageId: asset.id,
+                            opacity:
+                              draftBackground.opacity === 0
+                                ? DEFAULT_BACKGROUND_OPACITY
+                                : draftBackground.opacity,
+                          })
+                        }
+                        className={`rounded-lg border p-1.5 text-left transition-all cursor-pointer ${
+                          selected
+                            ? 'border-primary ring-2 ring-accent/40 bg-white'
+                            : 'border-slate-200 hover:border-slate-300 bg-white'
+                        }`}
+                      >
+                        <div className="aspect-[4/3] w-full rounded overflow-hidden bg-slate-100 border border-slate-200/70">
+                          <img
+                            src={asset.src}
+                            alt={asset.label}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="text-[10px] font-semibold text-slate-700 mt-1 truncate">
+                          {asset.label}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Live Theme Preview Card */}
               <div
-                className="rounded-xl border border-slate-200 overflow-hidden"
+                className="relative rounded-xl border border-slate-200 overflow-hidden"
                 style={{ backgroundColor: previewTokens.surface }}
               >
+                {previewBgSrc && previewBgOpacity > 0 && (
+                  <img
+                    src={previewBgSrc}
+                    alt=""
+                    aria-hidden="true"
+                    referrerPolicy="no-referrer"
+                    className="pointer-events-none absolute inset-0 w-full h-full object-cover object-center"
+                    style={{ opacity: previewBgOpacity }}
+                  />
+                )}
                 <div
-                  className="bg-white px-4 py-2 border-b border-slate-200 flex items-center justify-between"
+                  className="relative z-10 bg-white px-4 py-2 border-b border-slate-200 flex items-center justify-between"
                   style={{ borderTop: `3px solid ${previewTokens.secondary}` }}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -606,7 +865,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                     + New Course
                   </span>
                 </div>
-                <div className="p-3.5 space-y-2.5">
+                <div className="relative z-10 p-3.5 space-y-2.5">
                   <div
                     className="rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"
                     style={{
@@ -706,7 +965,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
           {tab === 'team' && (
             <div className="space-y-5">
               <div className="p-3 bg-surface border border-slate-200 rounded-lg text-[11px] text-slate-600 leading-relaxed">
-                <strong className="text-primary">Governance Role Separation:</strong> Signing off Stage 6 human governance roles (SME, Instructional Designer, Compliance Authoriser) requires explicit assignment below — even for <strong>company_admin</strong> accounts — and three distinct authenticated reviewers must sign off each role.
+                <strong className="text-primary">Course Creator QA & Team Roles:</strong> Authors, Reviewers, and Company Administrators can all run Stage 6 QA, sign off their own course reviews, and publish directly to Stage 7 without needing separate user accounts. Viewers have read-only access.
               </div>
 
               {isAdmin && (
@@ -745,8 +1004,8 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       }}
                       className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded"
                     >
-                      <option value="author">Author (create & edit courses)</option>
-                      <option value="reviewer">Reviewer (review, QA & assigned governance)</option>
+                      <option value="author">Author (create, edit, QA & publish courses)</option>
+                      <option value="reviewer">Reviewer (review, QA & publish courses)</option>
                       <option value="viewer">Viewer (read-only)</option>
                       <option value="company_admin">Company Admin (workspace control)</option>
                     </select>
@@ -758,10 +1017,10 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded"
                     />
                   </div>
-                  {(inviteRole === 'reviewer' || inviteRole === 'company_admin') && (
+                  {inviteRole !== 'viewer' && (
                     <div className="pt-1 space-y-1.5">
                       <div className="text-[11px] font-semibold text-slate-700">
-                        Authorised Governance Roles (Optional — required to approve Stage 6 gates)
+                        Optional Review Focus Tags (Optional — all Authors, Reviewers & Admins can sign off Stage 6 QA)
                       </div>
                       <div className="flex flex-wrap gap-3">
                         {VALID_GOVERNANCE_ROLES.map(govRole => {
@@ -805,7 +1064,8 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                 </h3>
                 {members.map(m => {
                   const assignedGov = Array.isArray(m.governanceRoles) ? m.governanceRoles : [];
-                  const canHoldGovernance = m.role === 'reviewer' || m.role === 'company_admin';
+                  const canHoldGovernance =
+                    m.role === 'author' || m.role === 'reviewer' || m.role === 'company_admin';
                   return (
                     <div
                       key={m.id}
@@ -826,10 +1086,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                                 value={m.role}
                                 onChange={e => {
                                   const nextRole = e.target.value as CompanyRole;
-                                  const keepGov =
-                                    nextRole === 'reviewer' || nextRole === 'company_admin'
-                                      ? assignedGov
-                                      : [];
+                                  const keepGov = nextRole !== 'viewer' ? assignedGov : [];
                                   void handleUpdateMember(m.id, {
                                     role: nextRole,
                                     governanceRoles: keepGov,
@@ -867,7 +1124,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
 
                       {canHoldGovernance && (
                         <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-3 text-[11px]">
-                          <span className="font-semibold text-slate-600">Governance Approval Authority:</span>
+                          <span className="font-semibold text-slate-600">Optional Review Focus Tags:</span>
                           {isAdmin ? (
                             VALID_GOVERNANCE_ROLES.map(govRole => {
                               const checked = assignedGov.includes(govRole);
@@ -895,7 +1152,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                               {assignedGov.map(r => GOVERNANCE_ROLE_LABELS[r]).join(' · ')}
                             </span>
                           ) : (
-                            <span className="text-slate-400">None assigned</span>
+                            <span className="text-slate-500">Full Stage 6 QA & publish access</span>
                           )}
                         </div>
                       )}

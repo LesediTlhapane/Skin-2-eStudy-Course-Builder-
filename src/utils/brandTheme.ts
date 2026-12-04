@@ -294,3 +294,106 @@ export function applyBrandThemeToDocument(
   }
   return tokens;
 }
+
+export type BackgroundAssetId =
+  | 'none'
+  | 'bg1'
+  | 'bg2'
+  | 'bg3'
+  | 'bg4'
+  | 'bg5'
+  | 'bg6'
+  | 'bg7'
+  | 'bg8'
+  | 'bg9'
+  | 'bg10';
+
+export interface BackgroundAssetOption {
+  id: Exclude<BackgroundAssetId, 'none'>;
+  label: string;
+  src: string;
+}
+
+export interface WorkspaceBackgroundSettings {
+  imageId: BackgroundAssetId;
+  opacity: number; // percentage 0..40
+}
+
+export const WORKSPACE_BACKGROUND_ASSETS: BackgroundAssetOption[] = [
+  { id: 'bg1', label: 'Partnership Skyline', src: '/src/assets/bg1.jpg' },
+  { id: 'bg2', label: 'Digital & Analog Desk', src: '/src/assets/bg2.jpg' },
+  { id: 'bg3', label: 'Knowledge Stream', src: '/src/assets/bg3.jpg' },
+  { id: 'bg4', label: 'Manuscript & Code', src: '/src/assets/bg4.jpg' },
+  { id: 'bg5', label: 'Learning Portal', src: '/src/assets/bg5.jpg' },
+  { id: 'bg6', label: 'Mind & Open Book', src: '/src/assets/bg6.jpg' },
+  { id: 'bg7', label: 'Illuminated Library', src: '/src/assets/bg7.jpg' },
+  { id: 'bg8', label: 'Strategy Boardroom', src: '/src/assets/bg8.jpg' },
+  { id: 'bg9', label: 'Sprint Workshop', src: '/src/assets/bg9.jpg' },
+  { id: 'bg10', label: 'Design Collaboration', src: '/src/assets/bg10.jpg' },
+];
+
+export const DEFAULT_BACKGROUND_OPACITY = 10;
+
+export const DEFAULT_WORKSPACE_BACKGROUND: WorkspaceBackgroundSettings = {
+  imageId: 'bg8',
+  opacity: DEFAULT_BACKGROUND_OPACITY,
+};
+
+export function clampBackgroundOpacity(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_BACKGROUND_OPACITY;
+  return Math.max(0, Math.min(40, Math.round(value)));
+}
+
+export function isValidBackgroundAssetId(value: unknown): value is BackgroundAssetId {
+  return (
+    value === 'none' ||
+    WORKSPACE_BACKGROUND_ASSETS.some(asset => asset.id === value)
+  );
+}
+
+export function getBackgroundAssetSrc(imageId: BackgroundAssetId): string | null {
+  if (imageId === 'none') return null;
+  const found = WORKSPACE_BACKGROUND_ASSETS.find(asset => asset.id === imageId);
+  return found ? found.src : null;
+}
+
+const BACKGROUND_STORAGE_PREFIX = 'estudy_workspace_bg_';
+
+export function getStoredBackgroundSettings(
+  companyId?: string | null
+): WorkspaceBackgroundSettings {
+  try {
+    const key = `${BACKGROUND_STORAGE_PREFIX}${companyId || 'default'}`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return DEFAULT_WORKSPACE_BACKGROUND;
+    const parsed = JSON.parse(raw);
+    const imageId = isValidBackgroundAssetId(parsed?.imageId)
+      ? parsed.imageId
+      : DEFAULT_WORKSPACE_BACKGROUND.imageId;
+    const opacity =
+      typeof parsed?.opacity === 'number'
+        ? clampBackgroundOpacity(parsed.opacity)
+        : DEFAULT_BACKGROUND_OPACITY;
+    return { imageId, opacity };
+  } catch {
+    return DEFAULT_WORKSPACE_BACKGROUND;
+  }
+}
+
+export function saveStoredBackgroundSettings(
+  companyId: string | undefined | null,
+  settings: WorkspaceBackgroundSettings
+): void {
+  try {
+    const key = `${BACKGROUND_STORAGE_PREFIX}${companyId || 'default'}`;
+    const normalized: WorkspaceBackgroundSettings = {
+      imageId: isValidBackgroundAssetId(settings.imageId)
+        ? settings.imageId
+        : DEFAULT_WORKSPACE_BACKGROUND.imageId,
+      opacity: clampBackgroundOpacity(settings.opacity),
+    };
+    localStorage.setItem(key, JSON.stringify(normalized));
+  } catch {
+    // ignore storage failures
+  }
+}

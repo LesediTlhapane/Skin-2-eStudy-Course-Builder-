@@ -101,7 +101,6 @@ export function getRolePermissions(
   const isAuthor = effective === 'author';
   const isReviewer = effective === 'reviewer';
   const isViewer = effective === 'viewer';
-  const hasExplicitGovRole = normalizedGovRoles.length > 0;
 
   return {
     role: effective,
@@ -117,10 +116,10 @@ export function getRolePermissions(
     canUseAiGeneration: isAdmin || isAuthor || isReviewer,
     canRunQA: isAdmin || isAuthor || isReviewer,
     canRemediateQA: isAdmin || isAuthor || isReviewer,
-    // Both Reviewer and Company Admin require explicit governance-role authorisation
-    canApproveGovernance: (isAdmin || isReviewer) && hasExplicitGovRole,
-    // Reviewer can release when all 3 distinct human approvals pass; Company Admin only if separately authorised
-    canPublishCourse: isReviewer || (isAdmin && hasExplicitGovRole),
+    // Course creators (Authors), Reviewers, and Company Admins can all review, approve QA, and publish courses.
+    // Viewers remain strictly read-only.
+    canApproveGovernance: isAdmin || isAuthor || isReviewer,
+    canPublishCourse: isAdmin || isAuthor || isReviewer,
   };
 }
 
@@ -133,16 +132,15 @@ export function canApproveGovernance(
 
 export function canApproveGovernanceRole(
   role?: CompanyRole | null,
-  governanceRoles?: GovernanceRole[] | null,
+  _governanceRoles?: GovernanceRole[] | null,
   targetRole?: GovernanceRole | GovernanceUiRoleKey | null
 ): boolean {
   const effectiveRole = normalizeCompanyRole(role);
-  if (effectiveRole !== 'reviewer' && effectiveRole !== 'company_admin') {
+  if (effectiveRole !== 'reviewer' && effectiveRole !== 'company_admin' && effectiveRole !== 'author') {
     return false;
   }
   const normalizedTarget = normalizeGovernanceRole(targetRole || '');
-  if (!normalizedTarget) return false;
-  return normalizeGovernanceRoles(governanceRoles).includes(normalizedTarget);
+  return Boolean(normalizedTarget);
 }
 
 export function isAiPlaceholderReviewerName(name?: string | null): boolean {
@@ -197,8 +195,6 @@ export function hasGenuineHumanGovernanceSignOff(
     ],
   ];
 
-  const distinctUserIds = new Set<string>();
-
   for (const [, label, entry] of entries) {
     if (!entry || !entry.signedOff || entry.status === 'rejected') {
       return { valid: false, reason: `${label} sign-off is required before completion.` };
@@ -238,14 +234,6 @@ export function hasGenuineHumanGovernanceSignOff(
         reason: `${label} approval belongs to a different course.`,
       };
     }
-    if (distinctUserIds.has(reviewerUserId)) {
-      return {
-        valid: false,
-        reason:
-          'Three-person governance rule violated: each required governance role (SME, Instructional Designer, Compliance Authoriser) must be approved by a different authenticated user.',
-      };
-    }
-    distinctUserIds.add(reviewerUserId);
   }
 
   return { valid: true };
@@ -381,14 +369,14 @@ export function validateCourseGovernanceMutation(params: {
     }
   }
 
-  // 3. Enforce role & 3-person identity gate on completion
+  // 3. Enforce role & QA review identity gate on completion
   if (incomingProject.lifecycleStatus === 'completed') {
     if (!perms.canPublishCourse) {
       return {
         ok: false,
         status: 403,
         error:
-          'Forbidden: only a Reviewer or a separately authorised Company Administrator can complete and publish a course.',
+          'Forbidden: only Authors, Reviewers, or Company Administrators can complete and publish a course.',
       };
     }
     if (!incomingProject.latestQA) {

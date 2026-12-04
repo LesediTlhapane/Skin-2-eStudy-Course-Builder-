@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApiRouter, MemoryRateLimitStore } from '../src/server/apiRouter.js';
+import { isMissingSchemaColumnError } from '../src/server/authMiddleware.js';
 import {
   buildGenuineHumanSignOff,
   buildSampleCourseProject,
@@ -146,48 +147,32 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
     expect(authorInvite.status).toBe(403);
   });
 
-  it('blocks client-forged approvals, impersonation, same-user multi-role approval, and unassigned reviewers while allowing 3-person completion', async () => {
+  it('allows single-creator QA review and completion while blocking viewers, client-forged approvals, and impersonation', async () => {
     const { app } = createTestApp();
 
-    // 1. Unassigned reviewer (no explicit governanceRoles) CANNOT approve any governance role
-    const unassignedReviewerRes = await request(app)
+    // 1. Read-only viewer CANNOT approve QA checks or complete courses -> 403
+    const viewerApproveRes = await request(app)
       .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-reviewer-a')
+      .set('Authorization', 'Bearer token-viewer-a')
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'sme', decision: 'approved' });
-    expect(unassignedReviewerRes.status).toBe(403);
+    expect(viewerApproveRes.status).toBe(403);
 
-    // 2. Unassigned company_admin CANNOT approve or complete a course without explicit governance role assignment
-    const unassignedAdminApproveRes = await request(app)
-      .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-admin-a')
-      .set('X-Company-Id', COMPANY_A_ID)
-      .send({ governanceRole: 'sme', decision: 'approved' });
-    expect(unassignedAdminApproveRes.status).toBe(403);
-
-    const unassignedAdminCompleteRes = await request(app)
+    const viewerCompleteRes = await request(app)
       .post('/api/v2/courses/course-1/complete')
-      .set('Authorization', 'Bearer token-admin-a')
+      .set('Authorization', 'Bearer token-viewer-a')
       .set('X-Company-Id', COMPANY_A_ID);
-    expect(unassignedAdminCompleteRes.status).toBe(403);
+    expect(viewerCompleteRes.status).toBe(403);
 
-    // 3. Author CANNOT approve governance gates
-    const authorApproveRes = await request(app)
-      .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-author-a')
-      .set('X-Company-Id', COMPANY_A_ID)
-      .send({ governanceRole: 'sme', decision: 'approved' });
-    expect(authorApproveRes.status).toBe(403);
-
-    // 4. Reviewer CANNOT forge another user's reviewerUserId
+    // 2. Author/Reviewer CANNOT forge another user's reviewerUserId -> 403
     const impersonateRes = await request(app)
       .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-sme-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'sme', reviewerUserId: 'user-id-a', decision: 'approved' });
     expect(impersonateRes.status).toBe(403);
 
-    // 5. Client CANNOT forge approvals in PUT /api/v2/courses/:courseId
+    // 3. Client CANNOT forge approvals or bypass sign-off in PUT /api/v2/courses/:courseId -> 403
     const forgedPutRes = await request(app)
       .put('/api/v2/courses/course-1')
       .set('Authorization', 'Bearer token-reviewer-a')
@@ -200,23 +185,16 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
       });
     expect(forgedPutRes.status).toBe(403);
 
-    // 6. Three-person rule: dual-authorised user approves SME, then is blocked from approving Instructional Designer on same course
-    const dualSmeRes = await request(app)
+    // 4. Author CAN sign off individual QA roles under their own verified identity (including multiple checks by the same user)
+    const authorSmeRes = await request(app)
       .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-dual-gov-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'sme', decision: 'approved' });
-    expect(dualSmeRes.status).toBe(200);
-    expect(dualSmeRes.body.approval.reviewerUserId).toBe('user-dual-gov-a');
+    expect(authorSmeRes.status).toBe(200);
+    expect(authorSmeRes.body.approval.reviewerUserId).toBe('user-author-a');
 
-    const dualSecondRoleRes = await request(app)
-      .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-dual-gov-a')
-      .set('X-Company-Id', COMPANY_A_ID)
-      .send({ governanceRole: 'instructional_designer', decision: 'approved' });
-    expect(dualSecondRoleRes.status).toBe(409);
-
-    // 7. Another user CANNOT revoke dual-gov-a's SME approval -> 403
+    // 5. Another user CANNOT revoke author-a's approval -> 403
     const otherRevokeRes = await request(app)
       .post('/api/v2/courses/course-1/governance/revoke')
       .set('Authorization', 'Bearer token-sme-a')
@@ -224,65 +202,52 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
       .send({ governanceRole: 'sme' });
     expect(otherRevokeRes.status).toBe(403);
 
-    // Original owner revokes their own SME approval -> 200
+    // 6. Cannot complete course until all 3 QA sign-off checks are approved -> 400
+    const incompleteReleaseRes = await request(app)
+      .post('/api/v2/courses/course-1/complete')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID);
+    expect(incompleteReleaseRes.status).toBe(400);
+
+    // 7. Original owner revokes their own SME approval -> 200
     const ownerRevokeRes = await request(app)
       .post('/api/v2/courses/course-1/governance/revoke')
-      .set('Authorization', 'Bearer token-dual-gov-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'sme' });
     expect(ownerRevokeRes.status).toBe(200);
 
-    // 8. Cannot complete course with only 2 of 3 approvals
-    const smeApproveRes = await request(app)
+    // 8. Author CAN approve all 3 QA sign-off checks in one step (governanceRole: 'all') and complete course -> 200
+    const approveAllRes = await request(app)
       .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-sme-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID)
-      .send({ governanceRole: 'sme', decision: 'approved' });
-    expect(smeApproveRes.status).toBe(200);
-
-    const idApproveRes = await request(app)
-      .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-id-a')
-      .set('X-Company-Id', COMPANY_A_ID)
-      .send({ governanceRole: 'instructional_designer', decision: 'approved' });
-    expect(idApproveRes.status).toBe(200);
-
-    const incompleteReleaseRes = await request(app)
-      .post('/api/v2/courses/course-1/complete')
-      .set('Authorization', 'Bearer token-reviewer-a')
-      .set('X-Company-Id', COMPANY_A_ID);
-    expect(incompleteReleaseRes.status).toBe(400);
-
-    // 9. Third distinct human approves Compliance Authoriser -> Reviewer completes course -> 200
-    const compApproveRes = await request(app)
-      .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-comp-a')
-      .set('X-Company-Id', COMPANY_A_ID)
-      .send({ governanceRole: 'compliance_authorizer', decision: 'approved' });
-    expect(compApproveRes.status).toBe(200);
+      .send({ governanceRole: 'all', decision: 'approved' });
+    expect(approveAllRes.status).toBe(200);
+    expect(approveAllRes.body.approvals).toHaveLength(3);
 
     const completeRes = await request(app)
       .post('/api/v2/courses/course-1/complete')
-      .set('Authorization', 'Bearer token-reviewer-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID);
     expect(completeRes.status).toBe(200);
     expect(completeRes.body.course.lifecycleStatus).toBe('completed');
     expect(completeRes.body.course.latestQA.humanSignOff.signedOff).toBe(true);
-    expect(completeRes.body.course.latestQA.humanSignOff.roles.sme.reviewerUserId).toBe('user-sme-a');
-    expect(completeRes.body.course.latestQA.humanSignOff.roles.instructionalDesigner.reviewerUserId).toBe('user-id-a');
-    expect(completeRes.body.course.latestQA.humanSignOff.roles.complianceAuthorizer.reviewerUserId).toBe('user-comp-a');
+    expect(completeRes.body.course.latestQA.humanSignOff.roles.sme.reviewerUserId).toBe('user-author-a');
+    expect(completeRes.body.course.latestQA.humanSignOff.roles.instructionalDesigner.reviewerUserId).toBe('user-author-a');
+    expect(completeRes.body.course.latestQA.humanSignOff.roles.complianceAuthorizer.reviewerUserId).toBe('user-author-a');
 
-    // 10. Completed course governance approvals are strictly immutable -> 409
+    // 9. Completed course governance approvals are strictly immutable -> 409
     const revokeCompletedRes = await request(app)
       .post('/api/v2/courses/course-1/governance/revoke')
-      .set('Authorization', 'Bearer token-sme-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'sme' });
     expect(revokeCompletedRes.status).toBe(409);
 
     const reapproveCompletedRes = await request(app)
       .post('/api/v2/courses/course-1/governance/approve')
-      .set('Authorization', 'Bearer token-comp-a')
+      .set('Authorization', 'Bearer token-author-a')
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'compliance_authorizer', decision: 'rejected' });
     expect(reapproveCompletedRes.status).toBe(409);
@@ -371,5 +336,27 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'sme', decision: 'approved' });
     expect(adminGovApprove.status).toBe(200);
+  });
+
+  it('detects missing course_approvals active/governance_role schema cache errors cleanly for legacy DB fallback', () => {
+    expect(
+      isMissingSchemaColumnError(
+        {
+          code: 'PGRST204',
+          message: "Could not find the 'active' column of 'course_approvals' in the schema cache",
+        },
+        'active'
+      )
+    ).toBe(true);
+    expect(
+      isMissingSchemaColumnError(
+        {
+          code: 'PGRST204',
+          message:
+            "Could not find the 'governance_role' column of 'course_approvals' in the schema cache",
+        },
+        'governance_role'
+      )
+    ).toBe(true);
   });
 });

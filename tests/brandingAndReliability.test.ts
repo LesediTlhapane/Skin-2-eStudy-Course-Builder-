@@ -1,9 +1,17 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { Packer } from 'docx';
 import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
+import {
+  clampBackgroundOpacity,
+  DEFAULT_WORKSPACE_BACKGROUND,
+  getBackgroundAssetSrc,
+  WORKSPACE_BACKGROUND_ASSETS,
+} from '../src/utils/brandTheme.js';
 import { SYSTEM_TEMPLATES } from '../src/data/templates.js';
 import { createApiRouter, MemoryRateLimitStore } from '../src/server/apiRouter.js';
 import { parseAndValidateLogoUpload } from '../src/server/tenantRoutes.js';
@@ -605,5 +613,24 @@ describe('Company Branding Persistence, Logo Validation & Export Logo Audit', ()
     const hashA = crypto.createHash('sha256').update(logoABytes).digest('hex');
     const hashB = crypto.createHash('sha256').update(logoBBytes).digest('hex');
     expect(hashA).not.toBe(hashB);
+  });
+
+  it('registers all 10 src/assets background images, supports Brand Colours Only mode, and clamps opacity cleanly', () => {
+    expect(WORKSPACE_BACKGROUND_ASSETS).toHaveLength(10);
+    for (const asset of WORKSPACE_BACKGROUND_ASSETS) {
+      const relative = asset.src.replace(/^\/+/, '');
+      const diskPath = path.resolve(process.cwd(), relative);
+      expect(fs.existsSync(diskPath)).toBe(true);
+      expect(getBackgroundAssetSrc(asset.id)).toBe(asset.src);
+    }
+
+    expect(getBackgroundAssetSrc('none')).toBeNull();
+    expect(DEFAULT_WORKSPACE_BACKGROUND.opacity).toBeGreaterThan(0);
+    expect(DEFAULT_WORKSPACE_BACKGROUND.opacity).toBeLessThanOrEqual(15);
+
+    expect(clampBackgroundOpacity(-5)).toBe(0);
+    expect(clampBackgroundOpacity(18.6)).toBe(19);
+    expect(clampBackgroundOpacity(99)).toBe(40);
+    expect(clampBackgroundOpacity(Number.NaN)).toBe(DEFAULT_WORKSPACE_BACKGROUND.opacity);
   });
 });

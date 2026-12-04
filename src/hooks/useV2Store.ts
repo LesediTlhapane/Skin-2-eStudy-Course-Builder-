@@ -343,7 +343,20 @@ export function useV2Store(options?: UseV2StoreOptions) {
   });
 
   const projectsRef = useRef<CourseProject[]>(projects);
-  projectsRef.current = projects;
+  const commitProjects = useCallback(
+    (
+      updater:
+        | CourseProject[]
+        | ((prev: CourseProject[]) => CourseProject[])
+    ): CourseProject[] => {
+      const next =
+        typeof updater === 'function' ? updater(projectsRef.current) : updater;
+      projectsRef.current = next;
+      setProjects(next);
+      return next;
+    },
+    []
+  );
   const customTemplatesRef = useRef<CourseTemplate[]>(customTemplates);
   customTemplatesRef.current = customTemplates;
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
@@ -531,7 +544,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       );
       setPendingLocalMigrationCount(unmigratedLocal.length);
 
-      setProjects(reconciled.projects);
+      commitProjects(reconciled.projects);
       setCustomTemplates(loadedCloudTemplates);
 
       const sessionActiveId = readSessionActiveProjectId(companyId);
@@ -589,7 +602,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
           const normalized = loadedProjects
             .map(normalizeProjectSchema)
             .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-          setProjects(normalized);
+          commitProjects(normalized);
         } else {
           const starter = createEmptyCourseProject({
             templateId: 'tpl-technical-engineering',
@@ -597,7 +610,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
             creationMode: 'brief',
             preset: BENCHMARK_PRESETS[0],
           });
-          setProjects([starter]);
+          commitProjects([starter]);
         }
         setCustomTemplates(loadedTemplates);
         setLastSavedAt(new Date().toISOString());
@@ -607,7 +620,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
           const tRaw = localStorage.getItem(FALLBACK_TEMPLATES_KEY);
           if (pRaw) {
             const parsed = JSON.parse(pRaw);
-            if (Array.isArray(parsed)) setProjects(parsed.map(normalizeProjectSchema));
+            if (Array.isArray(parsed)) commitProjects(parsed.map(normalizeProjectSchema));
           }
           if (tRaw) setCustomTemplates(JSON.parse(tRaw));
         } catch {
@@ -644,7 +657,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
               if (normalized.updatedAt) {
                 lastSyncedUpdatedAtRef.current.set(normalized.id, normalized.updatedAt);
               }
-              setProjects(prev => prev.map(p => (p.id === normalized.id ? normalized : p)));
+              commitProjects(prev => prev.map(p => (p.id === normalized.id ? normalized : p)));
             }
           } catch {
             /* ignore background cross-tab refresh failure */
@@ -739,7 +752,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
                     if (serverNorm.updatedAt) {
                       lastSyncedUpdatedAtRef.current.set(id, serverNorm.updatedAt);
                     }
-                    setProjects(prev => prev.map(p => (p.id === id ? serverNorm : p)));
+                    commitProjects(prev => prev.map(p => (p.id === id ? serverNorm : p)));
                   }
 
                   dirtyProjectIdsRef.current.delete(id);
@@ -916,7 +929,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       editRevisionRef.current.set(projectId, (editRevisionRef.current.get(projectId) || 0) + 1);
       setHasUnsavedChanges(true);
 
-      setProjects(prev => {
+      commitProjects(prev => {
         const exists = prev.some(p => p.id === projectId);
         const next = exists
           ? prev.map(p => (p.id === projectId ? restored : p))
@@ -986,7 +999,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
         void saveCloudRecoveryDraft(buildDraftForProject(companyId, enriched));
         writeSessionActiveProjectId(companyId, enriched.id);
       }
-      setProjects(prev => [enriched, ...prev]);
+      commitProjects(prev => [enriched, ...prev]);
       setActiveProjectId(enriched.id);
       setRouteState('workspace');
 
@@ -1050,13 +1063,13 @@ export function useV2Store(options?: UseV2StoreOptions) {
           editRevisionRef.current.set(projectId, (editRevisionRef.current.get(projectId) || 0) + 1);
           setHasUnsavedChanges(true);
         }
-        setProjects(prev =>
+        commitProjects(prev =>
           prev.map(p => (p.id === projectId ? { ...p, currentStage: stage } : p))
         );
       }
       setRouteState('workspace');
     },
-    [isCloudMode, companyId]
+    [isCloudMode, companyId, commitProjects]
   );
 
   const updateProject = useCallback(
@@ -1075,7 +1088,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       }
       let createdSnapshot: CourseVersionSnapshot | null = null;
 
-      setProjects(prev =>
+      commitProjects(prev =>
         prev.map(p => {
           if (p.id !== projectId) return p;
           const next = updater(p);
@@ -1133,7 +1146,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
         })();
       }
     },
-    [isCloudMode]
+    [isCloudMode, commitProjects]
   );
 
   const syncProjectFromServer = useCallback(
@@ -1148,7 +1161,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
         void clearCloudRecoveryDraft(companyId, normalized.id);
       }
       setHasUnsavedChanges(dirtyProjectIdsRef.current.size > 0);
-      setProjects(prev => {
+      commitProjects(prev => {
         const exists = prev.some(p => p.id === normalized.id);
         if (!exists) return [normalized, ...prev];
         return prev.map(p => (p.id === normalized.id ? normalized : p));
@@ -1157,7 +1170,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       setSaveState('saved');
       setSaveError(null);
     },
-    [companyId]
+    [companyId, commitProjects]
   );
 
   const loadCourseVersions = useCallback(
@@ -1178,7 +1191,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       const cloudVersions: CourseVersionSnapshot[] = Array.isArray(data.versions)
         ? data.versions
         : [];
-      setProjects(prev =>
+      commitProjects(prev =>
         prev.map(p => {
           if (p.id !== projectId) return p;
           const byId = new Map<string, CourseVersionSnapshot>();
@@ -1196,7 +1209,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       );
       return cloudVersions;
     },
-    [isCloudMode, projects]
+    [isCloudMode, projects, commitProjects]
   );
 
   const restoreProjectVersion = useCallback(
@@ -1229,7 +1242,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
         editRevisionRef.current.set(projectId, (editRevisionRef.current.get(projectId) || 0) + 1);
         setHasUnsavedChanges(true);
       }
-      setProjects(prev => prev.map(p => (p.id === projectId ? restored : p)));
+      commitProjects(prev => prev.map(p => (p.id === projectId ? restored : p)));
 
       if (isCloudMode) {
         void (async () => {
@@ -1288,7 +1301,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
         setHasUnsavedChanges(true);
         void saveCloudRecoveryDraft(buildDraftForProject(companyId, copy));
       }
-      setProjects(prev => [copy, ...prev]);
+      commitProjects(prev => [copy, ...prev]);
 
       if (isCloudMode && companyId) {
         const dupPromise = (async () => {
@@ -1343,7 +1356,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       if (companyId) {
         void clearCloudRecoveryDraft(companyId, projectId);
       }
-      setProjects(prev => prev.filter(p => p.id !== projectId));
+      commitProjects(prev => prev.filter(p => p.id !== projectId));
       if (activeProjectId === projectId) {
         setActiveProjectId(null);
         if (companyId) writeSessionActiveProjectId(companyId, null);
@@ -1361,14 +1374,14 @@ export function useV2Store(options?: UseV2StoreOptions) {
             }
           } catch (err: any) {
             if (removed) {
-              setProjects(prev => [removed, ...prev]);
+              commitProjects(prev => [removed, ...prev]);
             }
             setSaveError(err?.message || 'Failed to delete course from cloud.');
           }
         })();
       }
     },
-    [projects, activeProjectId, isCloudMode, companyId]
+    [projects, activeProjectId, isCloudMode, companyId, commitProjects]
   );
 
   const saveTemplate = useCallback(
@@ -1517,7 +1530,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
           .map(normalizeProjectSchema);
         importedProjects.push(...incoming);
         if (incoming.length > 0) {
-          setProjects(prev => [...incoming, ...prev]);
+          commitProjects(prev => [...incoming, ...prev]);
         }
       }
       if (Array.isArray(parsed?.customTemplates)) {
