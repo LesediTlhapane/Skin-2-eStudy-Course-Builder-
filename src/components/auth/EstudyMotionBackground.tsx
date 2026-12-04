@@ -636,12 +636,13 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                 height: `max(100vh, calc(100vw * ${MCB_HEIGHT} / ${MCB_WIDTH}))`,
               }}
             >
-              {/* Layer 1: Master Course Builder High-Res Artwork */}
+              {/* Layer 1: Master Course Builder High-Res Artwork (brightness calibrated for low glare) */}
               <img
                 src={MCB_BACKDROP_SRC}
                 alt="eStudy Master Course Builder interactive scene"
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-fill select-none"
+                style={{ filter: 'brightness(0.76) contrast(1.06)' }}
                 draggable={false}
               />
 
@@ -651,7 +652,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                 viewBox={`0 0 ${MCB_WIDTH} ${MCB_HEIGHT}`}
                 fill="none"
                 style={{
-                  opacity: prefersReducedMotion ? 0.35 : 0.25 + effectStrength * 0.72,
+                  opacity: prefersReducedMotion ? 0.28 : 0.2 + effectStrength * 0.55,
                   mixBlendMode: 'screen',
                 }}
               >
@@ -738,7 +739,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
               {/* Layer 3A: Intense Central Contact Spark Core & Expanding Electric-Blue Wave Rings */}
               <div
                 style={{
-                  opacity: prefersReducedMotion ? 0.55 : 0.35 + effectStrength * 0.65,
+                  opacity: prefersReducedMotion ? 0.42 : 0.28 + effectStrength * 0.48,
                   mixBlendMode: 'screen',
                 }}
               >
@@ -748,11 +749,11 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                   style={{
                     left: `${CONTACT_X_RATIO * 100}%`,
                     top: `${CONTACT_Y_RATIO * 100}%`,
-                    width: '18%',
+                    width: '15%',
                     aspectRatio: '1 / 1',
                     transform: 'translate(-50%, -50%)',
                     background:
-                      'radial-gradient(circle, rgba(224,247,255,0.95) 0%, rgba(56,189,248,0.68) 26%, rgba(14,165,233,0.22) 55%, rgba(14,165,233,0) 76%)',
+                      'radial-gradient(circle, rgba(224,247,255,0.72) 0%, rgba(56,189,248,0.5) 28%, rgba(14,165,233,0.16) 56%, rgba(14,165,233,0) 76%)',
                     filter: 'blur(8px)',
                   }}
                 />
@@ -763,12 +764,12 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                   style={{
                     left: `${CONTACT_X_RATIO * 100}%`,
                     top: `${CONTACT_Y_RATIO * 100}%`,
-                    width: '5.5%',
+                    width: '4.2%',
                     aspectRatio: '1 / 1',
                     transform: 'translate(-50%, -50%)',
                     animationDelay: '-1.2s',
                     background:
-                      'radial-gradient(circle, rgba(255,255,255,1) 0%, rgba(186,230,253,0.92) 40%, rgba(56,189,248,0) 75%)',
+                      'radial-gradient(circle, rgba(255,255,255,0.85) 0%, rgba(186,230,253,0.72) 42%, rgba(56,189,248,0) 75%)',
                   }}
                 />
 
@@ -781,12 +782,12 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                       style={{
                         left: `${CONTACT_X_RATIO * 100}%`,
                         top: `${CONTACT_Y_RATIO * 100}%`,
-                        width: '12%',
+                        width: '11%',
                         aspectRatio: '1 / 1',
                         animationDelay: `${delay}s`,
-                        border: '1.5px solid rgba(125, 211, 252, 0.72)',
+                        border: '1.5px solid rgba(125, 211, 252, 0.56)',
                         boxShadow:
-                          '0 0 18px 2px rgba(56, 189, 248, 0.45), inset 0 0 12px rgba(186, 230, 253, 0.35)',
+                          '0 0 14px 1px rgba(56, 189, 248, 0.32), inset 0 0 10px rgba(186, 230, 253, 0.24)',
                       }}
                     />
                   ))}
@@ -801,7 +802,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                   width: '34.5%',
                   height: '24.5%',
                   mixBlendMode: 'screen',
-                  opacity: prefersReducedMotion ? 0.25 : 0.3 + effectStrength * 0.7,
+                  opacity: prefersReducedMotion ? 0.18 : 0.22 + effectStrength * 0.45,
                   WebkitMaskImage:
                     'radial-gradient(ellipse 68% 64% at 48% 50%, rgba(0,0,0,1) 36%, rgba(0,0,0,0) 96%)',
                   maskImage:
@@ -812,7 +813,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                   className={`absolute inset-0 ${prefersReducedMotion ? '' : 'estudy-logo-breathe'}`}
                   style={{
                     background:
-                      'radial-gradient(ellipse 65% 55% at 48% 48%, rgba(125,211,252,0.22) 0%, rgba(69,204,66,0.10) 45%, transparent 78%)',
+                      'radial-gradient(ellipse 65% 55% at 48% 48%, rgba(125,211,252,0.16) 0%, rgba(69,204,66,0.08) 45%, transparent 78%)',
                   }}
                 />
                 {!prefersReducedMotion && (
@@ -820,7 +821,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                     className="absolute -inset-y-6 left-0 w-1/2 estudy-logo-shimmer"
                     style={{
                       background:
-                        'linear-gradient(105deg, transparent 15%, rgba(186,230,253,0.18) 42%, rgba(255,255,255,0.42) 50%, rgba(134,239,172,0.16) 58%, transparent 85%)',
+                        'linear-gradient(105deg, transparent 15%, rgba(186,230,253,0.14) 42%, rgba(255,255,255,0.28) 50%, rgba(134,239,172,0.12) 58%, transparent 85%)',
                       filter: 'blur(6px)',
                     }}
                   />
@@ -846,7 +847,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
             className="absolute inset-0"
             style={{
               background:
-                'radial-gradient(ellipse 38% 22% at 94% 4%, rgba(2,14,36,0.48) 0%, transparent 100%)',
+                'radial-gradient(ellipse 38% 22% at 94% 4%, rgba(2,14,36,0.42) 0%, transparent 100%), linear-gradient(180deg, rgba(2,12,32,0.28) 0%, rgba(2,12,32,0.18) 50%, rgba(2,10,28,0.34) 100%)',
             }}
           />
         ) : (
