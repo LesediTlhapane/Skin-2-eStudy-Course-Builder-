@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { SlidersHorizontal, X } from 'lucide-react';
+import { Minus, Plus, SlidersHorizontal, Sun, X } from 'lucide-react';
 
 export const MCB_BACKDROP_SRC = '/src/assets/MCB.jpg';
 export const AUTH_MOTION_INTENSITY_KEY = 'estudy_auth_mcb_motion_v2';
@@ -7,6 +7,12 @@ export const DEFAULT_MOTION_INTENSITY = 75;
 export const MIN_MOTION_INTENSITY = 15;
 export const MAX_MOTION_INTENSITY = 100;
 export const MOTION_INTENSITY_STEP = 5;
+
+export const AUTH_BRIGHTNESS_KEY = 'estudy_auth_mcb_brightness_v1';
+export const DEFAULT_BRIGHTNESS = 75;
+export const MIN_BRIGHTNESS = 30;
+export const MAX_BRIGHTNESS = 100;
+export const BRIGHTNESS_STEP = 5;
 
 // Exact MCB.jpg native resolution (2752 x 1536) and fingertip contact anchor
 const MCB_WIDTH = 2752;
@@ -36,6 +42,33 @@ export function readStoredMotionIntensity(): number {
 export function saveStoredMotionIntensity(intensity: number): void {
   try {
     localStorage.setItem(AUTH_MOTION_INTENSITY_KEY, String(clampMotionIntensity(intensity)));
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function clampBrightness(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_BRIGHTNESS;
+  const clamped = Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, num));
+  return Math.round(clamped / BRIGHTNESS_STEP) * BRIGHTNESS_STEP;
+}
+
+export function readStoredBrightness(): number {
+  try {
+    const raw = localStorage.getItem(AUTH_BRIGHTNESS_KEY);
+    if (raw !== null) {
+      return clampBrightness(raw);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return DEFAULT_BRIGHTNESS;
+}
+
+export function saveStoredBrightness(brightness: number): void {
+  try {
+    localStorage.setItem(AUTH_BRIGHTNESS_KEY, String(clampBrightness(brightness)));
   } catch {
     // ignore storage restrictions
   }
@@ -254,15 +287,23 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
 }) => {
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [brightness, setBrightness] = useState<number>(() => readStoredBrightness());
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const parallaxStageRef = useRef<HTMLDivElement | null>(null);
-  const parallaxOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const clampedIntensity = clampMotionIntensity(intensity);
+  const clampedBrightness = clampBrightness(brightness);
+  const brightnessFactor = clampedBrightness / 100;
+  const dimOverlayStrength = Math.max(0.06, (100 - clampedBrightness) * 0.0082);
   const effectStrength = clampedIntensity / 100;
   const strengthRef = useRef(effectStrength);
   strengthRef.current = effectStrength;
+
+  const handleBrightnessChange = (nextRaw: number) => {
+    const next = clampBrightness(nextRaw);
+    setBrightness(next);
+    saveStoredBrightness(next);
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -272,60 +313,6 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
     mq.addEventListener?.('change', listener);
     return () => mq.removeEventListener?.('change', listener);
   }, []);
-
-  // Smooth damped mouse parallax (GPU-only translate3d, pauses cleanly for reduced-motion)
-  useEffect(() => {
-    if (prefersReducedMotion || typeof window === 'undefined') {
-      if (parallaxStageRef.current) parallaxStageRef.current.style.transform = '';
-      if (parallaxOverlayRef.current) parallaxOverlayRef.current.style.transform = '';
-      return;
-    }
-
-    const canHover = window.matchMedia?.('(hover: hover)').matches ?? true;
-    if (!canHover) return;
-
-    let targetX = 0;
-    let targetY = 0;
-    let currentX = 0;
-    let currentY = 0;
-    let rafId = 0;
-
-    const handlePointerMove = (e: PointerEvent) => {
-      const nx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
-      const ny = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
-      targetX = Math.max(-1, Math.min(1, nx));
-      targetY = Math.max(-1, Math.min(1, ny));
-    };
-
-    const handlePointerLeave = () => {
-      targetX = 0;
-      targetY = 0;
-    };
-
-    const step = () => {
-      currentX += (targetX - currentX) * 0.045;
-      currentY += (targetY - currentY) * 0.045;
-
-      const amp = 0.55 + strengthRef.current * 0.55;
-      if (parallaxStageRef.current) {
-        parallaxStageRef.current.style.transform = `translate3d(${(-currentX * 14 * amp).toFixed(2)}px, ${(-currentY * 10 * amp).toFixed(2)}px, 0)`;
-      }
-      if (parallaxOverlayRef.current) {
-        parallaxOverlayRef.current.style.transform = `translate3d(${(-currentX * 22 * amp).toFixed(2)}px, ${(-currentY * 16 * amp).toFixed(2)}px, 0)`;
-      }
-      rafId = window.requestAnimationFrame(step);
-    };
-
-    window.addEventListener('pointermove', handlePointerMove, { passive: true });
-    window.addEventListener('pointerleave', handlePointerLeave);
-    rafId = window.requestAnimationFrame(step);
-
-    return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerleave', handlePointerLeave);
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [prefersReducedMotion]);
 
   // Interactive MCB Digital Ecosystem Canvas (sparks, emitted educational icons, binary/code particles, embers)
   useEffect(() => {
@@ -620,14 +607,10 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
         aria-hidden="true"
         className="fixed inset-0 z-0 pointer-events-none select-none overflow-hidden"
       >
-        {/* Parallax & Slow Cinematic Camera Drift Container */}
+        {/* Slow Cinematic Camera Drift Container */}
         <div
-          ref={parallaxStageRef}
-          className="absolute inset-0 transition-transform duration-75 ease-out"
+          className={`absolute inset-0 ${prefersReducedMotion ? '' : 'estudy-camera-drift'}`}
         >
-          <div
-            className={`absolute inset-0 ${prefersReducedMotion ? '' : 'estudy-camera-drift'}`}
-          >
             {/* Aspect-locked 2752:1536 stage so every effect aligns 1:1 with MCB.jpg pixels */}
             <div
               className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
@@ -636,13 +619,13 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                 height: `max(100vh, calc(100vw * ${MCB_HEIGHT} / ${MCB_WIDTH}))`,
               }}
             >
-              {/* Layer 1: Master Course Builder High-Res Artwork (brightness calibrated for low glare) */}
+              {/* Layer 1: Master Course Builder High-Res Artwork (user-adjustable brightness) */}
               <img
                 src={MCB_BACKDROP_SRC}
                 alt="eStudy Master Course Builder interactive scene"
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-fill select-none"
-                style={{ filter: 'brightness(0.76) contrast(1.06)' }}
+                className="w-full h-full object-fill select-none transition-[filter] duration-150 ease-out"
+                style={{ filter: `brightness(${brightnessFactor.toFixed(2)}) contrast(1.06)` }}
                 draggable={false}
               />
 
@@ -739,7 +722,9 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
               {/* Layer 3A: Intense Central Contact Spark Core & Expanding Electric-Blue Wave Rings */}
               <div
                 style={{
-                  opacity: prefersReducedMotion ? 0.42 : 0.28 + effectStrength * 0.48,
+                  opacity:
+                    (prefersReducedMotion ? 0.42 : 0.28 + effectStrength * 0.48) *
+                    (0.45 + brightnessFactor * 0.55),
                   mixBlendMode: 'screen',
                 }}
               >
@@ -828,11 +813,8 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                 )}
               </div>
 
-              {/* Layer 4: Foreground Parallax Depth Canvas (Sparks, Emitted Educational Icons, Binary & Embers) */}
-              <div
-                ref={parallaxOverlayRef}
-                className="absolute inset-0 transition-transform duration-75 ease-out"
-              >
+              {/* Layer 4: Foreground Depth Canvas (Sparks, Emitted Educational Icons, Binary & Embers) */}
+              <div className="absolute inset-0">
                 <canvas
                   ref={canvasRef}
                   className="w-full h-full block"
@@ -840,14 +822,16 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
               </div>
             </div>
           </div>
-        </div>
 
         {scrimMode === 'minimal' ? (
           <div
-            className="absolute inset-0"
+            className="absolute inset-0 transition-opacity duration-150 ease-out"
             style={{
-              background:
-                'radial-gradient(ellipse 38% 22% at 94% 4%, rgba(2,14,36,0.42) 0%, transparent 100%), linear-gradient(180deg, rgba(2,12,32,0.28) 0%, rgba(2,12,32,0.18) 50%, rgba(2,10,28,0.34) 100%)',
+              background: `radial-gradient(ellipse 38% 22% at 94% 4%, rgba(2,14,36,0.42) 0%, transparent 100%), linear-gradient(180deg, rgba(2,12,32,${dimOverlayStrength.toFixed(
+                3
+              )}) 0%, rgba(2,12,32,${(dimOverlayStrength * 0.72).toFixed(
+                3
+              )}) 50%, rgba(2,10,28,${Math.min(0.8, dimOverlayStrength * 1.15).toFixed(3)}) 100%)`,
             }}
           />
         ) : (
@@ -879,34 +863,96 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
         {children}
       </div>
 
-      {/* Discreet Bottom-Right Motion Intensity Control */}
+      {/* Discreet Bottom-Right Motion & Brightness Controls */}
       <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
         {settingsOpen && (
           <div
             role="dialog"
-            aria-label="Background Motion Settings"
-            className="w-72 bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl shadow-xl p-4 space-y-3 text-slate-900"
+            aria-label="Front Page Motion and Brightness Settings"
+            className="w-80 bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl shadow-xl p-4 space-y-4 text-slate-900"
           >
-            <div className="flex items-center justify-between gap-2">
+            {/* Header */}
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
               <span className="text-xs font-bold text-[#052B66]">
-                Scene Motion Intensity
+                Display &amp; Motion Controls
               </span>
-              <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close display controls"
+                className="p-1 text-slate-400 hover:text-[#052B66] rounded cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Page Brightness Increase / Decrease Bar */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Sun className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  <span className="text-xs font-bold text-[#052B66]">
+                    Page Brightness
+                  </span>
+                </div>
                 <span className="text-xs font-bold text-[#052B66] bg-[#45CC42]/20 px-2 py-0.5 rounded tabular-nums">
-                  {clampedIntensity}%
+                  {clampedBrightness}%
                 </span>
+              </div>
+
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setSettingsOpen(false)}
-                  aria-label="Close motion settings"
-                  className="p-1 text-slate-400 hover:text-[#052B66] rounded cursor-pointer"
+                  onClick={() => handleBrightnessChange(clampedBrightness - BRIGHTNESS_STEP)}
+                  disabled={clampedBrightness <= MIN_BRIGHTNESS}
+                  aria-label="Decrease brightness"
+                  className="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 flex items-center justify-center text-[#052B66] cursor-pointer shrink-0"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <Minus className="w-3.5 h-3.5" />
                 </button>
+                <label htmlFor="auth-page-brightness-slider" className="sr-only">
+                  Page Brightness ({clampedBrightness}%)
+                </label>
+                <input
+                  id="auth-page-brightness-slider"
+                  type="range"
+                  min={MIN_BRIGHTNESS}
+                  max={MAX_BRIGHTNESS}
+                  step={BRIGHTNESS_STEP}
+                  value={clampedBrightness}
+                  onChange={e => handleBrightnessChange(Number(e.target.value))}
+                  aria-valuetext={`${clampedBrightness}%`}
+                  className="flex-1 accent-[#45CC42] cursor-pointer h-2 bg-slate-200 rounded-lg"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleBrightnessChange(clampedBrightness + BRIGHTNESS_STEP)}
+                  disabled={clampedBrightness >= MAX_BRIGHTNESS}
+                  aria-label="Increase brightness"
+                  className="w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 flex items-center justify-center text-[#052B66] cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex justify-between text-[10px] font-medium text-slate-500 tabular-nums px-9">
+                <span>30%</span>
+                <span>55%</span>
+                <span>75%</span>
+                <span>100%</span>
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            {/* Motion Intensity Bar */}
+            <div className="space-y-1.5 pt-2 border-t border-slate-100">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#052B66]">
+                  Scene Motion Intensity
+                </span>
+                <span className="text-xs font-bold text-[#052B66] bg-[#45CC42]/20 px-2 py-0.5 rounded tabular-nums">
+                  {clampedIntensity}%
+                </span>
+              </div>
+
               <label htmlFor="auth-motion-intensity-slider" className="sr-only">
                 Scene Motion Intensity ({clampedIntensity}%)
               </label>
@@ -937,17 +983,33 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(v => !v)}
-          aria-expanded={settingsOpen}
-          aria-label="Adjust background motion intensity"
-          className="px-3 py-2 rounded-xl bg-[#041D47]/85 hover:bg-[#052B66] backdrop-blur-md border border-sky-300/30 shadow-lg text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#45CC42]"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#45CC42]" />
-          <span className="hidden sm:inline">Motion</span>
-          <span className="font-mono font-bold tabular-nums text-sky-200">{clampedIntensity}%</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(v => !v)}
+            aria-expanded={settingsOpen}
+            aria-label="Adjust page brightness"
+            className="px-2.5 py-2 rounded-xl bg-[#041D47]/85 hover:bg-[#052B66] backdrop-blur-md border border-sky-300/30 shadow-lg text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#45CC42]"
+          >
+            <Sun className="w-3.5 h-3.5 text-amber-300" />
+            <span className="hidden sm:inline">Brightness</span>
+            <span className="font-mono font-bold tabular-nums text-sky-200">
+              {clampedBrightness}%
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(v => !v)}
+            aria-expanded={settingsOpen}
+            aria-label="Adjust scene motion intensity"
+            className="px-3 py-2 rounded-xl bg-[#041D47]/85 hover:bg-[#052B66] backdrop-blur-md border border-sky-300/30 shadow-lg text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#45CC42]"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#45CC42]" />
+            <span className="hidden sm:inline">Motion</span>
+            <span className="font-mono font-bold tabular-nums text-sky-200">{clampedIntensity}%</span>
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -13,10 +13,14 @@ import {
   WORKSPACE_BACKGROUND_ASSETS,
 } from '../src/utils/brandTheme.js';
 import {
+  clampBrightness,
   clampMotionIntensity,
+  DEFAULT_BRIGHTNESS,
   DEFAULT_MOTION_INTENSITY,
+  MAX_BRIGHTNESS,
   MAX_MOTION_INTENSITY,
   MCB_BACKDROP_SRC,
+  MIN_BRIGHTNESS,
   MIN_MOTION_INTENSITY,
 } from '../src/components/auth/EstudyMotionBackground.js';
 import { SYSTEM_TEMPLATES } from '../src/data/templates.js';
@@ -650,5 +654,10 @@ describe('Company Branding Persistence, Logo Validation & Export Logo Audit', ()
     expect(clampMotionIntensity(140)).toBe(MAX_MOTION_INTENSITY);
     expect(clampMotionIntensity(63)).toBe(65);
     expect(clampMotionIntensity(Number.NaN)).toBe(DEFAULT_MOTION_INTENSITY);
+
+    expect(clampBrightness(5)).toBe(MIN_BRIGHTNESS);
+    expect(clampBrightness(150)).toBe(MAX_BRIGHTNESS);
+    expect(clampBrightness(62)).toBe(60);
+    expect(clampBrightness(Number.NaN)).toBe(DEFAULT_BRIGHTNESS);
   });
 });
