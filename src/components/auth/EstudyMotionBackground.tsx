@@ -1,11 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { SlidersHorizontal, X } from 'lucide-react';
 
-export const AUTH_MOTION_INTENSITY_KEY = 'estudy_auth_motion_intensity';
-export const DEFAULT_MOTION_INTENSITY = 25;
-export const MIN_MOTION_INTENSITY = 10;
-export const MAX_MOTION_INTENSITY = 55;
+export const MCB_BACKDROP_SRC = '/src/assets/MCB.jpg';
+export const AUTH_MOTION_INTENSITY_KEY = 'estudy_auth_mcb_motion_v2';
+export const DEFAULT_MOTION_INTENSITY = 75;
+export const MIN_MOTION_INTENSITY = 15;
+export const MAX_MOTION_INTENSITY = 100;
 export const MOTION_INTENSITY_STEP = 5;
+
+// Exact MCB.jpg native resolution (2752 x 1536) and fingertip contact anchor
+const MCB_WIDTH = 2752;
+const MCB_HEIGHT = 1536;
+const CONTACT_X_RATIO = 0.506;
+const CONTACT_Y_RATIO = 0.52;
 
 export function clampMotionIntensity(value: unknown): number {
   const num = Number(value);
@@ -34,36 +41,228 @@ export function saveStoredMotionIntensity(intensity: number): void {
   }
 }
 
-const DIGITAL_PARTICLES = [
-  { id: 'p1', left: '8%', top: '18%', size: 5, dur: '19s', delay: '-2s', tone: 'green' },
-  { id: 'p2', left: '16%', top: '72%', size: 4, dur: '23s', delay: '-6s', tone: 'blue' },
-  { id: 'p3', left: '24%', top: '34%', size: 6, dur: '21s', delay: '-11s', tone: 'green' },
-  { id: 'p4', left: '31%', top: '82%', size: 3.5, dur: '17s', delay: '-4s', tone: 'blue' },
-  { id: 'p5', left: '42%', top: '14%', size: 4.5, dur: '24s', delay: '-9s', tone: 'blue' },
-  { id: 'p6', left: '53%', top: '86%', size: 5, dur: '20s', delay: '-13s', tone: 'green' },
-  { id: 'p7', left: '64%', top: '20%', size: 4, dur: '18s', delay: '-3s', tone: 'green' },
-  { id: 'p8', left: '72%', top: '64%', size: 6, dur: '25s', delay: '-7s', tone: 'blue' },
-  { id: 'p9', left: '79%', top: '28%', size: 4.5, dur: '22s', delay: '-14s', tone: 'green' },
-  { id: 'p10', left: '88%', top: '76%', size: 5.5, dur: '19s', delay: '-5s', tone: 'green' },
-  { id: 'p11', left: '92%', top: '40%', size: 3.5, dur: '24s', delay: '-10s', tone: 'blue' },
-  { id: 'p12', left: '12%', top: '48%', size: 4, dur: '20s', delay: '-8s', tone: 'blue' },
-  { id: 'p13', left: '48%', top: '58%', size: 3.5, dur: '26s', delay: '-15s', tone: 'green' },
-  { id: 'p14', left: '84%', top: '15%', size: 4, dur: '21s', delay: '-1s', tone: 'blue' },
-] as const;
+type EducationalIconKind = 'paper' | 'cap' | 'uibox' | 'book';
+
+interface SparkParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  hue: 'cyan' | 'ice' | 'blue';
+  curve: number;
+}
+
+interface EmittedIcon {
+  kind: EducationalIconKind;
+  startX: number;
+  startY: number;
+  driftX: number;
+  driftY: number;
+  arcOffset: number;
+  life: number;
+  maxLife: number;
+  baseSize: number;
+  tilt: number;
+  tiltSpeed: number;
+  accent: 'cyan' | 'green';
+}
+
+interface AtmosphereToken {
+  text: string;
+  x: number;
+  y: number;
+  vy: number;
+  vx: number;
+  phase: number;
+  size: number;
+  alpha: number;
+}
+
+interface EmberParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  phase: number;
+  alpha: number;
+}
 
 interface EstudyMotionBackgroundProps {
   intensity: number;
   onChangeIntensity: (next: number) => void;
+  align?: 'right' | 'center';
+  scrimMode?: 'minimal' | 'balanced';
   children: React.ReactNode;
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function drawEducationalIcon(
+  ctx: CanvasRenderingContext2D,
+  icon: EmittedIcon,
+  x: number,
+  y: number,
+  scale: number,
+  alpha: number
+) {
+  const s = icon.baseSize * scale;
+  const strokeMain =
+    icon.accent === 'green'
+      ? `rgba(110, 231, 183, ${alpha})`
+      : `rgba(125, 211, 252, ${alpha})`;
+  const fillGlow =
+    icon.accent === 'green'
+      ? `rgba(16, 185, 129, ${alpha * 0.18})`
+      : `rgba(14, 165, 233, ${alpha * 0.2})`;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(icon.tilt);
+  ctx.lineWidth = Math.max(1.1, s * 0.065);
+  ctx.strokeStyle = strokeMain;
+  ctx.fillStyle = fillGlow;
+  ctx.shadowColor =
+    icon.accent === 'green'
+      ? `rgba(69, 204, 66, ${alpha * 0.7})`
+      : `rgba(56, 189, 248, ${alpha * 0.85})`;
+  ctx.shadowBlur = 14;
+
+  if (icon.kind === 'paper') {
+    const w = s * 0.78;
+    const h = s * 1.0;
+    const fold = s * 0.22;
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, -h / 2);
+    ctx.lineTo(w / 2 - fold, -h / 2);
+    ctx.lineTo(w / 2, -h / 2 + fold);
+    ctx.lineTo(w / 2, h / 2);
+    ctx.lineTo(-w / 2, h / 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Text lines inside the paper
+    ctx.shadowBlur = 4;
+    ctx.beginPath();
+    for (let i = 0; i < 3; i++) {
+      const ly = -h * 0.12 + i * (s * 0.18);
+      const lw = i === 2 ? w * 0.44 : w * 0.62;
+      ctx.moveTo(-w * 0.31, ly);
+      ctx.lineTo(-w * 0.31 + lw, ly);
+    }
+    ctx.stroke();
+  } else if (icon.kind === 'cap') {
+    // Graduation cap diamond top
+    const rw = s * 0.68;
+    const rh = s * 0.34;
+    ctx.beginPath();
+    ctx.moveTo(0, -rh);
+    ctx.lineTo(rw, 0);
+    ctx.lineTo(0, rh);
+    ctx.lineTo(-rw, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Cap crown base
+    ctx.beginPath();
+    ctx.moveTo(-rw * 0.55, rh * 0.28);
+    ctx.lineTo(-rw * 0.55, rh * 1.15);
+    ctx.quadraticCurveTo(0, rh * 1.55, rw * 0.55, rh * 1.15);
+    ctx.lineTo(rw * 0.55, rh * 0.28);
+    ctx.stroke();
+
+    // Tassel drop
+    ctx.beginPath();
+    ctx.moveTo(rw * 0.78, rh * 0.12);
+    ctx.lineTo(rw * 0.78, rh * 1.15);
+    ctx.stroke();
+  } else if (icon.kind === 'uibox') {
+    const w = s * 1.15;
+    const h = s * 0.78;
+    drawRoundedRectPath(ctx, -w / 2, -h / 2, w, h, s * 0.14);
+    ctx.fill();
+    ctx.stroke();
+
+    // Header divider & content bars
+    ctx.shadowBlur = 4;
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, -h * 0.18);
+    ctx.lineTo(w / 2, -h * 0.18);
+    ctx.moveTo(-w * 0.32, h * 0.08);
+    ctx.lineTo(w * 0.28, h * 0.08);
+    ctx.moveTo(-w * 0.32, h * 0.28);
+    ctx.lineTo(w * 0.1, h * 0.28);
+    ctx.stroke();
+
+    // Tiny status accent dot inside UI header
+    ctx.fillStyle = `rgba(69, 204, 66, ${alpha * 0.9})`;
+    ctx.beginPath();
+    ctx.arc(-w * 0.34, -h * 0.34, s * 0.055, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Open glowing book
+    const w = s * 0.54;
+    const h = s * 0.72;
+    ctx.beginPath();
+    ctx.moveTo(0, -h * 0.38);
+    ctx.quadraticCurveTo(-w * 0.55, -h * 0.55, -w, -h * 0.32);
+    ctx.lineTo(-w, h * 0.45);
+    ctx.quadraticCurveTo(-w * 0.55, h * 0.26, 0, h * 0.45);
+    ctx.quadraticCurveTo(w * 0.55, h * 0.26, w, h * 0.45);
+    ctx.lineTo(w, -h * 0.32);
+    ctx.quadraticCurveTo(w * 0.55, -h * 0.55, 0, -h * 0.38);
+    ctx.moveTo(0, -h * 0.38);
+    ctx.lineTo(0, h * 0.45);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.restore();
 }
 
 export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
   intensity,
   onChangeIntensity,
+  align = 'center',
+  scrimMode = 'minimal',
   children,
 }) => {
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const parallaxStageRef = useRef<HTMLDivElement | null>(null);
+  const parallaxOverlayRef = useRef<HTMLDivElement | null>(null);
+
+  const clampedIntensity = clampMotionIntensity(intensity);
+  const effectStrength = clampedIntensity / 100;
+  const strengthRef = useRef(effectStrength);
+  strengthRef.current = effectStrength;
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -74,193 +273,612 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
     return () => mq.removeEventListener?.('change', listener);
   }, []);
 
-  // Boost base visibility slightly at higher percentages while keeping strict proportional mapping (0.10 to 0.55)
-  const motionOpacity = clampMotionIntensity(intensity) / 100;
+  // Smooth damped mouse parallax (GPU-only translate3d, pauses cleanly for reduced-motion)
+  useEffect(() => {
+    if (prefersReducedMotion || typeof window === 'undefined') {
+      if (parallaxStageRef.current) parallaxStageRef.current.style.transform = '';
+      if (parallaxOverlayRef.current) parallaxOverlayRef.current.style.transform = '';
+      return;
+    }
+
+    const canHover = window.matchMedia?.('(hover: hover)').matches ?? true;
+    if (!canHover) return;
+
+    let targetX = 0;
+    let targetY = 0;
+    let currentX = 0;
+    let currentY = 0;
+    let rafId = 0;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const nx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+      const ny = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+      targetX = Math.max(-1, Math.min(1, nx));
+      targetY = Math.max(-1, Math.min(1, ny));
+    };
+
+    const handlePointerLeave = () => {
+      targetX = 0;
+      targetY = 0;
+    };
+
+    const step = () => {
+      currentX += (targetX - currentX) * 0.045;
+      currentY += (targetY - currentY) * 0.045;
+
+      const amp = 0.55 + strengthRef.current * 0.55;
+      if (parallaxStageRef.current) {
+        parallaxStageRef.current.style.transform = `translate3d(${(-currentX * 14 * amp).toFixed(2)}px, ${(-currentY * 10 * amp).toFixed(2)}px, 0)`;
+      }
+      if (parallaxOverlayRef.current) {
+        parallaxOverlayRef.current.style.transform = `translate3d(${(-currentX * 22 * amp).toFixed(2)}px, ${(-currentY * 16 * amp).toFixed(2)}px, 0)`;
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerleave', handlePointerLeave);
+    rafId = window.requestAnimationFrame(step);
+
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerleave', handlePointerLeave);
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [prefersReducedMotion]);
+
+  // Interactive MCB Digital Ecosystem Canvas (sparks, emitted educational icons, binary/code particles, embers)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || prefersReducedMotion || typeof window === 'undefined') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let width = 0;
+    let height = 0;
+    let rafId = 0;
+    let lastTime = performance.now();
+    let sparkWaveTimer = 0;
+    let iconSpawnTimer = 0;
+
+    const codeLexicon = ['0', '1', '0', '1', '{ }', '</>', '[ ]', 'while', '01', '10', '∑'];
+    const iconKinds: EducationalIconKind[] = ['paper', 'cap', 'uibox', 'book'];
+
+    const sparks: SparkParticle[] = [];
+    const icons: EmittedIcon[] = [];
+    const tokens: AtmosphereToken[] = [];
+    const embers: EmberParticle[] = [];
+
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = rect.width;
+      height = rect.height;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    resize();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    if (ro) ro.observe(canvas);
+    window.addEventListener('resize', resize);
+
+    const seedAtmosphere = () => {
+      tokens.length = 0;
+      for (let i = 0; i < 36; i++) {
+        tokens.push({
+          text: codeLexicon[i % codeLexicon.length],
+          x: 0.22 + Math.random() * 0.68,
+          y: 0.08 + Math.random() * 0.84,
+          vy: -(0.0055 + Math.random() * 0.0095),
+          vx: (Math.random() - 0.5) * 0.004,
+          phase: Math.random() * Math.PI * 2,
+          size: 10 + Math.random() * 4.5,
+          alpha: 0.24 + Math.random() * 0.42,
+        });
+      }
+
+      embers.length = 0;
+      for (let i = 0; i < 22; i++) {
+        embers.push({
+          x: 0.04 + Math.random() * 0.92,
+          y: 0.1 + Math.random() * 0.86,
+          vx: (Math.random() - 0.35) * 0.008,
+          vy: -(0.007 + Math.random() * 0.012),
+          radius: 1.5 + Math.random() * 2.4,
+          phase: Math.random() * Math.PI * 2,
+          alpha: 0.35 + Math.random() * 0.5,
+        });
+      }
+    };
+
+    const spawnSparkBurst = (count: number, speedScale = 1) => {
+      if (width <= 0 || height <= 0) return;
+      const cx = width * CONTACT_X_RATIO;
+      const cy = height * CONTACT_Y_RATIO;
+      const hues: SparkParticle['hue'][] = ['cyan', 'ice', 'blue'];
+
+      for (let i = 0; i < count; i++) {
+        // Slightly bias upward & outward from the finger contact plane
+        const angle = Math.random() * Math.PI * 2;
+        const speed = (38 + Math.random() * 145) * speedScale * (width / 1440);
+        sparks.push({
+          x: cx + (Math.random() - 0.5) * 8,
+          y: cy + (Math.random() - 0.5) * 8,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 10,
+          life: 0,
+          maxLife: 0.85 + Math.random() * 1.15,
+          size: 1.2 + Math.random() * 2.1,
+          hue: hues[i % hues.length],
+          curve: (Math.random() - 0.5) * 0.9,
+        });
+      }
+    };
+
+    const spawnEducationalIcon = (initialProgress = 0) => {
+      if (width <= 0 || height <= 0) return;
+      // Radiate primarily up and outward across the creative digital sky (avoid covering far-left logo)
+      const dirChoice = Math.random();
+      const angle =
+        dirChoice < 0.72
+          ? -Math.PI * (0.08 + Math.random() * 0.62) // upper-right to upper-center fan
+          : -Math.PI * (0.65 + Math.random() * 0.25); // upper-center-left gentle rise
+      const dist = (0.14 + Math.random() * 0.22) * Math.min(width, height * 1.5);
+      icons.push({
+        kind: iconKinds[Math.floor(Math.random() * iconKinds.length)],
+        startX: CONTACT_X_RATIO,
+        startY: CONTACT_Y_RATIO,
+        driftX: (Math.cos(angle) * dist) / Math.max(1, width),
+        driftY: (Math.sin(angle) * dist - 0.04 * height) / Math.max(1, height),
+        arcOffset: (Math.random() - 0.5) * 0.045,
+        life: initialProgress * 7.2,
+        maxLife: 6.8 + Math.random() * 2.8,
+        baseSize: Math.max(18, Math.min(28, width * 0.0175)),
+        tilt: (Math.random() - 0.5) * 0.22,
+        tiltSpeed: (Math.random() - 0.5) * 0.055,
+        accent: Math.random() < 0.28 ? 'green' : 'cyan',
+      });
+    };
+
+    seedAtmosphere();
+    spawnSparkBurst(16, 0.85);
+    for (let i = 0; i < 6; i++) {
+      spawnEducationalIcon(i / 6);
+    }
+
+    const render = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      if (document.hidden || width <= 0 || height <= 0) {
+        rafId = window.requestAnimationFrame(render);
+        return;
+      }
+
+      const amp = 0.2 + strengthRef.current * 0.9;
+      ctx.clearRect(0, 0, width, height);
+
+      // 1. Periodic electric-blue spark wave bursts from finger contact point
+      sparkWaveTimer += dt;
+      if (sparkWaveTimer >= 1.55) {
+        sparkWaveTimer = 0;
+        spawnSparkBurst(Math.round(10 + strengthRef.current * 14), 1);
+      } else if (Math.random() < dt * (5 + strengthRef.current * 9)) {
+        spawnSparkBurst(2, 0.72);
+      }
+
+      // Update & draw electric spark particles
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const sp = sparks[i];
+        sp.life += dt;
+        if (sp.life >= sp.maxLife) {
+          sparks.splice(i, 1);
+          continue;
+        }
+        const t = sp.life / sp.maxLife;
+        const drag = Math.pow(0.28, dt);
+        const perpX = -sp.vy * sp.curve * dt * 0.5;
+        const perpY = sp.vx * sp.curve * dt * 0.5;
+        const prevX = sp.x;
+        const prevY = sp.y;
+        sp.vx = sp.vx * drag + perpX;
+        sp.vy = sp.vy * drag + perpY;
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+
+        const fade = Math.sin(Math.min(1, t * 4) * (Math.PI / 2)) * Math.pow(1 - t, 1.35);
+        const alpha = Math.min(1, fade * 0.95 * amp);
+
+        ctx.strokeStyle =
+          sp.hue === 'ice'
+            ? `rgba(224, 242, 254, ${alpha})`
+            : sp.hue === 'cyan'
+              ? `rgba(56, 189, 248, ${alpha})`
+              : `rgba(96, 165, 250, ${alpha})`;
+        ctx.lineWidth = sp.size * (1 - t * 0.4);
+        ctx.shadowColor = `rgba(56, 189, 248, ${alpha * 0.85})`;
+        ctx.shadowBlur = 10;
+
+        ctx.beginPath();
+        ctx.moveTo(prevX - sp.vx * dt * 1.4, prevY - sp.vy * dt * 1.4);
+        ctx.lineTo(sp.x, sp.y);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 2. Glowing emitted educational & UI icons rising out of the spark
+      iconSpawnTimer += dt;
+      const targetIcons = Math.round(5 + strengthRef.current * 5);
+      if (iconSpawnTimer >= 1.15 && icons.length < targetIcons) {
+        iconSpawnTimer = 0;
+        spawnEducationalIcon(0);
+      }
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = icons.length - 1; i >= 0; i--) {
+        const ic = icons[i];
+        ic.life += dt;
+        if (ic.life >= ic.maxLife) {
+          icons.splice(i, 1);
+          continue;
+        }
+        const t = ic.life / ic.maxLife;
+        // Smooth ease-out curve from contact point into the atmosphere
+        const ease = 1 - Math.pow(1 - t, 2.1);
+        const px =
+          (ic.startX + ic.driftX * ease + Math.sin(t * Math.PI) * ic.arcOffset) * width;
+        const py = (ic.startY + ic.driftY * ease) * height;
+        ic.tilt += ic.tiltSpeed * dt;
+
+        const fadeIn = Math.min(1, t / 0.16);
+        const fadeOut = t > 0.72 ? Math.max(0, 1 - (t - 0.72) / 0.28) : 1;
+        const alpha = fadeIn * fadeOut * Math.min(0.85, 0.35 + strengthRef.current * 0.55);
+        const scale = 0.42 + ease * 0.62;
+
+        drawEducationalIcon(ctx, ic, px, py, scale, alpha);
+      }
+      ctx.restore();
+
+      // 3. Soft floating binary digits & code snippet particles
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const tk of tokens) {
+        tk.y += tk.vy * dt;
+        tk.x += tk.vx * dt + Math.sin(now * 0.0007 + tk.phase) * 0.00004;
+        if (tk.y < 0.06) {
+          tk.y = 0.92;
+          tk.x = 0.22 + Math.random() * 0.68;
+        }
+        const pulse = 0.55 + 0.45 * Math.sin(now * 0.0014 + tk.phase);
+        const alpha = tk.alpha * pulse * Math.min(0.95, 0.3 + strengthRef.current * 0.65);
+
+        ctx.font = `600 ${tk.size.toFixed(1)}px "JetBrains Mono", ui-monospace, monospace`;
+        ctx.fillStyle = `rgba(186, 230, 253, ${alpha.toFixed(3)})`;
+        ctx.fillText(tk.text, tk.x * width, tk.y * height);
+      }
+      ctx.restore();
+
+      // 4. Warm breathing atmospheric embers
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (const em of embers) {
+        em.y += em.vy * dt;
+        em.x += em.vx * dt + Math.sin(now * 0.001 + em.phase) * 0.00007;
+        if (em.y < -0.02 || em.x > 1.02 || em.x < -0.02) {
+          em.y = 0.96 + Math.random() * 0.04;
+          em.x = 0.05 + Math.random() * 0.9;
+        }
+        const flicker = 0.55 + 0.45 * Math.sin(now * 0.0028 + em.phase);
+        const alpha = em.alpha * flicker * Math.min(1, 0.32 + strengthRef.current * 0.68);
+        const ex = em.x * width;
+        const ey = em.y * height;
+
+        const grad = ctx.createRadialGradient(ex, ey, 0, ex, ey, em.radius * 3.2);
+        grad.addColorStop(0, `rgba(253, 224, 71, ${alpha})`);
+        grad.addColorStop(0.45, `rgba(249, 115, 22, ${alpha * 0.72})`);
+        grad.addColorStop(1, 'rgba(249, 115, 22, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(ex, ey, em.radius * 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      rafId = window.requestAnimationFrame(render);
+    };
+
+    rafId = window.requestAnimationFrame(render);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', resize);
+      ro?.disconnect();
+    };
+  }, [prefersReducedMotion]);
+
+  const placementClass =
+    align === 'center'
+      ? 'items-center justify-center'
+      : 'items-center lg:items-end justify-center';
 
   return (
     <div
       className="relative min-h-screen w-full overflow-x-hidden overflow-y-auto flex flex-col justify-center"
       style={{
-        // Layer 1: Official eStudy luminous deep navy base (never pitch-black, never dull)
-        background:
-          'linear-gradient(135deg, #03193E 0%, #052B66 48%, #073B8A 100%)',
+        background: 'linear-gradient(135deg, #02112B 0%, #052B66 52%, #06316E 100%)',
       }}
     >
-      {/* Fixed Non-Interactive Background Viewport */}
+      {/* Fixed Non-Interactive MCB Interactive Scene Viewport */}
       <div
         aria-hidden="true"
         className="fixed inset-0 z-0 pointer-events-none select-none overflow-hidden"
       >
-        {/* Static Subtle Brand Atmospheric Foundation */}
+        {/* Parallax & Slow Cinematic Camera Drift Container */}
         <div
-          className="absolute inset-0"
-          style={{
-            background:
-              'radial-gradient(ellipse 80% 60% at 15% 15%, rgba(28, 114, 224, 0.28) 0%, transparent 65%), radial-gradient(ellipse 65% 55% at 88% 82%, rgba(69, 204, 66, 0.16) 0%, transparent 68%)',
-          }}
-        />
-
-        {/* Layer 5: Adjustable Background Opacity Layer (never affects foreground auth card) */}
-        <div
-          className="absolute inset-0 transition-opacity duration-200 ease-out"
-          style={{ opacity: motionOpacity }}
+          ref={parallaxStageRef}
+          className="absolute inset-0 transition-transform duration-75 ease-out"
         >
-          {/* Layer 3: Electric-Blue & Deep Navy Atmospheric Light Waves */}
           <div
-            className={`absolute -top-1/4 -left-1/4 w-[85vw] h-[85vw] max-w-[1100px] max-h-[1100px] rounded-full blur-3xl ${
-              prefersReducedMotion ? '' : 'estudy-wave-a'
-            }`}
-            style={{
-              background:
-                'radial-gradient(circle, rgba(42, 139, 242, 0.72) 0%, rgba(13, 77, 161, 0.35) 45%, transparent 72%)',
-            }}
-          />
-
-          <div
-            className={`absolute -bottom-1/3 -right-1/4 w-[80vw] h-[80vw] max-w-[1050px] max-h-[1050px] rounded-full blur-3xl ${
-              prefersReducedMotion ? '' : 'estudy-wave-b'
-            }`}
-            style={{
-              background:
-                'radial-gradient(circle, rgba(69, 204, 66, 0.78) 0%, rgba(29, 111, 216, 0.25) 48%, transparent 74%)',
-            }}
-          />
-
-          <div
-            className={`absolute top-1/4 left-1/3 w-[52vw] h-[52vw] max-w-[700px] max-h-[700px] rounded-full blur-3xl ${
-              prefersReducedMotion ? '' : 'estudy-glow-breathe'
-            }`}
-            style={{
-              background:
-                'radial-gradient(circle, rgba(69, 204, 66, 0.45) 0%, rgba(5, 43, 102, 0) 68%)',
-            }}
-          />
-
-          {/* Layer 2: Animated Luminous Green Light Trails & Interconnected Digital Patterns (Official #052B66 & #45CC42 + Electric Blue) */}
-          <svg
-            className="absolute inset-0 w-full h-full"
-            viewBox="0 0 1440 900"
-            preserveAspectRatio="xMidYMid slice"
-            fill="none"
+            className={`absolute inset-0 ${prefersReducedMotion ? '' : 'estudy-camera-drift'}`}
           >
-            <defs>
-              <linearGradient id="estudyGreenTrailA" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#45CC42" stopOpacity="0" />
-                <stop offset="35%" stopColor="#45CC42" stopOpacity="0.95" />
-                <stop offset="70%" stopColor="#86EFAC" stopOpacity="0.9" />
-                <stop offset="100%" stopColor="#45CC42" stopOpacity="0" />
-              </linearGradient>
-
-              <linearGradient id="estudyBlueWaveA" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#3B82F6" stopOpacity="0" />
-                <stop offset="45%" stopColor="#60A5FA" stopOpacity="0.85" />
-                <stop offset="100%" stopColor="#1D4ED8" stopOpacity="0" />
-              </linearGradient>
-
-              <linearGradient id="estudyGreenNetwork" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#1D6FD8" stopOpacity="0.25" />
-                <stop offset="50%" stopColor="#45CC42" stopOpacity="0.7" />
-                <stop offset="100%" stopColor="#60A5FA" stopOpacity="0.3" />
-              </linearGradient>
-
-              <filter id="estudySoftGlow" x="-15%" y="-15%" width="130%" height="130%">
-                <feGaussianBlur stdDeviation="5" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-            </defs>
-
-            {/* Subtle architectural digital grid / perspective arcs */}
-            <g opacity="0.45" stroke="url(#estudyGreenNetwork)" strokeWidth="1">
-              <path d="M-80 760 Q 380 560 760 660 T 1520 440" />
-              <path d="M-60 220 Q 420 340 820 190 T 1520 260" />
-              <path d="M120 -40 Q 420 420 960 520 T 1480 860" strokeOpacity="0.55" />
-              <circle cx="295" cy="285" r="4" fill="#45CC42" />
-              <circle cx="760" cy="660" r="5" fill="#45CC42" />
-              <circle cx="1140" cy="240" r="4.5" fill="#60A5FA" />
-              <circle cx="520" cy="435" r="3.5" fill="#60A5FA" />
-              <circle cx="960" cy="520" r="4.5" fill="#45CC42" />
-              <line x1="295" y1="285" x2="520" y2="435" strokeDasharray="4 6" />
-              <line x1="520" y1="435" x2="960" y2="520" strokeDasharray="4 6" />
-              <line x1="960" y1="520" x2="1140" y2="240" strokeDasharray="4 6" />
-            </g>
-
-            {/* Primary luminous green flowing light trails */}
-            <path
-              d="M -120 690 C 220 510, 520 790, 860 540 C 1140 335, 1310 470, 1560 250"
-              stroke="url(#estudyGreenTrailA)"
-              strokeWidth="4.5"
-              strokeLinecap="round"
-              filter="url(#estudySoftGlow)"
-              strokeDasharray="340 260"
-              className={prefersReducedMotion ? '' : 'estudy-trail-flow'}
-            />
-
-            <path
-              d="M -100 310 C 280 120, 560 440, 920 290 C 1180 180, 1340 320, 1540 160"
-              stroke="url(#estudyGreenTrailA)"
-              strokeWidth="3"
-              strokeLinecap="round"
-              filter="url(#estudySoftGlow)"
-              strokeDasharray="240 240"
-              className={prefersReducedMotion ? '' : 'estudy-trail-flow-slow'}
-            />
-
-            {/* Subtle electric-blue flowing waves */}
-            <path
-              d="M -140 500 C 260 660, 620 240, 1020 470 C 1260 610, 1380 420, 1560 540"
-              stroke="url(#estudyBlueWaveA)"
-              strokeWidth="5"
-              strokeLinecap="round"
-              strokeDasharray="300 240"
-              className={prefersReducedMotion ? '' : 'estudy-trail-flow-slow'}
-            />
-
-            <path
-              d="M -80 820 C 310 690, 680 860, 1040 650 C 1270 515, 1390 660, 1540 580"
-              stroke="url(#estudyBlueWaveA)"
-              strokeWidth="3"
-              strokeLinecap="round"
-              strokeDasharray="200 220"
-              className={prefersReducedMotion ? '' : 'estudy-trail-flow'}
-            />
-          </svg>
-
-          {/* Layer 4: Floating Digital Light Particles */}
-          <div className="absolute inset-0">
-            {DIGITAL_PARTICLES.map(p => (
-              <span
-                key={p.id}
-                className={`absolute rounded-full ${prefersReducedMotion ? '' : 'estudy-particle'}`}
-                style={
-                  {
-                    left: p.left,
-                    top: p.top,
-                    width: `${p.size}px`,
-                    height: `${p.size}px`,
-                    backgroundColor: p.tone === 'green' ? '#45CC42' : '#60A5FA',
-                    boxShadow:
-                      p.tone === 'green'
-                        ? '0 0 14px 3px rgba(69, 204, 66, 0.7)'
-                        : '0 0 12px 2px rgba(96, 165, 250, 0.65)',
-                    '--particle-duration': p.dur,
-                    '--particle-delay': p.delay,
-                  } as React.CSSProperties
-                }
+            {/* Aspect-locked 2752:1536 stage so every effect aligns 1:1 with MCB.jpg pixels */}
+            <div
+              className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+              style={{
+                width: `max(100vw, calc(100vh * ${MCB_WIDTH} / ${MCB_HEIGHT}))`,
+                height: `max(100vh, calc(100vw * ${MCB_HEIGHT} / ${MCB_WIDTH}))`,
+              }}
+            >
+              {/* Layer 1: Master Course Builder High-Res Artwork */}
+              <img
+                src={MCB_BACKDROP_SRC}
+                alt="eStudy Master Course Builder interactive scene"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-fill select-none"
+                draggable={false}
               />
-            ))}
+
+              {/* Layer 2: Subtle Blue Circuitry & Digital Network Light Pulses */}
+              <svg
+                className="absolute inset-0 w-full h-full"
+                viewBox={`0 0 ${MCB_WIDTH} ${MCB_HEIGHT}`}
+                fill="none"
+                style={{
+                  opacity: prefersReducedMotion ? 0.35 : 0.25 + effectStrength * 0.72,
+                  mixBlendMode: 'screen',
+                }}
+              >
+                <defs>
+                  <linearGradient id="mcbCircuitBeam" x1="0%" y1="100%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#0284C7" stopOpacity="0.1" />
+                    <stop offset="50%" stopColor="#38BDF8" stopOpacity="0.95" />
+                    <stop offset="85%" stopColor="#BAE6FD" stopOpacity="1" />
+                    <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.15" />
+                  </linearGradient>
+                  <linearGradient id="mcbNodeLink" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.15" />
+                    <stop offset="50%" stopColor="#7DD3FC" stopOpacity="0.85" />
+                    <stop offset="100%" stopColor="#45CC42" stopOpacity="0.45" />
+                  </linearGradient>
+                  <filter id="mcbCircuitGlow" x="-20%" y="-20%" width="140%" height="140%">
+                    <feGaussianBlur stdDeviation="4.5" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                </defs>
+
+                {/* Robotic Forearm -> Index Finger Circuitry Conduit */}
+                <g filter="url(#mcbCircuitGlow)" stroke="url(#mcbCircuitBeam)" strokeLinecap="round">
+                  <path
+                    d="M 110 1475 C 330 1280, 565 1100, 790 935 C 930 832, 1085 752, 1215 745 C 1295 740, 1352 768, 1392 799"
+                    strokeWidth="4"
+                    strokeDasharray="120 260"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow'}
+                  />
+                  <path
+                    d="M 24 1345 C 270 1165, 515 1015, 760 945 C 895 908, 995 885, 1135 882"
+                    strokeWidth="2.8"
+                    strokeDasharray="90 220"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow-slow'}
+                  />
+                  {/* Secondary robotic knuckle & thumb conduits */}
+                  <path
+                    d="M 815 975 C 945 942, 1070 960, 1228 1045"
+                    strokeWidth="2.4"
+                    strokeDasharray="70 180"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow'}
+                  />
+                  <path
+                    d="M 650 1110 C 785 1075, 920 1115, 1090 1102"
+                    strokeWidth="2.2"
+                    strokeDasharray="65 190"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow-slow'}
+                  />
+                </g>
+
+                {/* Subtle Digital Node Network Lines & Pulsing Nodes */}
+                <g stroke="url(#mcbNodeLink)" strokeWidth="2" filter="url(#mcbCircuitGlow)">
+                  <path
+                    d="M 1392 799 C 1445 645, 1520 515, 1625 435 L 1885 385 L 2120 390"
+                    strokeDasharray="110 210"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow'}
+                  />
+                  <path
+                    d="M 1392 799 C 1525 715, 1715 620, 1955 595 L 2150 620"
+                    strokeDasharray="95 225"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow-slow'}
+                  />
+                  <path
+                    d="M 1118 625 C 1225 565, 1315 640, 1392 799"
+                    strokeDasharray="80 180"
+                    className={prefersReducedMotion ? '' : 'estudy-circuit-flow'}
+                  />
+                </g>
+
+                {/* Breathing Digital Nodes */}
+                <g fill="#7DD3FC" filter="url(#mcbCircuitGlow)">
+                  <circle cx="1062" cy="752" r="7" className={prefersReducedMotion ? '' : 'estudy-node-glow'} />
+                  <circle cx="1220" cy="744" r="6" className={prefersReducedMotion ? '' : 'estudy-node-glow'} />
+                  <circle cx="1625" cy="435" r="7" className={prefersReducedMotion ? '' : 'estudy-node-glow'} />
+                  <circle cx="1885" cy="385" r="8" className={prefersReducedMotion ? '' : 'estudy-node-glow'} />
+                  <circle cx="1955" cy="595" r="8" className={prefersReducedMotion ? '' : 'estudy-node-glow'} />
+                  <circle cx="2150" cy="620" r="7" fill="#6EE7B7" className={prefersReducedMotion ? '' : 'estudy-node-glow'} />
+                </g>
+              </svg>
+
+              {/* Layer 3A: Intense Central Contact Spark Core & Expanding Electric-Blue Wave Rings */}
+              <div
+                style={{
+                  opacity: prefersReducedMotion ? 0.55 : 0.35 + effectStrength * 0.65,
+                  mixBlendMode: 'screen',
+                }}
+              >
+                {/* Wide Electric-Blue Corona Pulse */}
+                <div
+                  className={`absolute rounded-full ${prefersReducedMotion ? '' : 'estudy-spark-pulse'}`}
+                  style={{
+                    left: `${CONTACT_X_RATIO * 100}%`,
+                    top: `${CONTACT_Y_RATIO * 100}%`,
+                    width: '18%',
+                    aspectRatio: '1 / 1',
+                    transform: 'translate(-50%, -50%)',
+                    background:
+                      'radial-gradient(circle, rgba(224,247,255,0.95) 0%, rgba(56,189,248,0.68) 26%, rgba(14,165,233,0.22) 55%, rgba(14,165,233,0) 76%)',
+                    filter: 'blur(8px)',
+                  }}
+                />
+
+                {/* Tight Hot Core Flare */}
+                <div
+                  className={`absolute rounded-full ${prefersReducedMotion ? '' : 'estudy-spark-pulse'}`}
+                  style={{
+                    left: `${CONTACT_X_RATIO * 100}%`,
+                    top: `${CONTACT_Y_RATIO * 100}%`,
+                    width: '5.5%',
+                    aspectRatio: '1 / 1',
+                    transform: 'translate(-50%, -50%)',
+                    animationDelay: '-1.2s',
+                    background:
+                      'radial-gradient(circle, rgba(255,255,255,1) 0%, rgba(186,230,253,0.92) 40%, rgba(56,189,248,0) 75%)',
+                  }}
+                />
+
+                {/* Staggered Expanding Electric-Blue Wave Rings */}
+                {!prefersReducedMotion &&
+                  [0, 1.4, 2.8].map(delay => (
+                    <div
+                      key={delay}
+                      className="absolute rounded-full estudy-shockwave"
+                      style={{
+                        left: `${CONTACT_X_RATIO * 100}%`,
+                        top: `${CONTACT_Y_RATIO * 100}%`,
+                        width: '12%',
+                        aspectRatio: '1 / 1',
+                        animationDelay: `${delay}s`,
+                        border: '1.5px solid rgba(125, 211, 252, 0.72)',
+                        boxShadow:
+                          '0 0 18px 2px rgba(56, 189, 248, 0.45), inset 0 0 12px rgba(186, 230, 253, 0.35)',
+                      }}
+                    />
+                  ))}
+              </div>
+
+              {/* Layer 3B: Soft Periodic Light Shimmer Across "eSTUDY" & "Master Course Builder" */}
+              <div
+                className="absolute overflow-hidden"
+                style={{
+                  left: '6.2%',
+                  top: '11.2%',
+                  width: '34.5%',
+                  height: '24.5%',
+                  mixBlendMode: 'screen',
+                  opacity: prefersReducedMotion ? 0.25 : 0.3 + effectStrength * 0.7,
+                  WebkitMaskImage:
+                    'radial-gradient(ellipse 68% 64% at 48% 50%, rgba(0,0,0,1) 36%, rgba(0,0,0,0) 96%)',
+                  maskImage:
+                    'radial-gradient(ellipse 68% 64% at 48% 50%, rgba(0,0,0,1) 36%, rgba(0,0,0,0) 96%)',
+                }}
+              >
+                <div
+                  className={`absolute inset-0 ${prefersReducedMotion ? '' : 'estudy-logo-breathe'}`}
+                  style={{
+                    background:
+                      'radial-gradient(ellipse 65% 55% at 48% 48%, rgba(125,211,252,0.22) 0%, rgba(69,204,66,0.10) 45%, transparent 78%)',
+                  }}
+                />
+                {!prefersReducedMotion && (
+                  <div
+                    className="absolute -inset-y-6 left-0 w-1/2 estudy-logo-shimmer"
+                    style={{
+                      background:
+                        'linear-gradient(105deg, transparent 15%, rgba(186,230,253,0.18) 42%, rgba(255,255,255,0.42) 50%, rgba(134,239,172,0.16) 58%, transparent 85%)',
+                      filter: 'blur(6px)',
+                    }}
+                  />
+                )}
+              </div>
+
+              {/* Layer 4: Foreground Parallax Depth Canvas (Sparks, Emitted Educational Icons, Binary & Embers) */}
+              <div
+                ref={parallaxOverlayRef}
+                className="absolute inset-0 transition-transform duration-75 ease-out"
+              >
+                <canvas
+                  ref={canvasRef}
+                  className="w-full h-full block"
+                />
+              </div>
+            </div>
           </div>
         </div>
+
+        {scrimMode === 'minimal' ? (
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                'radial-gradient(ellipse 38% 22% at 94% 4%, rgba(2,14,36,0.48) 0%, transparent 100%)',
+            }}
+          />
+        ) : (
+          <>
+            <div
+              className="hidden lg:block absolute inset-0"
+              style={{
+                background:
+                  'linear-gradient(90deg, rgba(2,16,42,0) 38%, rgba(2,18,46,0.28) 64%, rgba(2,14,36,0.58) 100%)',
+              }}
+            />
+            <div
+              className="lg:hidden absolute inset-0"
+              style={{
+                background:
+                  'radial-gradient(circle at 50% 45%, rgba(2,16,42,0.38) 0%, rgba(2,14,36,0.68) 100%)',
+              }}
+            />
+          </>
+        )}
       </div>
 
-      {/* Foreground Authentication Interface */}
-      <div className="relative z-10 w-full flex flex-col items-center justify-center p-4 sm:p-6 pb-20">
+      {/* Foreground Interface */}
+      <div
+        className={`relative z-10 w-full flex flex-col ${placementClass} ${
+          scrimMode === 'minimal' ? 'min-h-screen pointer-events-none' : 'p-4 sm:p-6 lg:pr-10 xl:pr-16 pb-20'
+        }`}
+      >
         {children}
       </div>
 
-      {/* Discreet Bottom-Right Background Motion Intensity Control */}
+      {/* Discreet Bottom-Right Motion Intensity Control */}
       <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
         {settingsOpen && (
           <div
@@ -270,16 +888,16 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold text-[#052B66]">
-                Background Motion Intensity
+                Scene Motion Intensity
               </span>
               <div className="flex items-center gap-2">
                 <span className="text-xs font-bold text-[#052B66] bg-[#45CC42]/20 px-2 py-0.5 rounded tabular-nums">
-                  {intensity}%
+                  {clampedIntensity}%
                 </span>
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(false)}
-                  aria-label="Close background settings"
+                  aria-label="Close motion settings"
                   className="p-1 text-slate-400 hover:text-[#052B66] rounded cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -289,7 +907,7 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
 
             <div className="space-y-1.5">
               <label htmlFor="auth-motion-intensity-slider" className="sr-only">
-                Background Motion Intensity ({intensity}%)
+                Scene Motion Intensity ({clampedIntensity}%)
               </label>
               <input
                 id="auth-motion-intensity-slider"
@@ -297,22 +915,22 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
                 min={MIN_MOTION_INTENSITY}
                 max={MAX_MOTION_INTENSITY}
                 step={MOTION_INTENSITY_STEP}
-                value={intensity}
+                value={clampedIntensity}
                 onChange={e => onChangeIntensity(clampMotionIntensity(e.target.value))}
-                aria-valuetext={`${intensity}%`}
+                aria-valuetext={`${clampedIntensity}%`}
                 className="w-full accent-[#45CC42] cursor-pointer h-2 bg-slate-200 rounded-lg"
               />
               <div className="flex justify-between text-[10px] font-medium text-slate-500 tabular-nums">
-                <span>10%</span>
-                <span>25%</span>
-                <span>40%</span>
-                <span>55%</span>
+                <span>15%</span>
+                <span>45%</span>
+                <span>75%</span>
+                <span>100%</span>
               </div>
             </div>
 
             {prefersReducedMotion && (
               <p className="text-[11px] text-slate-600 bg-slate-100 rounded-lg px-2.5 py-1.5 leading-snug">
-                Reduced motion is active on your device; displaying static eStudy backdrop at {intensity}% intensity.
+                Reduced motion is active on your device; displaying static Master Course Builder backdrop.
               </p>
             )}
           </div>
@@ -323,11 +941,11 @@ export const EstudyMotionBackground: React.FC<EstudyMotionBackgroundProps> = ({
           onClick={() => setSettingsOpen(v => !v)}
           aria-expanded={settingsOpen}
           aria-label="Adjust background motion intensity"
-          className="px-3 py-2 rounded-xl bg-white/90 hover:bg-white backdrop-blur-md border border-white/60 shadow-lg text-xs font-semibold text-[#052B66] flex items-center gap-2 cursor-pointer transition-all focus-visible:outline-2 focus-visible:outline-[#45CC42]"
+          className="px-3 py-2 rounded-xl bg-[#041D47]/85 hover:bg-[#052B66] backdrop-blur-md border border-sky-300/30 shadow-lg text-xs font-semibold text-white flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#45CC42]"
         >
-          <SlidersHorizontal className="w-3.5 h-3.5 text-[#1F7A1D]" />
+          <SlidersHorizontal className="w-3.5 h-3.5 text-[#45CC42]" />
           <span className="hidden sm:inline">Motion</span>
-          <span className="font-mono font-bold tabular-nums text-[#052B66]">{intensity}%</span>
+          <span className="font-mono font-bold tabular-nums text-sky-200">{clampedIntensity}%</span>
         </button>
       </div>
     </div>

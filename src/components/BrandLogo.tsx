@@ -105,8 +105,8 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   if (variant === 'icon') {
     return (
       <img
-        src="/assets/eSTUDY Icon_Blue & Green (1).jpg"
-        alt="eStudy South Africa"
+        src="/src/assets/logo.jpg"
+        alt="Master Course Builder"
         className={`w-8 h-8 object-contain rounded ${className}`}
         referrerPolicy="no-referrer"
       />

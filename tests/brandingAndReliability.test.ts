@@ -12,6 +12,13 @@ import {
   getBackgroundAssetSrc,
   WORKSPACE_BACKGROUND_ASSETS,
 } from '../src/utils/brandTheme.js';
+import {
+  clampMotionIntensity,
+  DEFAULT_MOTION_INTENSITY,
+  MAX_MOTION_INTENSITY,
+  MCB_BACKDROP_SRC,
+  MIN_MOTION_INTENSITY,
+} from '../src/components/auth/EstudyMotionBackground.js';
 import { SYSTEM_TEMPLATES } from '../src/data/templates.js';
 import { createApiRouter, MemoryRateLimitStore } from '../src/server/apiRouter.js';
 import { parseAndValidateLogoUpload } from '../src/server/tenantRoutes.js';
@@ -615,14 +622,18 @@ describe('Company Branding Persistence, Logo Validation & Export Logo Audit', ()
     expect(hashA).not.toBe(hashB);
   });
 
-  it('registers all 10 src/assets background images, supports Brand Colours Only mode, and clamps opacity cleanly', () => {
-    expect(WORKSPACE_BACKGROUND_ASSETS).toHaveLength(10);
+  it('registers all 15 src/assets background images, supports Brand Colours Only mode, clamps opacity cleanly, and links logo.jpg favicon', () => {
+    expect(WORKSPACE_BACKGROUND_ASSETS).toHaveLength(15);
     for (const asset of WORKSPACE_BACKGROUND_ASSETS) {
       const relative = asset.src.replace(/^\/+/, '');
       const diskPath = path.resolve(process.cwd(), relative);
       expect(fs.existsSync(diskPath)).toBe(true);
       expect(getBackgroundAssetSrc(asset.id)).toBe(asset.src);
     }
+
+    expect(fs.existsSync(path.resolve(process.cwd(), 'src/assets/logo.jpg'))).toBe(true);
+    const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+    expect(indexHtml).toContain('/src/assets/logo.jpg');
 
     expect(getBackgroundAssetSrc('none')).toBeNull();
     expect(DEFAULT_WORKSPACE_BACKGROUND.opacity).toBeGreaterThan(0);
@@ -632,5 +643,12 @@ describe('Company Branding Persistence, Logo Validation & Export Logo Audit', ()
     expect(clampBackgroundOpacity(18.6)).toBe(19);
     expect(clampBackgroundOpacity(99)).toBe(40);
     expect(clampBackgroundOpacity(Number.NaN)).toBe(DEFAULT_WORKSPACE_BACKGROUND.opacity);
+
+    expect(MCB_BACKDROP_SRC).toBe('/src/assets/MCB.jpg');
+    expect(fs.existsSync(path.resolve(process.cwd(), 'src/assets/MCB.jpg'))).toBe(true);
+    expect(clampMotionIntensity(2)).toBe(MIN_MOTION_INTENSITY);
+    expect(clampMotionIntensity(140)).toBe(MAX_MOTION_INTENSITY);
+    expect(clampMotionIntensity(63)).toBe(65);
+    expect(clampMotionIntensity(Number.NaN)).toBe(DEFAULT_MOTION_INTENSITY);
   });
 });

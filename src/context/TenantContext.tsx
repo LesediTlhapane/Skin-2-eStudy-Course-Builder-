@@ -33,6 +33,8 @@ interface TenantContextValue {
   isClientSupabaseConfigured: boolean;
   isServerSupabaseConfigured: boolean | null;
   isInitializing: boolean;
+  isTenantLoading: boolean;
+  hasLoadedTenantContext: boolean;
   session: Session | null;
   accessToken: string | null;
   profile: UserProfile | null;
@@ -76,6 +78,8 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const isClientConfigured = isSupabaseClientConfigured();
   const [isServerConfigured, setIsServerConfigured] = useState<boolean | null>(null);
   const [isInitializing, setIsInitializing] = useState<boolean>(true);
+  const [isTenantLoading, setIsTenantLoading] = useState<boolean>(false);
+  const [hasLoadedTenantContext, setHasLoadedTenantContext] = useState<boolean>(false);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [memberships, setMemberships] = useState<CompanyMembership[]>([]);
@@ -99,6 +103,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const refreshSeqRef = useRef<number>(0);
   const inFlightRefreshRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
   const manualSignOutRef = useRef<boolean>(false);
+  const skipAutoRefreshForTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
     tokenRef.current = session?.access_token || null;
@@ -205,6 +210,9 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     (message?: string | null) => {
       refreshSeqRef.current++;
       inFlightRefreshRef.current = null;
+      skipAutoRefreshForTokenRef.current = null;
+      setIsTenantLoading(false);
+      setHasLoadedTenantContext(false);
       setSession(null);
       setProfile(null);
       setMemberships([]);
@@ -248,71 +256,79 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const run = (async () => {
         const seq = ++refreshSeqRef.current;
+        setIsTenantLoading(true);
         setAuthError(null);
 
-        const headers: Record<string, string> = {
-          Authorization: `Bearer ${token}`,
-        };
-        if (savedCompanyId) {
-          headers['X-Company-Id'] = savedCompanyId;
-        }
-
-        let res = await fetch('/api/v2/tenant/me', { headers });
-        if (seq !== refreshSeqRef.current) return;
-
-        if (res.status === 403 && savedCompanyId) {
-          // Stored company may belong to another previous user; clear and retry cleanly
-          clearActiveCompanyStorage();
-          res = await fetch('/api/v2/tenant/me', {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (seq !== refreshSeqRef.current) return;
-        }
-
-        const data = await parseApiJson<any>(res);
-        if (seq !== refreshSeqRef.current) return;
-
-        if (res.status === 403 && data?.code === 'EMAIL_NOT_VERIFIED') {
-          const msg =
-            data.error ||
-            'Please verify your email address via the confirmation link sent to your inbox before signing in.';
-          setAuthError(msg);
-          const err: any = new Error(msg);
-          err.status = 403;
-          err.code = 'EMAIL_NOT_VERIFIED';
-          throw err;
-        }
-        if (!res.ok || !data.success) {
-          const err: any = new Error(data.error || 'Failed to load tenant workspace profile.');
-          err.status = res.status;
-          err.code = data?.code;
-          throw err;
-        }
-
-        const nextMemberships: CompanyMembership[] = Array.isArray(data.memberships)
-          ? data.memberships
-          : [];
-        const nextCompany: CompanyWorkspace | null = data.activeCompany || null;
-        const nextRole: CompanyRole | null = data.activeRole || null;
-        const nextGovernanceRoles: GovernanceRole[] = Array.isArray(data.activeGovernanceRoles)
-          ? data.activeGovernanceRoles
-          : [];
-
-        setProfile(data.profile || null);
-        setMemberships(nextMemberships);
-        setActiveCompany(nextCompany);
-        setActiveRole(nextRole);
-        setActiveGovernanceRoles(nextGovernanceRoles);
-
-        if (nextCompany?.id) {
-          companyIdRef.current = nextCompany.id;
-          try {
-            localStorage.setItem(ACTIVE_COMPANY_STORAGE_KEY, nextCompany.id);
-          } catch {
-            /* ignore storage unavailable */
+        try {
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${token}`,
+          };
+          if (savedCompanyId) {
+            headers['X-Company-Id'] = savedCompanyId;
           }
-        } else {
-          companyIdRef.current = null;
+
+          let res = await fetch('/api/v2/tenant/me', { headers });
+          if (seq !== refreshSeqRef.current) return;
+
+          if (res.status === 403 && savedCompanyId) {
+            // Stored company may belong to another previous user; clear and retry cleanly
+            clearActiveCompanyStorage();
+            res = await fetch('/api/v2/tenant/me', {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (seq !== refreshSeqRef.current) return;
+          }
+
+          const data = await parseApiJson<any>(res);
+          if (seq !== refreshSeqRef.current) return;
+
+          if (res.status === 403 && data?.code === 'EMAIL_NOT_VERIFIED') {
+            const msg =
+              data.error ||
+              'Please verify your email address via the confirmation link sent to your inbox before signing in.';
+            setAuthError(msg);
+            const err: any = new Error(msg);
+            err.status = 403;
+            err.code = 'EMAIL_NOT_VERIFIED';
+            throw err;
+          }
+          if (!res.ok || !data.success) {
+            const err: any = new Error(data.error || 'Failed to load tenant workspace profile.');
+            err.status = res.status;
+            err.code = data?.code;
+            throw err;
+          }
+
+          const nextMemberships: CompanyMembership[] = Array.isArray(data.memberships)
+            ? data.memberships
+            : [];
+          const nextCompany: CompanyWorkspace | null = data.activeCompany || null;
+          const nextRole: CompanyRole | null = data.activeRole || null;
+          const nextGovernanceRoles: GovernanceRole[] = Array.isArray(data.activeGovernanceRoles)
+            ? data.activeGovernanceRoles
+            : [];
+
+          setProfile(data.profile || null);
+          setMemberships(nextMemberships);
+          setActiveCompany(nextCompany);
+          setActiveRole(nextRole);
+          setActiveGovernanceRoles(nextGovernanceRoles);
+          setHasLoadedTenantContext(true);
+
+          if (nextCompany?.id) {
+            companyIdRef.current = nextCompany.id;
+            try {
+              localStorage.setItem(ACTIVE_COMPANY_STORAGE_KEY, nextCompany.id);
+            } catch {
+              /* ignore storage unavailable */
+            }
+          } else {
+            companyIdRef.current = null;
+          }
+        } finally {
+          if (seq === refreshSeqRef.current) {
+            setIsTenantLoading(false);
+          }
         }
       })();
 
@@ -435,12 +451,23 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const nextToken = nextSession.access_token || null;
       const previousToken = tokenRef.current;
+      const isBackgroundTokenRefresh =
+        event === 'TOKEN_REFRESHED' && Boolean(companyIdRef.current) && Boolean(previousToken);
+      if (nextToken && !isBackgroundTokenRefresh) {
+        setIsTenantLoading(true);
+        if (nextToken !== previousToken) {
+          setHasLoadedTenantContext(false);
+        }
+      }
       setSession(nextSession);
       tokenRef.current = nextToken;
 
       if (nextToken) {
-        // On background token refresh, preserve active workspace state unless profile hasn't loaded yet
-        if (event === 'TOKEN_REFRESHED' && companyIdRef.current && previousToken) {
+        if (isBackgroundTokenRefresh) {
+          return;
+        }
+        if (skipAutoRefreshForTokenRef.current === nextToken) {
+          skipAutoRefreshForTokenRef.current = null;
           return;
         }
         if (!bootstrapDone && nextToken === previousToken) {
@@ -493,6 +520,11 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (error || !data.session) {
         throw new Error(error?.message || 'Invalid email or password.');
       }
+      if (options?.skipRefresh) {
+        skipAutoRefreshForTokenRef.current = data.session.access_token;
+      }
+      setIsTenantLoading(true);
+      setHasLoadedTenantContext(false);
       setSession(data.session);
       tokenRef.current = data.session.access_token;
       if (!options?.skipRefresh) {
@@ -569,6 +601,8 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         isClientSupabaseConfigured: isClientConfigured,
         isServerSupabaseConfigured: isServerConfigured,
         isInitializing,
+        isTenantLoading,
+        hasLoadedTenantContext,
         session,
         accessToken: session?.access_token || null,
         profile,

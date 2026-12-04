@@ -306,7 +306,12 @@ export type BackgroundAssetId =
   | 'bg7'
   | 'bg8'
   | 'bg9'
-  | 'bg10';
+  | 'bg10'
+  | 'bg11'
+  | 'bg12'
+  | 'bg13'
+  | 'bg14'
+  | 'bg15';
 
 export interface BackgroundAssetOption {
   id: Exclude<BackgroundAssetId, 'none'>;
@@ -330,6 +335,11 @@ export const WORKSPACE_BACKGROUND_ASSETS: BackgroundAssetOption[] = [
   { id: 'bg8', label: 'Strategy Boardroom', src: '/src/assets/bg8.jpg' },
   { id: 'bg9', label: 'Sprint Workshop', src: '/src/assets/bg9.jpg' },
   { id: 'bg10', label: 'Design Collaboration', src: '/src/assets/bg10.jpg' },
+  { id: 'bg11', label: 'Book Stack & Lamp', src: '/src/assets/bg11.jpg' },
+  { id: 'bg12', label: 'Pages of Knowledge', src: '/src/assets/bg12.jpg' },
+  { id: 'bg13', label: 'Code & Data Vortex', src: '/src/assets/bg13.jpg' },
+  { id: 'bg14', label: 'Enter Key Studio', src: '/src/assets/bg14.jpg' },
+  { id: 'bg15', label: 'Tree of Learning', src: '/src/assets/bg15.jpg' },
 ];
 
 export const DEFAULT_BACKGROUND_OPACITY = 10;

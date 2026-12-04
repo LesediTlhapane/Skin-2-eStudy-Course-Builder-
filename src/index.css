@@ -56,100 +56,154 @@
 }
 
 /* Official eStudy Authentication Motion Keyframes (GPU-composited transform/opacity/dash only) */
-@keyframes estudyWaveDriftA {
+@keyframes estudyCameraDrift {
   0%, 100% {
-    transform: translate3d(-3%, -2%, 0) scale(1) rotate(0deg);
+    transform: translate3d(-0.6%, -0.35%, 0) scale(1.045);
   }
-  50% {
-    transform: translate3d(4%, 3%, 0) scale(1.06) rotate(4deg);
+  33% {
+    transform: translate3d(0.7%, -0.55%, 0) scale(1.068);
+  }
+  66% {
+    transform: translate3d(0.2%, 0.5%, 0) scale(1.055);
   }
 }
 
-@keyframes estudyWaveDriftB {
+@keyframes estudySparkPulse {
   0%, 100% {
-    transform: translate3d(3%, 2%, 0) scale(1.02) rotate(0deg);
+    transform: translate(-50%, -50%) scale(0.92);
+    opacity: 0.72;
   }
-  50% {
-    transform: translate3d(-4%, -3%, 0) scale(0.96) rotate(-5deg);
+  45% {
+    transform: translate(-50%, -50%) scale(1.16);
+    opacity: 1;
+  }
+  70% {
+    transform: translate(-50%, -50%) scale(1.02);
+    opacity: 0.85;
   }
 }
 
-@keyframes estudyTrailFlow {
+@keyframes estudyShockwave {
+  0% {
+    transform: translate(-50%, -50%) scale(0.18);
+    opacity: 0.85;
+  }
+  70% {
+    opacity: 0.25;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.85);
+    opacity: 0;
+  }
+}
+
+@keyframes estudyCircuitFlow {
+  0% {
+    stroke-dashoffset: 680;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes estudyCircuitFlowSlow {
   0% {
     stroke-dashoffset: 0;
   }
   100% {
-    stroke-dashoffset: -1200;
+    stroke-dashoffset: -520;
   }
 }
 
-@keyframes estudyTrailFlowSlow {
-  0% {
-    stroke-dashoffset: 0;
-  }
-  100% {
-    stroke-dashoffset: 960;
-  }
-}
-
-@keyframes estudyParticleFloat {
+@keyframes estudyNodeGlow {
   0%, 100% {
-    transform: translate3d(0, 0, 0) scale(1);
     opacity: 0.35;
+    transform: scale(0.92);
   }
   50% {
-    transform: translate3d(14px, -22px, 0) scale(1.18);
-    opacity: 0.85;
+    opacity: 0.95;
+    transform: scale(1.18);
   }
 }
 
-@keyframes estudyGlowPulse {
+@keyframes estudyLogoShimmer {
+  0%, 58% {
+    transform: translate3d(-140%, 0, 0) skewX(-20deg);
+    opacity: 0;
+  }
+  68% {
+    opacity: 0.92;
+  }
+  84% {
+    transform: translate3d(210%, 0, 0) skewX(-20deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(210%, 0, 0) skewX(-20deg);
+    opacity: 0;
+  }
+}
+
+@keyframes estudyLogoBreathe {
   0%, 100% {
-    opacity: 0.55;
-    transform: scale(1);
+    opacity: 0.42;
+    transform: scale(0.98);
   }
   50% {
-    opacity: 0.85;
-    transform: scale(1.07);
+    opacity: 0.75;
+    transform: scale(1.03);
   }
 }
 
-.estudy-wave-a {
-  animation: estudyWaveDriftA 22s ease-in-out infinite;
+.estudy-camera-drift {
+  animation: estudyCameraDrift 34s ease-in-out infinite;
   will-change: transform;
 }
 
-.estudy-wave-b {
-  animation: estudyWaveDriftB 28s ease-in-out infinite;
-  will-change: transform;
-}
-
-.estudy-trail-flow {
-  animation: estudyTrailFlow 26s linear infinite;
-}
-
-.estudy-trail-flow-slow {
-  animation: estudyTrailFlowSlow 36s linear infinite;
-}
-
-.estudy-particle {
-  animation: estudyParticleFloat var(--particle-duration, 18s) ease-in-out infinite;
-  animation-delay: var(--particle-delay, 0s);
+.estudy-spark-pulse {
+  animation: estudySparkPulse 3.8s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
-.estudy-glow-breathe {
-  animation: estudyGlowPulse 14s ease-in-out infinite;
+.estudy-shockwave {
+  animation: estudyShockwave 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.estudy-circuit-flow {
+  animation: estudyCircuitFlow 5.5s linear infinite;
+}
+
+.estudy-circuit-flow-slow {
+  animation: estudyCircuitFlowSlow 8.5s linear infinite;
+}
+
+.estudy-node-glow {
+  animation: estudyNodeGlow 4.6s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+.estudy-logo-shimmer {
+  animation: estudyLogoShimmer 7.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.estudy-logo-breathe {
+  animation: estudyLogoBreathe 6.4s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .estudy-wave-a,
-  .estudy-wave-b,
-  .estudy-trail-flow,
-  .estudy-trail-flow-slow,
-  .estudy-particle,
-  .estudy-glow-breathe {
+  .estudy-camera-drift,
+  .estudy-spark-pulse,
+  .estudy-shockwave,
+  .estudy-circuit-flow,
+  .estudy-circuit-flow-slow,
+  .estudy-node-glow,
+  .estudy-logo-shimmer,
+  .estudy-logo-breathe {
     animation: none !important;
   }
 }

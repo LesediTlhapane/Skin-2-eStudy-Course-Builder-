@@ -18,6 +18,9 @@ import { getBackgroundAssetSrc } from './utils/brandTheme';
 export default function App() {
   const {
     isInitializing,
+    isTenantLoading,
+    hasLoadedTenantContext,
+    authError,
     session,
     accessToken,
     profile,
@@ -64,12 +67,24 @@ export default function App() {
     void proceed();
   };
 
-  if (isInitializing) {
+  const isLoadingCompanyWorkspace = Boolean(
+    session &&
+      !activeCompany &&
+      !isPasswordRecoveryMode &&
+      !isPasswordSetupMode &&
+      (isTenantLoading || (!hasLoadedTenantContext && !authError))
+  );
+
+  if (isInitializing || isLoadingCompanyWorkspace) {
     return (
       <div className="min-h-screen bg-surface flex items-center justify-center p-6">
         <div className="flex items-center gap-2.5 text-sm font-semibold text-primary">
           <Loader2 className="w-5 h-5 animate-spin text-accent-ink" />
-          <span>Loading your workspace...</span>
+          <span>
+            {isLoadingCompanyWorkspace
+              ? 'Loading your company workspace...'
+              : 'Loading your workspace...'}
+          </span>
         </div>
       </div>
     );

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Building2,
   CheckCircle2,
   KeyRound,
@@ -174,10 +175,56 @@ const LiveCompanyBrandingPreview: React.FC<LiveBrandingPreviewProps> = ({
   );
 };
 
+interface AuthPageShellProps {
+  onBackToHome?: () => void;
+  children: React.ReactNode;
+}
+
+const AuthPageShell: React.FC<AuthPageShellProps> = ({ onBackToHome, children }) => (
+  <div
+    className="min-h-screen w-full flex flex-col overflow-x-hidden"
+    style={{
+      background: 'linear-gradient(155deg, #EAF1F9 0%, #F7FAFD 52%, #E2ECF7 100%)',
+    }}
+  >
+    <header className="w-full max-w-6xl mx-auto flex items-center justify-between gap-4 px-4 sm:px-8 pt-5 pb-2">
+      <div>
+        {onBackToHome ? (
+          <button
+            type="button"
+            onClick={onBackToHome}
+            className="px-3.5 py-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-xs font-bold text-[#052B66] shadow-2xs flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 text-[#052B66]" />
+            <span>Back to Home</span>
+          </button>
+        ) : (
+          <span className="text-xs font-bold text-[#052B66] whitespace-nowrap shrink-0">
+            Master Course Builder
+          </span>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2.5 shrink-0">
+        <BrandLogo size="sm" />
+        <span className="hidden sm:inline text-xs font-semibold text-slate-600 whitespace-nowrap shrink-0">
+          Master Course Builder
+        </span>
+      </div>
+    </header>
+
+    <main className="flex-1 w-full flex items-center justify-center p-4 sm:p-6 pb-12">
+      {children}
+    </main>
+  </div>
+);
+
 export const AuthScreens: React.FC = () => {
   const {
     isClientSupabaseConfigured,
     isServerSupabaseConfigured,
+    isTenantLoading,
+    hasLoadedTenantContext,
     session,
     profile,
     isPasswordRecoveryMode,
@@ -192,6 +239,7 @@ export const AuthScreens: React.FC = () => {
     signOut,
   } = useTenant();
 
+  const [showAuthPortal, setShowAuthPortal] = useState(false);
   const [tab, setTab] = useState<AuthTab>('login');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(authError);
@@ -489,11 +537,8 @@ export const AuthScreens: React.FC = () => {
   // Show password setup/reset view whenever recovery OR team invitation link triggers
   if (isPasswordRecoveryMode || isPasswordSetupMode) {
     return (
-      <EstudyMotionBackground
-        intensity={motionIntensity}
-        onChangeIntensity={handleIntensityChange}
-      >
-        <div className="bg-white/95 backdrop-blur-md border border-white/60 rounded-2xl shadow-2xl shadow-[#02122E]/40 max-w-md w-full overflow-hidden">
+      <AuthPageShell>
+        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-[0_22px_54px_-14px_rgba(5,43,102,0.18)] max-w-md w-full overflow-hidden">
           <div className="bg-[#052B66] border-b-[3px] border-b-[#45CC42] px-6 py-5 text-white space-y-2">
             <img
               src="/estudy-logo-white.svg"
@@ -560,18 +605,86 @@ export const AuthScreens: React.FC = () => {
             </form>
           </div>
         </div>
-      </EstudyMotionBackground>
+      </AuthPageShell>
     );
   }
 
-  // User is signed in via Supabase Auth, but has no active company memberships yet
+  // Signed in via Supabase Auth, still resolving company memberships -> show loading card (never Register Company)
+  if (session && (isTenantLoading || (!hasLoadedTenantContext && !authError))) {
+    return (
+      <AuthPageShell>
+        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-[0_22px_54px_-14px_rgba(5,43,102,0.18)] max-w-md w-full overflow-hidden p-8 text-center space-y-4">
+          <div className="w-11 h-11 rounded-full bg-[#052B66]/10 text-[#052B66] flex items-center justify-center mx-auto">
+            <Loader2 className="w-5 h-5 animate-spin" />
+          </div>
+          <div className="space-y-1">
+            <h1 className="text-base font-bold text-[#052B66]">
+              Loading your company workspace...
+            </h1>
+            <p className="text-xs text-slate-600">
+              Verifying your account and loading your organisation&apos;s courses.
+            </p>
+          </div>
+        </div>
+      </AuthPageShell>
+    );
+  }
+
+  // Signed in, but tenant profile failed to load -> offer Retry / Sign Out instead of Register Company
+  if (session && !hasLoadedTenantContext && authError) {
+    return (
+      <AuthPageShell>
+        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-[0_22px_54px_-14px_rgba(5,43,102,0.18)] max-w-md w-full overflow-hidden">
+          <div className="bg-[#052B66] border-b-[3px] border-b-[#45CC42] px-6 py-4 text-white flex items-center justify-between gap-3">
+            <img
+              src="/estudy-logo-white.svg"
+              alt="eStudy"
+              className="h-7 w-auto object-contain"
+              referrerPolicy="no-referrer"
+            />
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="px-2.5 py-1 text-xs font-semibold text-white/90 hover:text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg flex items-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+          <div className="p-6 space-y-4">
+            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{authError}</span>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await refreshTenantContext();
+                } catch {
+                  /* authError state already updated */
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="w-full py-2.5 rounded-lg bg-[#052B66] hover:bg-[#042150] disabled:opacity-50 text-white border-b-[3px] border-[#45CC42] text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+              <span>Retry Loading Workspace</span>
+            </button>
+          </div>
+        </div>
+      </AuthPageShell>
+    );
+  }
+
+  // User is signed in via Supabase Auth, and confirmed to have no active company memberships yet
   if (session) {
     return (
-      <EstudyMotionBackground
-        intensity={motionIntensity}
-        onChangeIntensity={handleIntensityChange}
-      >
-        <div className="bg-white/95 backdrop-blur-md border border-white/60 rounded-2xl shadow-2xl shadow-[#02122E]/40 max-w-2xl w-full overflow-hidden">
+      <AuthPageShell>
+        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-[0_22px_54px_-14px_rgba(5,43,102,0.18)] max-w-2xl w-full overflow-hidden">
           <div className="bg-[#052B66] border-b-[3px] border-b-[#45CC42] px-6 py-5 text-white flex items-start justify-between gap-4">
             <div className="space-y-1.5">
               <img
@@ -752,6 +865,46 @@ export const AuthScreens: React.FC = () => {
             )}
           </div>
         </div>
+      </AuthPageShell>
+    );
+  }
+
+  // Clean unobstructed MCB interactive front page with top-right Sign In & Sign Up controls
+  if (!showAuthPortal && !authError) {
+    return (
+      <EstudyMotionBackground
+        intensity={motionIntensity}
+        onChangeIntensity={handleIntensityChange}
+        scrimMode="minimal"
+      >
+        <div className="fixed top-5 right-5 sm:top-6 sm:right-7 z-20 pointer-events-auto flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('login');
+              setErrorMsg(null);
+              setSuccessMsg(null);
+              setShowAuthPortal(true);
+            }}
+            className="px-4 sm:px-5 py-2.5 rounded-xl bg-white/95 hover:bg-white text-[#052B66] text-xs sm:text-sm font-bold shadow-lg shadow-[#02122E]/35 border border-white flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#45CC42]"
+          >
+            <LogIn className="w-4 h-4 text-[#052B66]" />
+            <span>Sign In</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('register_company');
+              setErrorMsg(null);
+              setSuccessMsg(null);
+              setShowAuthPortal(true);
+            }}
+            className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#45CC42] hover:bg-[#3BB838] text-[#03193B] text-xs sm:text-sm font-bold shadow-lg shadow-[#02122E]/35 border border-[#86EFAC]/60 flex items-center gap-2 cursor-pointer transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+          >
+            <UserPlus className="w-4 h-4 text-[#03193B]" />
+            <span>Sign Up</span>
+          </button>
+        </div>
       </EstudyMotionBackground>
     );
   }
@@ -759,12 +912,15 @@ export const AuthScreens: React.FC = () => {
   const isWideCompanyRegistration = tab === 'register_company';
 
   return (
-    <EstudyMotionBackground
-      intensity={motionIntensity}
-      onChangeIntensity={handleIntensityChange}
+    <AuthPageShell
+      onBackToHome={() => {
+        setShowAuthPortal(false);
+        setErrorMsg(null);
+        setSuccessMsg(null);
+      }}
     >
       <div
-        className={`bg-white/95 backdrop-blur-md border border-white/60 rounded-2xl shadow-2xl shadow-[#021433]/40 w-full overflow-hidden transition-[max-width] duration-200 ${
+        className={`bg-white border border-slate-200/90 rounded-2xl shadow-[0_22px_54px_-14px_rgba(5,43,102,0.18)] w-full overflow-hidden transition-[max-width] duration-200 ${
           isWideCompanyRegistration ? 'max-w-2xl' : 'max-w-lg'
         }`}
       >
@@ -772,7 +928,7 @@ export const AuthScreens: React.FC = () => {
         <div
           className="px-6 sm:px-7 py-5 text-white border-b-[3px] border-b-[#45CC42] space-y-2.5"
           style={{
-            background: 'linear-gradient(135deg, #042150 0%, #052B66 60%, #093E8F 100%)',
+            background: 'linear-gradient(135deg, #031B44 0%, #052B66 58%, #0A469E 100%)',
           }}
         >
           <div className="flex items-center justify-between gap-3">
@@ -1194,6 +1350,6 @@ export const AuthScreens: React.FC = () => {
           )}
         </div>
       </div>
-    </EstudyMotionBackground>
+    </AuthPageShell>
   );
 };
