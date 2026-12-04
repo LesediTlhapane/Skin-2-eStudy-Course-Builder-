@@ -266,7 +266,7 @@ export function normalizeLearningOutcomesPlan(
   };
 }
 
-function rebalanceWeightsToTarget(weights: number[], targetTotal: number): number[] {
+export function rebalanceWeightsToTarget(weights: number[], targetTotal: number): number[] {
   if (weights.length === 0) return [];
   const safeWeights = weights.map(w => (Number.isFinite(w) && w > 0 ? w : 1));
   const sum = safeWeights.reduce((s, w) => s + w, 0);
@@ -333,6 +333,16 @@ function normalizeOptionListAndKey(
     origToNextIdx.set(origIdx, options.length);
     options.push(text);
   });
+
+  const fallbackLabels = ['Option A', 'Option B', 'Option C', 'Option D'];
+  let fallbackIdx = 0;
+  while (options.length < 2 && fallbackIdx < fallbackLabels.length) {
+    const candidate = fallbackLabels[fallbackIdx++];
+    if (!seen.has(candidate.toLowerCase())) {
+      seen.add(candidate.toLowerCase());
+      options.push(candidate);
+    }
+  }
 
   const mappedKeys = (Array.isArray(rawIndices) ? rawIndices : [])
     .map(i => origToNextIdx.get(Number(i)))

@@ -19,6 +19,13 @@ import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
 import { apiFetchWithAiBackup, formatAiErrorMessage } from '../../utils/apiClient';
 import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
 import { generateUniqueId } from '../../utils/id';
+import {
+  autoFixStage4Assessments,
+  hasStage4WeightMismatch,
+  rebalanceRubricWeights,
+  rebalanceStage4Weights,
+  repairChoiceOptionsAndKey,
+} from '../../utils/stage4Helpers';
 
 interface Stage4AssessmentsProps {
   project: CourseProject;
@@ -64,8 +71,15 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
 
   const assessments = project.assessments;
   const allOutcomes = useMemo(
-    () => [...project.outcomes.courseOutcomes, ...project.outcomes.moduleOutcomes],
+    () => [
+      ...(project.outcomes?.courseOutcomes || []),
+      ...(project.outcomes?.moduleOutcomes || []),
+    ],
     [project.outcomes]
+  );
+  const validOutcomeIdSet = useMemo(
+    () => new Set(allOutcomes.map(o => o.id)),
+    [allOutcomes]
   );
 
   const alignmentReport = useMemo(
@@ -84,6 +98,10 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   );
 
   const liveFlags = alignmentReport.flags;
+  const weightMismatch = useMemo(
+    () => hasStage4WeightMismatch(assessments),
+    [assessments]
+  );
 
   const updateAssessments = (patch: Partial<typeof assessments>) => {
     onUpdateProject(prev => {
@@ -109,32 +127,36 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
 
   const toggleLessonOutcomeLink = (moduleId: string, lessonId: string, outcomeId: string) => {
     onUpdateProject(prev => {
+      const defaultModOutcomes = (prev.outcomes?.moduleOutcomes || [])
+        .filter(mo => mo.moduleId === moduleId)
+        .map(mo => mo.id);
+      let resolvedPlanOutcomeIds: string[] | undefined;
+
       const nextModules = prev.curriculum.modules.map(m => {
         if (m.id !== moduleId) return m;
         return {
           ...m,
           lessons: m.lessons.map(l => {
             if (l.id !== lessonId) return l;
-            const current =
-              l.outcomeIds !== undefined
-                ? l.outcomeIds
-                : prev.outcomes.moduleOutcomes
-                    .filter(mo => mo.moduleId === moduleId)
-                    .map(mo => mo.id);
+            const current = l.outcomeIds !== undefined ? l.outcomeIds : defaultModOutcomes;
             const nextIds = current.includes(outcomeId)
               ? current.filter(id => id !== outcomeId)
               : [...current, outcomeId];
+            resolvedPlanOutcomeIds = nextIds;
             return { ...l, outcomeIds: nextIds };
           }),
         };
       });
-      const nextContentMods = prev.content.modules.map(cm => {
+      const nextContentMods = (prev.content?.modules || []).map(cm => {
         if (cm.moduleId !== moduleId) return cm;
         return {
           ...cm,
-          lessons: cm.lessons.map(gl => {
+          lessons: (cm.lessons || []).map(gl => {
             if (gl.lessonPlanId !== lessonId && gl.id !== lessonId) return gl;
-            const current = gl.outcomeIds !== undefined ? gl.outcomeIds : [];
+            if (resolvedPlanOutcomeIds !== undefined) {
+              return { ...gl, outcomeIds: resolvedPlanOutcomeIds };
+            }
+            const current = gl.outcomeIds !== undefined ? gl.outcomeIds : defaultModOutcomes;
             const nextIds = current.includes(outcomeId)
               ? current.filter(id => id !== outcomeId)
               : [...current, outcomeId];
@@ -280,64 +302,56 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   const criticalFlags = liveFlags.filter(f => f.severity === 'critical');
   const canApprove = !readOnly && assessments.items.length > 0 && criticalFlags.length === 0;
 
-  const handleAutoLinkAlignment = () => {
-    if (readOnly || allOutcomes.length === 0) return;
+  const handleAutoLinkAlignment = (createStarterIfEmpty = false) => {
+    if (readOnly) return;
+    onUpdateProject(prev =>
+      autoFixStage4Assessments(prev, {
+        createStarterIfEmpty,
+        rebalanceWeights: true,
+      })
+    );
+  };
+
+  const handleRebalanceWeights = () => {
+    if (readOnly) return;
     onUpdateProject(prev => {
-      const courseOutcomeIds = prev.outcomes.courseOutcomes.map(c => c.id);
-      const modOutcomesByMod = new Map<string, string[]>();
-      for (const mo of prev.outcomes.moduleOutcomes) {
-        if (!mo.moduleId) continue;
-        const list = modOutcomesByMod.get(mo.moduleId) || [];
-        list.push(mo.id);
-        modOutcomesByMod.set(mo.moduleId, list);
-      }
-
-      const nextCurriculumModules = prev.curriculum.modules.map(pm => {
-        const modMos = modOutcomesByMod.get(pm.id) || [];
-        const fallbackIds = Array.from(new Set([...modMos, ...courseOutcomeIds]));
-        return {
-          ...pm,
-          lessons: pm.lessons.map(pl => ({
-            ...pl,
-            outcomeIds: Array.from(
-              new Set([...(Array.isArray(pl.outcomeIds) ? pl.outcomeIds : []), ...fallbackIds])
-            ),
-          })),
-        };
-      });
-
-      const nextItems = [...prev.assessments.items];
-      if (nextItems.length > 0) {
-        for (const out of [...prev.outcomes.courseOutcomes, ...prev.outcomes.moduleOutcomes]) {
-          const alreadyAssessed = nextItems.some(
-            it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id)
-          );
-          if (!alreadyAssessed) {
-            const targetIdx = out.moduleId
-              ? nextItems.findIndex(it => it.moduleId === out.moduleId)
-              : 0;
-            const idx = targetIdx >= 0 ? targetIdx : 0;
-            const existingIds = Array.isArray(nextItems[idx].outcomeIds)
-              ? nextItems[idx].outcomeIds
-              : [];
-            nextItems[idx] = {
-              ...nextItems[idx],
-              outcomeIds: Array.from(new Set([...existingIds, out.id])),
-            };
-          }
-        }
-      }
-
+      const balanced = rebalanceStage4Weights(prev.assessments);
       const nextProject: CourseProject = {
         ...prev,
-        curriculum: { ...prev.curriculum, modules: nextCurriculumModules },
-        assessments: { ...prev.assessments, items: nextItems },
+        assessments: {
+          ...balanced,
+          approval: { approved: false },
+        },
       };
       const report = computeFullAlignmentReport(nextProject);
       nextProject.assessments.alignmentFlags = report.flags;
       nextProject.assessments.alignmentScorePercent = report.scorePercent;
       return nextProject;
     });
+  };
+
+  const handleRepairItem = (itemId: string) => {
+    if (readOnly) return;
+    const nextItems = assessments.items.map(it => {
+      if (it.id !== itemId) return it;
+      const cleanedOutcomeIds = Array.isArray(it.outcomeIds)
+        ? Array.from(new Set(it.outcomeIds.filter(id => validOutcomeIdSet.has(id))))
+        : [];
+      const fallbackId =
+        (it.moduleId && allOutcomes.find(o => o.moduleId === it.moduleId)?.id) ||
+        allOutcomes[0]?.id;
+      const fixedChoice = repairChoiceOptionsAndKey(it);
+      return {
+        ...fixedChoice,
+        outcomeIds:
+          cleanedOutcomeIds.length > 0
+            ? cleanedOutcomeIds
+            : fallbackId
+            ? [fallbackId]
+            : [],
+      };
+    });
+    updateAssessments({ items: nextItems });
   };
 
   return (
@@ -441,6 +455,15 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
         </div>
       )}
 
+      {allOutcomes.length === 0 && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+          <span>
+            <strong>No Stage 3 Learning Outcomes found:</strong> Return to Stage 3 to generate or add outcomes before using “Design Assessments with AI” or verifying 3-way alignment. You can still add or edit assessment items manually below.
+          </span>
+        </div>
+      )}
+
       {/* Strategy & Weightings */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -471,15 +494,17 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
             </label>
             <input
               type="number"
-              min={0}
+              min={1}
               max={100}
               value={assessments.passRequirementPercent}
-              onChange={e =>
+              onChange={e => {
+                const raw = Number(e.target.value);
+                const clamped = Number.isFinite(raw) ? Math.max(1, Math.min(100, Math.round(raw))) : 70;
                 updateAssessments({
-                  passRequirementPercent: Number(e.target.value),
+                  passRequirementPercent: clamped,
                   thresholdsConfirmed: false,
-                })
-              }
+                });
+              }}
               className="w-full px-3 py-1.5 text-sm font-mono border border-slate-200 rounded-lg"
             />
           </div>
@@ -492,12 +517,14 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
               min={0}
               max={100}
               value={assessments.knowledgeWeightPercent}
-              onChange={e =>
+              onChange={e => {
+                const raw = Number(e.target.value);
+                const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0;
                 updateAssessments({
-                  knowledgeWeightPercent: Number(e.target.value),
+                  knowledgeWeightPercent: clamped,
                   thresholdsConfirmed: false,
-                })
-              }
+                });
+              }}
               className="w-full px-3 py-1.5 text-sm font-mono border border-slate-200 rounded-lg"
             />
           </div>
@@ -510,12 +537,14 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
               min={0}
               max={100}
               value={assessments.practicalWeightPercent}
-              onChange={e =>
+              onChange={e => {
+                const raw = Number(e.target.value);
+                const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0;
                 updateAssessments({
-                  practicalWeightPercent: Number(e.target.value),
+                  practicalWeightPercent: clamped,
                   thresholdsConfirmed: false,
-                })
-              }
+                });
+              }}
               className="w-full px-3 py-1.5 text-sm font-mono border border-slate-200 rounded-lg"
             />
           </div>
@@ -559,9 +588,20 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
               <span>
                 <strong>Weighting Reconciliation:</strong> Declared {assessments.knowledgeWeightPercent}% Knowledge + {assessments.practicalWeightPercent}% Practical · Actual Items: {actualK}% Knowledge + {actualP}% Practical = {totalItemsW}%
               </span>
-              <span className="font-bold">
-                {domainSumOk && itemsOk ? 'Balanced (100%)' : 'Mismatch — Must Equal 100% & Match Splits'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-bold">
+                  {domainSumOk && itemsOk ? 'Balanced (100%)' : 'Mismatch — Must Equal 100% & Match Splits'}
+                </span>
+                {(!domainSumOk || !itemsOk) && !readOnly && (
+                  <button
+                    type="button"
+                    onClick={handleRebalanceWeights}
+                    className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold cursor-pointer"
+                  >
+                    Rebalance Weights to 100%
+                  </button>
+                )}
+              </div>
             </div>
           );
         })()}
@@ -605,51 +645,89 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
         {/* Optional Lesson-to-Outcome Linker Panel */}
         {showLessonLinker && (
           <div className="p-4 bg-surface border border-slate-200 rounded-lg space-y-3">
-            <div className="text-xs font-bold text-primary">
-              Map Planned Lessons / Learning Activities to Outcomes
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-primary">
+                Map Planned Lessons / Learning Activities to Outcomes
+              </div>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => handleAutoLinkAlignment(false)}
+                  className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold cursor-pointer"
+                >
+                  Auto-Map Unlinked Lessons
+                </button>
+              )}
             </div>
             <div className="space-y-2.5">
               {project.curriculum.modules.map(mod =>
-                mod.lessons.map(les => {
-                  const activeIds =
-                    les.outcomeIds !== undefined
-                      ? les.outcomeIds
-                      : project.outcomes.moduleOutcomes
-                          .filter(mo => mo.moduleId === mod.id)
-                          .map(mo => mo.id);
-                  return (
-                    <div
-                      key={les.id}
-                      className="p-2.5 bg-white border border-slate-200 rounded-lg space-y-1.5"
-                    >
-                      <div className="text-xs font-bold text-slate-800">
-                        M{mod.order}: {les.title}
-                        {activeIds.length === 0 && (
-                          <span className="ml-2 text-amber-700 font-semibold">
-                            (Unmapped / Orphan lesson)
-                          </span>
-                        )}
+                mod.lessons.length === 0 ? (
+                  <div
+                    key={mod.id}
+                    className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-center justify-between gap-2"
+                  >
+                    <span>
+                      <strong>M{mod.order}: {mod.title}</strong> has 0 planned lessons — outcomes in this module cannot be marked taught until a lesson exists.
+                    </span>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => handleAutoLinkAlignment(false)}
+                        className="px-2.5 py-1 rounded bg-primary text-primary-contrast text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Add Core Lesson &amp; Link
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  mod.lessons.map(les => {
+                    const matchedGen = (project.content?.modules || [])
+                      .find(cm => cm.moduleId === mod.id)
+                      ?.lessons.find(gl => gl.lessonPlanId === les.id);
+                    const rawIds =
+                      matchedGen?.outcomeIds !== undefined
+                        ? matchedGen.outcomeIds
+                        : les.outcomeIds;
+                    const activeIds =
+                      rawIds !== undefined
+                        ? rawIds.filter(id => validOutcomeIdSet.has(id))
+                        : (project.outcomes?.moduleOutcomes || [])
+                            .filter(mo => mo.moduleId === mod.id)
+                            .map(mo => mo.id);
+                    return (
+                      <div
+                        key={les.id}
+                        className="p-2.5 bg-white border border-slate-200 rounded-lg space-y-1.5"
+                      >
+                        <div className="text-xs font-bold text-slate-800">
+                          M{mod.order}: {les.title}
+                          {activeIds.length === 0 && (
+                            <span className="ml-2 text-amber-700 font-semibold">
+                              (Unmapped / Orphan lesson)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {allOutcomes.map(out => (
+                            <label
+                              key={out.id}
+                              className="inline-flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={activeIds.includes(out.id)}
+                                onChange={() =>
+                                  toggleLessonOutcomeLink(mod.id, les.id, out.id)
+                                }
+                              />
+                              <span className="font-mono">{out.code}</span>
+                            </label>
+                          ))}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap gap-2">
-                        {allOutcomes.map(out => (
-                          <label
-                            key={out.id}
-                            className="inline-flex items-center gap-1 text-[11px] text-slate-700 cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={activeIds.includes(out.id)}
-                              onChange={() =>
-                                toggleLessonOutcomeLink(mod.id, les.id, out.id)
-                              }
-                            />
-                            <span className="font-mono">{out.code}</span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })
+                    );
+                  })
+                )
               )}
             </div>
           </div>
@@ -707,19 +785,27 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
           </table>
         </div>
 
-        {liveFlags.length > 0 && (
+        {(liveFlags.length > 0 || weightMismatch) && (
           <div className="space-y-2 pt-2">
-            {criticalFlags.length > 0 && !readOnly && assessments.items.length > 0 && allOutcomes.length > 0 && (
+            {(criticalFlags.length > 0 || weightMismatch) && !readOnly && (
               <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
                 <span>
-                  <strong>{criticalFlags.length} critical alignment gap(s)</strong> block Stage 5 approval. You can auto-link unmapped lessons and outcomes below, then adjust individual items if needed.
+                  {criticalFlags.length > 0 ? (
+                    <>
+                      <strong>{criticalFlags.length} critical alignment / integrity issue(s)</strong> block Stage 4 approval. Click <strong>Auto-Fix Critical Issues</strong> to repair stale links, untaught lessons, missing MCQ keys, and weightings.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Weighting mismatch detected:</strong> Rebalance item weights so Knowledge + Practical splits equal 100%.
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"
-                  onClick={handleAutoLinkAlignment}
+                  onClick={() => handleAutoLinkAlignment(true)}
                   className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent text-[11px] font-bold shrink-0 cursor-pointer"
                 >
-                  Auto-Link Outcomes &amp; Lessons
+                  Auto-Fix Critical Issues
                 </button>
               </div>
             )}
@@ -755,6 +841,34 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
           </button>
         </div>
 
+        {assessments.items.length === 0 && (
+          <div className="p-5 bg-surface border border-dashed border-slate-300 rounded-xl text-center space-y-3">
+            <p className="text-xs text-slate-600">
+              No assessment instruments exist yet. Generate a complete assessment suite with AI, scaffold balanced starter assessments, or add an assessment item manually.
+            </p>
+            {!readOnly && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {allOutcomes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleAutoLinkAlignment(true)}
+                    className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent text-xs font-bold cursor-pointer"
+                  >
+                    Create Balanced Starter Assessments
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={addAssessmentItem}
+                  className="px-3.5 py-2 rounded-lg bg-white border border-slate-300 hover:border-accent text-primary text-xs font-bold cursor-pointer"
+                >
+                  + Add Blank Assessment Item
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="space-y-4">
           {assessments.items.map(item => {
             const isExpanded = expandedItems[item.id] ?? true;
@@ -765,9 +879,38 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
             const showOptionsEditor = item.type === 'mcq' || item.type === 'multi_response';
             const showMatchingEditor = item.type === 'matching';
             const showSequenceEditor = item.type === 'sequencing';
+            const itemCriticalFlags = criticalFlags.filter(f => f.targetId === item.id);
+            const staleOutcomeIds = (Array.isArray(item.outcomeIds) ? item.outcomeIds : []).filter(
+              id => !validOutcomeIdSet.has(id)
+            );
 
             return (
-              <div key={item.id} className="border border-slate-200 border-t-[3px] border-t-accent/70 rounded-lg p-4 space-y-3">
+              <div
+                key={item.id}
+                className={`border rounded-lg p-4 space-y-3 border-t-[3px] ${
+                  itemCriticalFlags.length > 0
+                    ? 'border-red-300 border-t-red-600 bg-red-50/20'
+                    : 'border-slate-200 border-t-accent/70'
+                }`}
+              >
+                {itemCriticalFlags.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>Critical Item Issue:</strong>{' '}
+                      {itemCriticalFlags.map(f => f.message).join(' ')}
+                    </span>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => handleRepairItem(item.id)}
+                        className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Fix This Item
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="text"
@@ -777,9 +920,22 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                   />
                   <select
                     value={item.type}
-                    onChange={e =>
-                      updateItem(item.id, { type: e.target.value as AssessmentItemType })
-                    }
+                    onChange={e => {
+                      const nextType = e.target.value as AssessmentItemType;
+                      if (nextType === 'mcq' || nextType === 'multi_response') {
+                        const repaired = repairChoiceOptionsAndKey({
+                          ...item,
+                          type: nextType,
+                        });
+                        updateItem(item.id, {
+                          type: nextType,
+                          options: repaired.options,
+                          correctIndices: repaired.correctIndices,
+                        });
+                      } else {
+                        updateItem(item.id, { type: nextType });
+                      }
+                    }}
                     className="px-2 py-1.5 text-xs border border-slate-200 rounded bg-white"
                   >
                     {ITEM_TYPES.map(t => (
@@ -810,10 +966,14 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                   </select>
                   <input
                     type="number"
+                    min={0}
+                    max={100}
                     value={item.weightingPercent}
-                    onChange={e =>
-                      updateItem(item.id, { weightingPercent: Number(e.target.value) })
-                    }
+                    onChange={e => {
+                      const raw = Number(e.target.value);
+                      const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0;
+                      updateItem(item.id, { weightingPercent: clamped });
+                    }}
                     className="w-16 px-2 py-1.5 text-xs font-mono border border-slate-200 rounded"
                     title="Weight %"
                   />
@@ -846,7 +1006,18 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
 
                 {/* Outcome Links */}
                 <div className="space-y-1">
-                  <span className="text-[11px] font-bold text-slate-600">Mapped Outcomes:</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold text-slate-600">Mapped Outcomes:</span>
+                    {staleOutcomeIds.length > 0 && !readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => handleRepairItem(item.id)}
+                        className="px-2 py-0.5 rounded bg-red-100 hover:bg-red-200 text-red-800 text-[10px] font-bold cursor-pointer"
+                      >
+                        Remove {staleOutcomeIds.length} stale outcome link(s)
+                      </button>
+                    )}
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     {allOutcomes.map(out => {
                       const checked = Array.isArray(item.outcomeIds) && item.outcomeIds.includes(out.id);
@@ -939,11 +1110,14 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                                   if (item.type === 'mcq') {
                                     updateItem(item.id, { correctIndices: [oIdx] });
                                   } else {
-                                    const current = item.correctIndices || [];
+                                    const optCount = (item.options || []).length;
+                                    const current = (item.correctIndices || []).filter(
+                                      i => Number.isInteger(i) && i >= 0 && i < optCount
+                                    );
                                     updateItem(item.id, {
                                       correctIndices: isCorrect
                                         ? current.filter(i => i !== oIdx)
-                                        : [...current, oIdx].sort((a, b) => a - b),
+                                        : Array.from(new Set([...current, oIdx])).sort((a, b) => a - b),
                                     });
                                   }
                                 }}
@@ -967,8 +1141,9 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                                 onClick={() => {
                                   const nextOpts = (item.options || []).filter((_, i) => i !== oIdx);
                                   const nextKeys = (item.correctIndices || [])
-                                    .filter(k => k !== oIdx)
-                                    .map(k => (k > oIdx ? k - 1 : k));
+                                    .filter(k => Number.isInteger(k) && k !== oIdx)
+                                    .map(k => (k > oIdx ? k - 1 : k))
+                                    .filter(k => k >= 0 && k < nextOpts.length);
                                   updateItem(item.id, {
                                     options: nextOpts,
                                     correctIndices: nextKeys,
@@ -1156,30 +1331,48 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
 
                     {/* Inline Rubric Criteria Editor */}
                     <div className="p-3 bg-surface border border-slate-200 rounded-lg space-y-2">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-bold text-primary">
                           Evaluation Rubric ({(item.rubric || []).length} criteria · Total Weight:{' '}
-                          {rubricTotal}%)
+                          <span className={(item.rubric || []).length > 0 && rubricTotal !== 100 ? 'text-red-700' : ''}>
+                            {rubricTotal}%
+                          </span>
+                          )
                         </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateItem(item.id, {
-                              rubric: [
-                                ...(item.rubric || []),
-                                {
-                                  criterion: 'New Criterion',
-                                  weightPercent: 25,
-                                  competentStandard: '',
-                                  notYetCompetentIndicator: '',
-                                },
-                              ],
-                            })
-                          }
-                          className="text-[11px] font-bold text-accent-ink hover:underline cursor-pointer"
-                        >
-                          + Add Rubric Criterion
-                        </button>
+                        <div className="flex items-center gap-3">
+                          {(item.rubric || []).length > 0 && rubricTotal !== 100 && !readOnly && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateItem(item.id, {
+                                  rubric: rebalanceRubricWeights(item.rubric),
+                                })
+                              }
+                              className="text-[11px] font-bold text-primary hover:underline cursor-pointer"
+                            >
+                              Balance Rubric to 100%
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateItem(item.id, {
+                                rubric: [
+                                  ...(item.rubric || []),
+                                  {
+                                    criterion: 'New Criterion',
+                                    weightPercent: 25,
+                                    competentStandard: '',
+                                    notYetCompetentIndicator: '',
+                                  },
+                                ],
+                              })
+                            }
+                            className="text-[11px] font-bold text-accent-ink hover:underline cursor-pointer"
+                          >
+                            + Add Rubric Criterion
+                          </button>
+                        </div>
                       </div>
 
                       {(item.rubric || []).map((row, rIdx) => (
@@ -1270,21 +1463,47 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
       <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
           {assessments.items.length === 0 ? (
-            <span className="text-amber-800 font-semibold">
-              Add at least 1 assessment instrument (or click “Design Assessments with AI” above) to continue to Stage 5.
-            </span>
-          ) : criticalFlags.length > 0 ? (
             <>
-              <span className="text-red-700 font-semibold">
-                {criticalFlags.length} critical 3-way alignment flag(s) must be resolved before continuing.
+              <span className="text-amber-800 font-semibold">
+                Add at least 1 assessment instrument (or click “Design Assessments with AI” above) to continue to Stage 5.
               </span>
               {!readOnly && allOutcomes.length > 0 && (
                 <button
                   type="button"
-                  onClick={handleAutoLinkAlignment}
+                  onClick={() => handleAutoLinkAlignment(true)}
                   className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold cursor-pointer"
                 >
-                  Auto-Link Now
+                  Create Starter Assessments
+                </button>
+              )}
+            </>
+          ) : criticalFlags.length > 0 ? (
+            <>
+              <span className="text-red-700 font-semibold">
+                {criticalFlags.length} critical 3-way alignment / integrity flag(s) must be resolved before continuing.
+              </span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => handleAutoLinkAlignment(true)}
+                  className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold cursor-pointer"
+                >
+                  Auto-Fix All Now
+                </button>
+              )}
+            </>
+          ) : weightMismatch ? (
+            <>
+              <span className="text-amber-800 font-semibold">
+                3-Way Alignment Score: {alignmentReport.scorePercent}% · Note: assessment weights do not total 100% yet.
+              </span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={handleRebalanceWeights}
+                  className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold cursor-pointer"
+                >
+                  Rebalance Weights to 100%
                 </button>
               )}
             </>
