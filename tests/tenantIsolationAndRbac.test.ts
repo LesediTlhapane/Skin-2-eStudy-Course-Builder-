@@ -563,4 +563,72 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
     expect(eligibleForB.projects.map(p => p.id)).toEqual(['crs-real-local-draft']);
     expect(eligibleForB.customTemplates.map(t => t.id)).toEqual(['tpl-local-only']);
   });
+
+  it('heals legacy completed courses carrying stale cross-company SME approvals on save while still blocking new cross-company completion', async () => {
+    const { app, env } = createTestApp();
+
+    // Simulate a legacy completed course in Company B whose stored latestQA.humanSignOff still holds Company A SME approval
+    const legacyCompletedCourse = buildSampleCourseProject({
+      id: 'course-legacy-ee',
+      companyId: COMPANY_B_ID,
+      lifecycleStatus: 'completed',
+      brief: {
+        ...buildSampleCourseProject().brief,
+        title: 'The Use of AI in Electrical Engineering',
+      },
+      latestQA: buildSampleQAReport({
+        humanSignOff: buildGenuineHumanSignOff(), // companyId: COMPANY_A_ID!
+      }),
+    });
+
+    await env.service.saveCourse(COMPANY_B_ID, 'user-admin-b', legacyCompletedCourse);
+
+    // 1. Editing and saving in Company B heals stale cross-company SME approval and downgrades to awaiting_review (200 OK)
+    const editedPayload = {
+      ...legacyCompletedCourse,
+      brief: {
+        ...legacyCompletedCourse.brief,
+        code: 'EE-AI-101',
+      },
+    };
+    const saveRes = await request(app)
+      .put('/api/v2/courses/course-legacy-ee')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({ project: editedPayload });
+
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.body.course.brief.code).toBe('EE-AI-101');
+    expect(saveRes.body.course.lifecycleStatus).toBe('awaiting_review');
+    expect(saveRes.body.course.latestQA.humanSignOff.signedOff).toBe(false);
+
+    // 2. Trying to force lifecycleStatus back to 'completed' without Company B approvals MUST still fail (400)
+    const forceCompleteRes = await request(app)
+      .put('/api/v2/courses/course-legacy-ee')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({
+        project: {
+          ...saveRes.body.course,
+          lifecycleStatus: 'completed',
+        },
+      });
+    expect(forceCompleteRes.status).toBe(400);
+
+    // 3. Company B admin can now approve all governance roles and re-complete cleanly under Company B
+    const approveRes = await request(app)
+      .post('/api/v2/courses/course-legacy-ee/governance/approve')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({ governanceRole: 'all', decision: 'approved' });
+    expect(approveRes.status).toBe(200);
+
+    const completeRes = await request(app)
+      .post('/api/v2/courses/course-legacy-ee/complete')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID);
+    expect(completeRes.status).toBe(200);
+    expect(completeRes.body.course.lifecycleStatus).toBe('completed');
+    expect(completeRes.body.course.latestQA.humanSignOff.roles.sme.companyId).toBe(COMPANY_B_ID);
+  });
 });

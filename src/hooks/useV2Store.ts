@@ -1075,6 +1075,27 @@ export function useV2Store(options?: UseV2StoreOptions) {
                 if ((editRevisionRef.current.get(id) || 0) === sentRevision) {
                   dirtyProjectIdsRef.current.delete(id);
                   await clearCloudRecoveryDraft(capturedCompanyId, id);
+                  if (data.course && companyIdRef.current === capturedCompanyId) {
+                    const serverCourse = normalizeProjectSchema(data.course);
+                    commitProjects(prev =>
+                      prev.map(p => {
+                        if (p.id !== id) return p;
+                        return {
+                          ...p,
+                          updatedAt: serverCourse.updatedAt || p.updatedAt,
+                          lifecycleStatus: serverCourse.lifecycleStatus,
+                          ...(serverCourse.latestQA && p.latestQA
+                            ? {
+                                latestQA: {
+                                  ...p.latestQA,
+                                  humanSignOff: serverCourse.latestQA.humanSignOff,
+                                },
+                              }
+                            : {}),
+                        };
+                      })
+                    );
+                  }
                 }
               }
             }
@@ -1646,6 +1667,14 @@ export function useV2Store(options?: UseV2StoreOptions) {
         createdAt: now,
         updatedAt: now,
         versions: [],
+        ...(target.latestQA
+          ? {
+              latestQA: {
+                ...JSON.parse(JSON.stringify(target.latestQA)),
+                humanSignOff: { signedOff: false, reviewerName: '' },
+              },
+            }
+          : {}),
       };
       copy.brief.title = `${target.brief.title || 'Untitled Course'} (Copy)`;
       if (isCloudMode && targetCompanyId) {
@@ -1947,7 +1976,26 @@ export function useV2Store(options?: UseV2StoreOptions) {
         const existingIds = new Set(projects.map(p => p.id));
         const incoming = parsed.projects
           .filter((p: any) => p && p.id && !existingIds.has(p.id))
-          .map(normalizeProjectSchema);
+          .map(rawProj => {
+            const norm = normalizeProjectSchema(rawProj);
+            const hasSignedApproval = Boolean(norm.latestQA?.humanSignOff?.signedOff);
+            if (isCloudMode || hasSignedApproval || norm.lifecycleStatus === 'completed') {
+              return {
+                ...norm,
+                lifecycleStatus:
+                  norm.lifecycleStatus === 'completed' ? ('awaiting_review' as const) : norm.lifecycleStatus,
+                ...(norm.latestQA
+                  ? {
+                      latestQA: {
+                        ...norm.latestQA,
+                        humanSignOff: { signedOff: false, reviewerName: '' },
+                      },
+                    }
+                  : {}),
+              };
+            }
+            return norm;
+          });
         importedProjects.push(...incoming);
         if (incoming.length > 0) {
           commitProjects(prev => [...incoming, ...prev]);

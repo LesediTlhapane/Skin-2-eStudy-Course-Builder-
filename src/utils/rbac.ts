@@ -281,7 +281,7 @@ function isSameHumanSignOff(
   );
 }
 
-function isEmptyUnsignedSignOff(signOff?: QAEvaluationReport['humanSignOff'] | null): boolean {
+export function isEmptyUnsignedSignOff(signOff?: QAEvaluationReport['humanSignOff'] | null): boolean {
   if (!signOff) return true;
   if (signOff.signedOff || String(signOff.reviewerName || '').trim() || signOff.signedOffAt) {
     return false;
@@ -299,7 +299,7 @@ function isEmptyUnsignedSignOff(signOff?: QAEvaluationReport['humanSignOff'] | n
   );
 }
 
-function didSupplyOrChangeApprovalInPayload(
+export function didSupplyOrChangeApprovalInPayload(
   prev?: QAEvaluationReport['humanSignOff'] | null,
   next?: QAEvaluationReport['humanSignOff'] | null
 ): boolean {

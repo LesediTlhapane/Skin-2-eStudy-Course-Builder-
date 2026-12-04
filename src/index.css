@@ -42,6 +42,7 @@
     font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
     background-color: var(--brand-surface);
     color: #0f172a;
+    overflow-anchor: none;
   }
 
   .tabular-nums {

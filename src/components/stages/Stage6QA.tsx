@@ -127,7 +127,6 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
 }) => {
   const perms = getRolePermissions(activeRole, activeGovernanceRoles);
   const isReadOnly = perms.isReadOnly;
-  const isCompleted = project.lifecycleStatus === 'completed';
 
   const [weights, setWeights] = useState<QADimensionWeight[]>(() => {
     const saved = project.latestQA?.weights;
@@ -227,6 +226,12 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   }, [qa, isQaStale, liveStructural.informationalFeedback]);
 
   const effectiveSignOff = serverHumanSignOff || qa?.humanSignOff;
+  const isCompleted =
+    project.lifecycleStatus === 'completed' &&
+    hasGenuineHumanGovernanceSignOff(effectiveSignOff, {
+      companyId: project.companyId,
+      courseId: project.id,
+    }).valid;
   const roles = effectiveSignOff?.roles || {
     sme: { signedOff: false, reviewerName: '' },
     instructionalDesigner: { signedOff: false, reviewerName: '' },

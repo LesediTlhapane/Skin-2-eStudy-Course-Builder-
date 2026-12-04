@@ -1128,7 +1128,7 @@ export function createInMemoryTenantEnv() {
         id,
         companyId,
         updatedAt: nextUpdatedAt,
-        ...(existing?.lifecycleStatus === 'completed'
+        ...(existing?.lifecycleStatus === 'completed' && !options?.allowGovernanceReset
           ? { lifecycleStatus: 'completed' }
           : {}),
         ...(project.latestQA
@@ -1136,11 +1136,13 @@ export function createInMemoryTenantEnv() {
               latestQA: {
                 ...project.latestQA,
                 humanSignOff:
-                  existing?.lifecycleStatus === 'completed'
+                  existing?.lifecycleStatus === 'completed' && !options?.allowGovernanceReset
                     ? existing.latestQA?.humanSignOff || authoritativeSignOff
-                    : approvals.length > 0
-                      ? authoritativeSignOff
-                      : project.latestQA.humanSignOff,
+                    : options?.allowGovernanceReset
+                      ? project.latestQA.humanSignOff
+                      : approvals.length > 0
+                        ? authoritativeSignOff
+                        : project.latestQA.humanSignOff,
               },
             }
           : {}),
@@ -1188,11 +1190,18 @@ export function createInMemoryTenantEnv() {
         };
       }
       if (course.lifecycleStatus === 'completed') {
-        return {
-          ok: false as const,
-          status: 409 as const,
-          error: 'Conflict: governance approvals on a completed course are immutable.',
-        };
+        const currentAuth = buildAuthoritativeHumanSignOff(
+          params.companyId,
+          course.id,
+          (approvalsByCourse.get(`${params.companyId}:${course.id}`) || []).filter(a => a.active)
+        );
+        if (currentAuth.signedOff) {
+          return {
+            ok: false as const,
+            status: 409 as const,
+            error: 'Conflict: governance approvals on a completed course are immutable.',
+          };
+        }
       }
       if (!course.latestQA) {
         return {
@@ -1281,11 +1290,18 @@ export function createInMemoryTenantEnv() {
         };
       }
       if (course.lifecycleStatus === 'completed') {
-        return {
-          ok: false as const,
-          status: 409 as const,
-          error: 'Conflict: governance approvals on a completed course are immutable.',
-        };
+        const currentAuth = buildAuthoritativeHumanSignOff(
+          params.companyId,
+          course.id,
+          (approvalsByCourse.get(`${params.companyId}:${course.id}`) || []).filter(a => a.active)
+        );
+        if (currentAuth.signedOff) {
+          return {
+            ok: false as const,
+            status: 409 as const,
+            error: 'Conflict: governance approvals on a completed course are immutable.',
+          };
+        }
       }
 
       const key = `${params.companyId}:${course.id}`;

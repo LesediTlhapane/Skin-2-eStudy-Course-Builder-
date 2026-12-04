@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
 import { useTenant } from './context/TenantContext';
 import { useV2Store } from './hooks/useV2Store';
@@ -108,6 +108,24 @@ export default function App() {
       preload.src = nextSrc;
     }
   }, [shouldAutoRotateBackground, activeBackgroundId]);
+
+  useLayoutEffect(() => {
+    if (typeof document !== 'undefined') {
+      if (document.scrollingElement) {
+        document.scrollingElement.scrollTop = 0;
+        document.scrollingElement.scrollLeft = 0;
+      }
+      document.documentElement.scrollTop = 0;
+      document.documentElement.scrollLeft = 0;
+      if (document.body) {
+        document.body.scrollTop = 0;
+        document.body.scrollLeft = 0;
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    }
+  }, [store.route, store.activeProject?.id]);
 
   const isLoadingCompanyWorkspace = Boolean(
     session &&

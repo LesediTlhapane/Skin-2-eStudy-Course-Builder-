@@ -42,11 +42,13 @@ import {
 } from './supabaseAdmin.js';
 import {
   canApproveGovernanceRole,
+  didSupplyOrChangeApprovalInPayload,
   getRolePermissions,
   GOVERNANCE_ROLE_LABELS,
   governanceRoleToUiKey,
   hasGenuineHumanGovernanceSignOff,
   isAiPlaceholderReviewerName,
+  isEmptyUnsignedSignOff,
   normalizeGovernanceRole,
   normalizeGovernanceRoles,
   VALID_GOVERNANCE_ROLES,
@@ -461,7 +463,7 @@ export interface TenantServiceAdapter {
     userId: string,
     project: CourseProject,
     courseIdParam?: string,
-    options?: { expectedUpdatedAt?: string }
+    options?: { expectedUpdatedAt?: string; allowGovernanceReset?: boolean }
   ): Promise<{ project: CourseProject; notFound?: boolean; conflict?: boolean }>;
   deleteCourse(companyId: string, courseIdParam: string): Promise<boolean>;
 
@@ -1872,7 +1874,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
     userId: string,
     project: CourseProject,
     courseIdParam?: string,
-    options?: { expectedUpdatedAt?: string }
+    options?: { expectedUpdatedAt?: string; allowGovernanceReset?: boolean }
   ): Promise<{ project: CourseProject; notFound?: boolean; conflict?: boolean }> {
     const admin = getSupabaseAdminClient();
     const lookupKey = courseIdParam || project.localSourceId || project.id;
@@ -1905,7 +1907,9 @@ class SupabaseTenantService implements TenantServiceAdapter {
 
     const existingCourseData = (existing?.course_data || {}) as any;
     const preservedHumanSignOff = existing
-      ? existing.lifecycle_status === 'completed'
+      ? options?.allowGovernanceReset
+        ? project.latestQA?.humanSignOff
+        : existing.lifecycle_status === 'completed'
         ? existingCourseData?.latestQA?.humanSignOff
         : project.latestQA?.humanSignOff || existingCourseData?.latestQA?.humanSignOff
       : undefined;
@@ -2208,14 +2212,6 @@ class SupabaseTenantService implements TenantServiceAdapter {
       return { ok: false as const, status: 404 as const, error: 'Course not found in your company workspace.' };
     }
 
-    if (row.lifecycle_status === 'completed') {
-      return {
-        ok: false as const,
-        status: 409 as const,
-        error: 'Conflict: governance approvals on a completed course are immutable.',
-      };
-    }
-
     const project = mapCourseRowToProject(row);
     if (!project.latestQA) {
       return {
@@ -2231,6 +2227,20 @@ class SupabaseTenantService implements TenantServiceAdapter {
       project.id,
       project.latestQA?.humanSignOff
     );
+    if (row.lifecycle_status === 'completed') {
+      const authoritativeSignOff = this.buildAuthoritativeHumanSignOff(
+        params.companyId,
+        project.id,
+        activeApprovals
+      );
+      if (authoritativeSignOff.signedOff) {
+        return {
+          ok: false as const,
+          status: 409 as const,
+          error: 'Conflict: governance approvals on a completed course are immutable.',
+        };
+      }
+    }
     const existingForSlot = activeApprovals.find(a => a.governanceRole === params.governanceRole);
     if (existingForSlot && existingForSlot.status === 'approved' && existingForSlot.reviewerUserId !== params.actorUserId) {
       return {
@@ -2499,14 +2509,6 @@ class SupabaseTenantService implements TenantServiceAdapter {
     if (!row) {
       return { ok: false as const, status: 404 as const, error: 'Course not found in your company workspace.' };
     }
-    if (row.lifecycle_status === 'completed') {
-      return {
-        ok: false as const,
-        status: 409 as const,
-        error: 'Conflict: governance approvals on a completed course are immutable.',
-      };
-    }
-
     const project = mapCourseRowToProject(row);
     const activeApprovals = await this.loadActiveApprovals(
       params.companyId,
@@ -2514,6 +2516,20 @@ class SupabaseTenantService implements TenantServiceAdapter {
       project.id,
       project.latestQA?.humanSignOff
     );
+    if (row.lifecycle_status === 'completed') {
+      const authoritativeSignOff = this.buildAuthoritativeHumanSignOff(
+        params.companyId,
+        project.id,
+        activeApprovals
+      );
+      if (authoritativeSignOff.signedOff) {
+        return {
+          ok: false as const,
+          status: 409 as const,
+          error: 'Conflict: governance approvals on a completed course are immutable.',
+        };
+      }
+    }
     const target = activeApprovals.find(a => a.governanceRole === params.governanceRole);
     if (!target) {
       return {
@@ -2846,7 +2862,23 @@ class SupabaseTenantService implements TenantServiceAdapter {
         skippedCourses++;
         continue;
       }
-      await this.saveCourse(params.companyId, params.userId, proj);
+      const needsGovernanceReset =
+        proj.lifecycleStatus === 'completed' || !isEmptyUnsignedSignOff(proj.latestQA?.humanSignOff);
+      const sanitizedProj: CourseProject = needsGovernanceReset
+        ? {
+            ...proj,
+            lifecycleStatus: proj.lifecycleStatus === 'completed' ? 'awaiting_review' : proj.lifecycleStatus,
+            ...(proj.latestQA
+              ? {
+                  latestQA: {
+                    ...proj.latestQA,
+                    humanSignOff: { signedOff: false, reviewerName: '' },
+                  },
+                }
+              : {}),
+          }
+        : proj;
+      await this.saveCourse(params.companyId, params.userId, sanitizedProj);
       migratedCourses++;
     }
 
@@ -3956,21 +3988,114 @@ export function attachTenantRoutes(
             });
           }
         }
+        let projectToSave: CourseProject = project;
+        let existingForValidation: CourseProject | null = existingProject;
+        let allowGovernanceReset = false;
+
+        if (
+          existingProject?.lifecycleStatus === 'completed' &&
+          project.lifecycleStatus === 'completed' &&
+          !didSupplyOrChangeApprovalInPayload(
+            existingProject.latestQA?.humanSignOff,
+            project.latestQA?.humanSignOff
+          )
+        ) {
+          const existingSignOffCheck = hasGenuineHumanGovernanceSignOff(
+            existingProject.latestQA?.humanSignOff,
+            {
+              companyId: existingProject.companyId,
+              courseId: existingProject.id,
+            }
+          );
+          if (!existingSignOffCheck.valid) {
+            let healedFromAuthoritativeApprovals = false;
+            if (service.getCourseGovernance) {
+              const govState = await service
+                .getCourseGovernance(req.tenantAuth!.companyId, req.params.courseId)
+                .catch(() => null);
+              if (
+                govState?.humanSignOff &&
+                hasGenuineHumanGovernanceSignOff(govState.humanSignOff, {
+                  companyId: req.tenantAuth!.companyId,
+                  courseId: existingProject.id,
+                }).valid
+              ) {
+                existingForValidation = existingProject.latestQA
+                  ? {
+                      ...existingProject,
+                      latestQA: {
+                        ...existingProject.latestQA,
+                        humanSignOff: govState.humanSignOff,
+                      },
+                    }
+                  : existingProject;
+                projectToSave = project.latestQA
+                  ? {
+                      ...project,
+                      latestQA: {
+                        ...project.latestQA,
+                        humanSignOff: govState.humanSignOff,
+                      },
+                    }
+                  : project;
+                allowGovernanceReset = true;
+                healedFromAuthoritativeApprovals = true;
+              }
+            }
+
+            if (!healedFromAuthoritativeApprovals) {
+              const resetSignOff = { signedOff: false, reviewerName: '' };
+              existingForValidation = {
+                ...existingProject,
+                lifecycleStatus: 'awaiting_review',
+                ...(existingProject.latestQA
+                  ? {
+                      latestQA: {
+                        ...existingProject.latestQA,
+                        humanSignOff: resetSignOff,
+                      },
+                    }
+                  : {}),
+              };
+              projectToSave = {
+                ...project,
+                lifecycleStatus: 'awaiting_review',
+                ...(project.latestQA
+                  ? {
+                      latestQA: {
+                        ...project.latestQA,
+                        humanSignOff: resetSignOff,
+                      },
+                    }
+                  : {}),
+              };
+              allowGovernanceReset = true;
+            }
+          }
+        }
+
         const govCheck = validateCourseGovernanceMutation({
           actorRole: req.tenantAuth!.role,
           actorGovernanceRoles: req.tenantAuth!.governanceRoles,
-          incomingProject: project,
-          existingProject,
+          incomingProject: projectToSave,
+          existingProject: existingForValidation,
         });
         if (govCheck.ok === false) {
           return res.status(govCheck.status).json({ success: false, error: govCheck.error });
         }
+        const saveOptions =
+          expectedUpdatedAt || allowGovernanceReset
+            ? {
+                ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+                ...(allowGovernanceReset ? { allowGovernanceReset: true } : {}),
+              }
+            : undefined;
         const result = await service.saveCourse(
           req.tenantAuth!.companyId,
           req.tenantAuth!.userId,
-          project,
+          projectToSave,
           req.params.courseId,
-          expectedUpdatedAt ? { expectedUpdatedAt } : undefined
+          saveOptions
         );
         if (result.notFound) {
           return res.status(404).json({

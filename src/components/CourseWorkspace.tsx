@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -138,6 +138,63 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
     source: 'qa' | 'copilot';
   } | null>(null);
 
+  const scrollWorkspaceToTop = useCallback(() => {
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        (mainRef.current?.contains(activeEl) || activeEl.tagName === 'BUTTON')
+      ) {
+        activeEl.blur();
+      }
+    }
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+      mainRef.current.scrollLeft = 0;
+      mainRef.current.scrollTo?.({ top: 0, left: 0, behavior: 'auto' });
+      let ancestor = mainRef.current.parentElement;
+      while (ancestor) {
+        if (ancestor.scrollTop !== 0) ancestor.scrollTop = 0;
+        if (ancestor.scrollLeft !== 0) ancestor.scrollLeft = 0;
+        ancestor = ancestor.parentElement;
+      }
+    }
+    if (typeof document !== 'undefined') {
+      if (document.scrollingElement) {
+        document.scrollingElement.scrollTop = 0;
+        document.scrollingElement.scrollLeft = 0;
+      }
+      document.documentElement.scrollTop = 0;
+      document.documentElement.scrollLeft = 0;
+      if (document.body) {
+        document.body.scrollTop = 0;
+        document.body.scrollLeft = 0;
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    scrollWorkspaceToTop();
+  }, [effectiveStage, project.id, scrollWorkspaceToTop]);
+
+  useEffect(() => {
+    scrollWorkspaceToTop();
+    let rafId: number | undefined;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(scrollWorkspaceToTop);
+    }
+    const timerId = window.setTimeout(scrollWorkspaceToTop, 60);
+    return () => {
+      if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      window.clearTimeout(timerId);
+    };
+  }, [effectiveStage, project.id, scrollWorkspaceToTop]);
+
   const activeMethodologyMapping = getMethodologyMappingForStage(effectiveStage);
 
   const qa = project.latestQA;
@@ -165,6 +222,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
   };
 
   const setStage = (stage: WorkflowStage) => {
+    scrollWorkspaceToTop();
     if (isReadOnly) {
       if (stage === 7 && !isStage7Unlocked) return;
       setViewerStage(stage);
@@ -190,6 +248,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
   // Stages 1-5 already update currentStage inside their approval onUpdateProject updater;
   // avoid firing a redundant second onUpdateProject that triggers concurrent save churn.
   const handleStageAdvanceCleanup = (targetStage: WorkflowStage) => {
+    scrollWorkspaceToTop();
     if (isReadOnly) {
       if (targetStage === 7 && !isStage7Unlocked) return;
       setViewerStage(targetStage);
@@ -215,6 +274,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
     stage: WorkflowStage,
     context?: { moduleNumber?: number; reason?: string }
   ) => {
+    scrollWorkspaceToTop();
     if (context?.reason || context?.moduleNumber) {
       setSectionFocusContext({
         stage,
@@ -232,6 +292,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
     stage: WorkflowStage,
     context?: { moduleNumber?: number; reason?: string }
   ) => {
+    scrollWorkspaceToTop();
     if (stage === 7 && !isStage7Unlocked) {
       setIsCopilotOpen(false);
       setSectionFocusContext({
@@ -592,9 +653,9 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
         ref={mainRef}
         onMouseUp={!isReadOnly ? handleSelectionCapture : undefined}
         onKeyUp={!isReadOnly ? handleSelectionCapture : undefined}
-        className="flex-1 p-5 sm:p-8 overflow-y-auto relative"
+        className="flex-1 p-5 sm:p-8 overflow-y-auto relative [overflow-anchor:none]"
       >
-        <div className="max-w-5xl mx-auto">
+        <div className="max-w-5xl mx-auto [overflow-anchor:none]">
           <div className="mb-4 rounded-lg border border-slate-200 bg-white/90 px-3.5 py-2.5 text-xs text-slate-600">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-start sm:items-center gap-2 min-w-0">
@@ -704,98 +765,101 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
             </div>
           )}
 
-          {effectiveStage === 1 && (
-            <Stage1Brief
-              project={project}
-              template={template}
-              exportBrand={exportBrand}
-              readOnly={isReadOnly}
-              selectedProvider={selectedProvider}
-              selectedModel={selectedModel}
-              onUpdateProject={onUpdateProject}
-              onOpenSources={() => setIsSourcesOpen(true)}
-              onApproveAndContinue={() => handleStageAdvanceCleanup(2)}
-            />
-          )}
-          {effectiveStage === 2 && (
-            <Stage2Curriculum
-              project={project}
-              readOnly={isReadOnly}
-              selectedProvider={selectedProvider}
-              selectedModel={selectedModel}
-              onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => handleStageAdvanceCleanup(3)}
-            />
-          )}
-          {effectiveStage === 3 && (
-            <Stage3Outcomes
-              project={project}
-              readOnly={isReadOnly}
-              selectedProvider={selectedProvider}
-              selectedModel={selectedModel}
-              onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => handleStageAdvanceCleanup(4)}
-            />
-          )}
-          {effectiveStage === 4 && (
-            <Stage4Assessments
-              project={project}
-              readOnly={isReadOnly}
-              selectedProvider={selectedProvider}
-              selectedModel={selectedModel}
-              onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => handleStageAdvanceCleanup(5)}
-            />
-          )}
-          {effectiveStage === 5 && (
-            <Stage5Content
-              project={project}
-              readOnly={isReadOnly}
-              selectedProvider={selectedProvider}
-              selectedModel={selectedModel}
-              initialModuleNumber={
-                sectionFocusContext?.stage === 5 ? sectionFocusContext.moduleNumber : undefined
-              }
-              initialGuidance={
-                sectionFocusContext?.stage === 5 ? sectionFocusContext.reason : undefined
-              }
-              onUpdateProject={onUpdateProject}
-              onApproveAndContinue={() => handleStageAdvanceCleanup(6)}
-            />
-          )}
-          {effectiveStage === 6 && (
-            <Stage6QA
-              project={project}
-              activeRole={activeRole}
-              activeGovernanceRoles={activeGovernanceRoles}
-              currentUserId={currentUserId}
-              currentUserName={currentUserName}
-              selectedProvider={selectedProvider}
-              selectedModel={selectedModel}
-              onUpdateProject={onUpdateProject}
-              onSyncServerProject={onSyncServerProject}
-              onFlushSaveNow={onFlushSaveNow}
-              onOpenTeamSettings={onOpenTeamSettings}
-              onJumpToStage={handleJumpFromQA}
-              onProceedToPublish={(alreadySyncedStage7?: boolean) => {
-                setSectionFocusContext(null);
-                if (!alreadySyncedStage7) {
-                  onUpdateProject(prev => ({ ...prev, currentStage: 7 }));
+          <div key={`${project.id}-stage-${effectiveStage}`} className="[overflow-anchor:none]">
+            {effectiveStage === 1 && (
+              <Stage1Brief
+                project={project}
+                template={template}
+                exportBrand={exportBrand}
+                readOnly={isReadOnly}
+                selectedProvider={selectedProvider}
+                selectedModel={selectedModel}
+                onUpdateProject={onUpdateProject}
+                onOpenSources={() => setIsSourcesOpen(true)}
+                onApproveAndContinue={() => handleStageAdvanceCleanup(2)}
+              />
+            )}
+            {effectiveStage === 2 && (
+              <Stage2Curriculum
+                project={project}
+                readOnly={isReadOnly}
+                selectedProvider={selectedProvider}
+                selectedModel={selectedModel}
+                onUpdateProject={onUpdateProject}
+                onApproveAndContinue={() => handleStageAdvanceCleanup(3)}
+              />
+            )}
+            {effectiveStage === 3 && (
+              <Stage3Outcomes
+                project={project}
+                readOnly={isReadOnly}
+                selectedProvider={selectedProvider}
+                selectedModel={selectedModel}
+                onUpdateProject={onUpdateProject}
+                onApproveAndContinue={() => handleStageAdvanceCleanup(4)}
+              />
+            )}
+            {effectiveStage === 4 && (
+              <Stage4Assessments
+                project={project}
+                readOnly={isReadOnly}
+                selectedProvider={selectedProvider}
+                selectedModel={selectedModel}
+                onUpdateProject={onUpdateProject}
+                onApproveAndContinue={() => handleStageAdvanceCleanup(5)}
+              />
+            )}
+            {effectiveStage === 5 && (
+              <Stage5Content
+                project={project}
+                readOnly={isReadOnly}
+                selectedProvider={selectedProvider}
+                selectedModel={selectedModel}
+                initialModuleNumber={
+                  sectionFocusContext?.stage === 5 ? sectionFocusContext.moduleNumber : undefined
                 }
-              }}
-            />
-          )}
-          {effectiveStage === 7 && (
-            <Stage7Publish
-              project={project}
-              exportBrand={exportBrand}
-              companyName={companyName}
-              activeRole={activeRole}
-              activeGovernanceRoles={activeGovernanceRoles}
-              onSyncServerProject={onSyncServerProject}
-              onJumpToStage={handleJumpFromQA}
-            />
-          )}
+                initialGuidance={
+                  sectionFocusContext?.stage === 5 ? sectionFocusContext.reason : undefined
+                }
+                onUpdateProject={onUpdateProject}
+                onApproveAndContinue={() => handleStageAdvanceCleanup(6)}
+              />
+            )}
+            {effectiveStage === 6 && (
+              <Stage6QA
+                project={project}
+                activeRole={activeRole}
+                activeGovernanceRoles={activeGovernanceRoles}
+                currentUserId={currentUserId}
+                currentUserName={currentUserName}
+                selectedProvider={selectedProvider}
+                selectedModel={selectedModel}
+                onUpdateProject={onUpdateProject}
+                onSyncServerProject={onSyncServerProject}
+                onFlushSaveNow={onFlushSaveNow}
+                onOpenTeamSettings={onOpenTeamSettings}
+                onJumpToStage={handleJumpFromQA}
+                onProceedToPublish={(alreadySyncedStage7?: boolean) => {
+                  scrollWorkspaceToTop();
+                  setSectionFocusContext(null);
+                  if (!alreadySyncedStage7) {
+                    onUpdateProject(prev => ({ ...prev, currentStage: 7 }));
+                  }
+                }}
+              />
+            )}
+            {effectiveStage === 7 && (
+              <Stage7Publish
+                project={project}
+                exportBrand={exportBrand}
+                companyName={companyName}
+                activeRole={activeRole}
+                activeGovernanceRoles={activeGovernanceRoles}
+                onSyncServerProject={onSyncServerProject}
+                onJumpToStage={handleJumpFromQA}
+              />
+            )}
+          </div>
         </div>
 
         {/* Floating Selection Action Bar for Highlighted Workspace Text */}
