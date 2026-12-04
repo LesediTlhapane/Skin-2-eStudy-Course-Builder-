@@ -11,6 +11,7 @@ export interface AIRequest {
   maxTokens?: number;
   temperature?: number;
   timeoutMs?: number;
+  reasoningEffort?: 'none' | 'default' | 'low' | 'medium' | 'high';
 }
 
 export interface AIResponse {

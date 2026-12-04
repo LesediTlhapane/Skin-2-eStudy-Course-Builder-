@@ -577,4 +577,77 @@ describe('Stage 6 QA Stabilisation — 10 Required Production Scenarios', () => 
     expect(savedAfterSuccess?.qaHistory).toHaveLength(1);
     expect(savedAfterSuccess?.content.modules[0].lessons).toHaveLength(5);
   });
+
+  it('Scenario 11: Primary timeout switches immediately to secondary model with low reasoning effort and sticky 2x6 batch failover', async () => {
+    const { app } = buildTestApp();
+    const baseProject = buildSampleCourseProject({ id: 'course-timeout-failover-1' });
+    const baseLesson = baseProject.content.modules[0].lessons[0];
+    baseProject.content.modules[0].lessons = [
+      { ...baseLesson, id: 'l-1', title: 'Lesson 1', explanation: 'POPIA lawful processing module content. '.repeat(6) },
+      { ...baseLesson, id: 'l-2', title: 'Lesson 2', explanation: 'POPIA security safeguards module content. '.repeat(6) },
+      { ...baseLesson, id: 'l-3', title: 'Lesson 3', explanation: 'Operator contract rules module content. '.repeat(6) },
+      { ...baseLesson, id: 'l-4', title: 'Lesson 4', explanation: 'Cross-border transfers module content. '.repeat(6) },
+      { ...baseLesson, id: 'l-5', title: 'Lesson 5', explanation: 'Incident response module content. '.repeat(6) },
+    ];
+
+    const observedCalls: Array<{ model: string; reasoning_effort?: string }> = [];
+    let batch2Started = false;
+    mockCreate.mockImplementation(async (args: any) => {
+      observedCalls.push({ model: args.model, reasoning_effort: args.reasoning_effort });
+      if (args.model === 'openai/gpt-oss-120b') {
+        const timeoutErr: any = new Error('Groq request timed out after 15s');
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+      if (!batch2Started) {
+        batch2Started = true;
+        return {
+          choices: [
+            {
+              message: {
+                content: buildDimensionsJson(
+                  DEFAULT_QA_WEIGHTS.slice(0, 6).map(w => w.id),
+                  86,
+                  'Batch 1 completed via secondary model.'
+                ),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 1200, completion_tokens: 550 },
+        };
+      }
+      return {
+        choices: [
+          {
+            message: {
+              content: buildDimensionsJson(
+                DEFAULT_QA_WEIGHTS.slice(6).map(w => w.id),
+                85,
+                'Batch 2 completed via secondary model.'
+              ),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 1200, completion_tokens: 540 },
+      };
+    });
+
+    const res = await request(app)
+      .post('/api/v2/qa/evaluate')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID)
+      .send({ project: baseProject, weights: DEFAULT_QA_WEIGHTS });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.report.evaluationMetadata.model).toBe('openai/gpt-oss-20b');
+    expect(res.body.report.evaluationMetadata.failoverUsed).toBe(true);
+    // Primary timed out once -> switched straight to 20b -> Batch 2 reused 20b directly (never retried timed-out 120b)
+    expect(observedCalls.map(c => c.model)).toEqual([
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'openai/gpt-oss-20b',
+    ]);
+    expect(observedCalls.every(c => c.reasoning_effort === 'low')).toBe(true);
+  });
 });

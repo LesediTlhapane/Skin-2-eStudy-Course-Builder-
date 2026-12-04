@@ -336,8 +336,8 @@ export class GroqProvider implements AIProviderAdapter {
     }
 
     const startTime = Date.now();
-    // Bounded invocation budget so serverless handlers return structured JSON well before 60s 504
-    const totalBudgetMs = Math.min(Math.max(request.timeoutMs || 28000, 8000), 34000);
+    // Bounded invocation budget so serverless handlers return structured JSON well before 60s proxy timeouts
+    const totalBudgetMs = Math.min(Math.max(request.timeoutMs || 28000, 8000), 45000);
     const deadline = startTime + totalBudgetMs;
 
     const primaryModel = validatedRequested || resolvePrimaryGroqModel() || PRIMARY_GROQ_MODEL;
@@ -400,12 +400,18 @@ export class GroqProvider implements AIProviderAdapter {
       const groq = new Groq({ apiKey });
       const controller = new AbortController();
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      const isGptOssModel = model.startsWith('openai/gpt-oss-');
+      const gptOssReasoningEffort: 'low' | 'medium' | 'high' =
+        request.reasoningEffort === 'medium' || request.reasoningEffort === 'high'
+          ? request.reasoningEffort
+          : 'low';
       const callPromise = groq.chat.completions.create(
         {
           model,
           messages,
           temperature: typeof request.temperature === 'number' ? request.temperature : 0.25,
           max_tokens: maxTokensOverride ?? requestedMaxTokens,
+          ...(isGptOssModel ? { reasoning_effort: gptOssReasoningEffort } : {}),
           ...(useJsonMode && request.responseFormat === 'json'
             ? { response_format: { type: 'json_object' } }
             : {}),
@@ -494,8 +500,10 @@ export class GroqProvider implements AIProviderAdapter {
       }
 
       const hasRemainingCandidates = idx < executionPairs.length - 1;
-      const maxPerAttempt = hasRemainingCandidates ? 12000 : 16000;
-      const perModelTimeout = Math.min(maxPerAttempt, remaining - 500);
+      const maxPerAttempt = hasRemainingCandidates
+        ? Math.min(20000, Math.max(Math.min(10000, remaining - 500), Math.floor(remaining * 0.56)))
+        : remaining - 400;
+      const perModelTimeout = Math.max(3000, Math.min(maxPerAttempt, remaining - 400));
       const isBackupAttempt =
         Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
       const effectiveMaxTokens =
@@ -587,15 +595,20 @@ export class GroqProvider implements AIProviderAdapter {
           continue;
         }
 
-        // 6. 502 / 503 / 504 / Timeout: bounded exponential backoff (max 2 retries, never exceeding budget)
+        // 6. 502 / 503 / 504 / Timeout: switch immediately on timeout when other models/keys remain; bounded backoff for fast 502/503s
         if (isRetryableTransient(activeErr)) {
-          if (isTimeoutError(activeErr)) {
+          const timedOut = isTimeoutError(activeErr);
+          if (timedOut) {
             sawTimeoutError = true;
+            if (hasRemainingCandidates) {
+              continue;
+            }
           }
           if (transientRetriesUsed < 2) {
             const backoffMs = 450 * Math.pow(2, transientRetriesUsed);
             const remRetry = deadline - Date.now();
-            if (remRetry > backoffMs + 5000) {
+            const minBudgetForRetry = timedOut ? 9000 : 5000;
+            if (remRetry > backoffMs + minBudgetForRetry) {
               transientRetriesUsed++;
               await new Promise(resolve => setTimeout(resolve, backoffMs));
               try {
@@ -603,7 +616,7 @@ export class GroqProvider implements AIProviderAdapter {
                   apiKey,
                   model,
                   true,
-                  Math.min(12000, deadline - Date.now() - 400),
+                  Math.min(18000, deadline - Date.now() - 400),
                   isBackupAttempt,
                   effectiveMaxTokens
                 );

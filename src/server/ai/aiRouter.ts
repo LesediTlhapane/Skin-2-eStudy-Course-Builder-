@@ -138,7 +138,7 @@ class AIRouter {
             provider: backupAdapter.provider,
             model: undefined,
             preferBackupModel: true,
-            timeoutMs: Math.min(request.timeoutMs || 18000, 20000),
+            timeoutMs: Math.min(request.timeoutMs || 20000, 24000),
           });
           const enriched: AIResponse = {
             ...backupResponse,

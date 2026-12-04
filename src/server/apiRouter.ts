@@ -1280,14 +1280,14 @@ export function createApiRouter(options?: {
 
       let routeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
-        const QA_ROUTE_DEADLINE_MS = 46_000;
+        const QA_ROUTE_DEADLINE_MS = 53_000;
         const report = await runWithAiTelemetry(req, 'qa.evaluate', () =>
           Promise.race([
             evaluateCourseQAWithAI({ project, weights, provider, model }),
             new Promise<never>((_, reject) => {
               routeTimeoutHandle = setTimeout(() => {
                 const err: any = new Error(
-                  'Stage 6 QA evaluation reached the server execution budget (46s). Partial deterministic checks completed; existing course and QA history preserved.'
+                  'Stage 6 QA evaluation reached the server execution budget (53s). Partial deterministic checks completed; existing course and QA history preserved.'
                 );
                 err.status = 504;
                 err.code = 'AI_SERVER_TIMEOUT';

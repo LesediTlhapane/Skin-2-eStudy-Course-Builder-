@@ -287,7 +287,7 @@ export async function evaluateCourseQAWithAI(params: {
     (sum, mod) => sum + (Array.isArray(mod.lessons) ? mod.lessons.length : 0),
     0
   );
-  const explanationLimit = totalLessonCount <= 6 ? 440 : totalLessonCount <= 12 ? 320 : 210;
+  const explanationLimit = totalLessonCount <= 6 ? 380 : totalLessonCount <= 12 ? 250 : 160;
   const compactWeights = params.weights.map(w => ({
     id: w.id,
     label: w.label,
@@ -483,7 +483,8 @@ Keep per-dimension arrays concise (1-2 specific, actionable items per array) and
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: 2000,
-      timeoutMs: 28000,
+      timeoutMs: 36000,
+      reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.`,
       prompt: `Audit this course against ALL ${params.weights.length} QA dimensions and weights:
 WEIGHTS: ${JSON.stringify(compactWeights)}
@@ -565,13 +566,15 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
       deterministicWarnings: compactCourseForAudit.deterministicWarnings,
     };
 
+    const qaStartTime = Date.now();
     const res1 = await aiRouter.execute({
       provider: params.provider,
       model: params.model,
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: 1650,
-      timeoutMs: 22000,
+      timeoutMs: 26000,
+      reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ONLY the ${batch1Weights.length} QA dimensions supplied in WEIGHTS.`,
       prompt: `Batch 1/2 — Audit ONLY these ${batch1Weights.length} QA dimensions:
 WEIGHTS: ${JSON.stringify(batch1Weights)}
@@ -600,14 +603,17 @@ Return JSON containing ALL ${batch1Weights.length} dimension IDs from WEIGHTS:
     });
 
     const parsed1 = extractAndParseJSON<any>(res1.text);
+    const remainingQaBudgetMs = Math.max(12000, 49000 - (Date.now() - qaStartTime));
 
     const res2 = await aiRouter.execute({
-      provider: params.provider,
-      model: params.model,
+      provider: res1.failoverUsed ? res1.provider : params.provider,
+      model: res1.failoverUsed ? res1.model : params.model,
+      preferBackupModel: false,
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: 1650,
-      timeoutMs: 22000,
+      timeoutMs: Math.min(26000, remainingQaBudgetMs),
+      reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ONLY the ${batch2Weights.length} QA dimensions supplied in WEIGHTS.`,
       prompt: `Batch 2/2 — Audit ONLY these ${batch2Weights.length} QA dimensions:
 WEIGHTS: ${JSON.stringify(batch2Weights)}
