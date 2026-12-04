@@ -322,6 +322,7 @@ export interface BackgroundAssetOption {
 export interface WorkspaceBackgroundSettings {
   imageId: BackgroundAssetId;
   opacity: number; // percentage 0..40
+  autoRotate?: boolean;
 }
 
 export const WORKSPACE_BACKGROUND_ASSETS: BackgroundAssetOption[] = [
@@ -342,11 +343,13 @@ export const WORKSPACE_BACKGROUND_ASSETS: BackgroundAssetOption[] = [
   { id: 'bg15', label: 'Tree of Learning', src: '/src/assets/bg15.jpg' },
 ];
 
-export const DEFAULT_BACKGROUND_OPACITY = 10;
+export const DEFAULT_BACKGROUND_OPACITY = 20;
+export const BACKGROUND_ROTATION_INTERVAL_MS = 5 * 60 * 1000;
 
 export const DEFAULT_WORKSPACE_BACKGROUND: WorkspaceBackgroundSettings = {
   imageId: 'bg8',
   opacity: DEFAULT_BACKGROUND_OPACITY,
+  autoRotate: true,
 };
 
 export function clampBackgroundOpacity(value: number): number {
@@ -367,6 +370,16 @@ export function getBackgroundAssetSrc(imageId: BackgroundAssetId): string | null
   return found ? found.src : null;
 }
 
+export function getNextBackgroundAssetId(
+  currentId: BackgroundAssetId
+): Exclude<BackgroundAssetId, 'none'> {
+  const assets = WORKSPACE_BACKGROUND_ASSETS;
+  if (assets.length === 0) return 'bg8';
+  const currentIdx = assets.findIndex(asset => asset.id === currentId);
+  if (currentIdx === -1) return assets[0].id;
+  return assets[(currentIdx + 1) % assets.length].id;
+}
+
 const BACKGROUND_STORAGE_PREFIX = 'estudy_workspace_bg_';
 
 export function getStoredBackgroundSettings(
@@ -380,11 +393,18 @@ export function getStoredBackgroundSettings(
     const imageId = isValidBackgroundAssetId(parsed?.imageId)
       ? parsed.imageId
       : DEFAULT_WORKSPACE_BACKGROUND.imageId;
-    const opacity =
-      typeof parsed?.opacity === 'number'
-        ? clampBackgroundOpacity(parsed.opacity)
-        : DEFAULT_BACKGROUND_OPACITY;
-    return { imageId, opacity };
+    const isLegacyDefaultEntry =
+      typeof parsed?.autoRotate !== 'boolean' &&
+      imageId === DEFAULT_WORKSPACE_BACKGROUND.imageId &&
+      parsed?.opacity === 10;
+    const opacity = isLegacyDefaultEntry
+      ? DEFAULT_BACKGROUND_OPACITY
+      : typeof parsed?.opacity === 'number'
+      ? clampBackgroundOpacity(parsed.opacity)
+      : DEFAULT_BACKGROUND_OPACITY;
+    const autoRotate =
+      typeof parsed?.autoRotate === 'boolean' ? parsed.autoRotate : imageId !== 'none';
+    return { imageId, opacity, autoRotate };
   } catch {
     return DEFAULT_WORKSPACE_BACKGROUND;
   }
@@ -396,11 +416,13 @@ export function saveStoredBackgroundSettings(
 ): void {
   try {
     const key = `${BACKGROUND_STORAGE_PREFIX}${companyId || 'default'}`;
+    const imageId = isValidBackgroundAssetId(settings.imageId)
+      ? settings.imageId
+      : DEFAULT_WORKSPACE_BACKGROUND.imageId;
     const normalized: WorkspaceBackgroundSettings = {
-      imageId: isValidBackgroundAssetId(settings.imageId)
-        ? settings.imageId
-        : DEFAULT_WORKSPACE_BACKGROUND.imageId,
+      imageId,
       opacity: clampBackgroundOpacity(settings.opacity),
+      autoRotate: settings.autoRotate !== false,
     };
     localStorage.setItem(key, JSON.stringify(normalized));
   } catch {

@@ -10,6 +10,7 @@ import {
   Loader2,
   Plus,
   Save,
+  Search,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -69,8 +70,26 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [isCopilotOpen, setIsCopilotOpen] = useState(false);
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [templateCategory, setTemplateCategory] = useState('ALL');
   const fileRef = useRef<HTMLInputElement>(null);
   const filledDocRef = useRef<HTMLInputElement>(null);
+
+  const templateCategories = Array.from(
+    new Set(templates.map(t => t.category).filter(Boolean))
+  );
+  const normalizedSearch = templateSearch.trim().toLowerCase();
+  const filteredTemplates = templates.filter(tpl => {
+    const matchesCat =
+      templateCategory === 'ALL' || tpl.category === templateCategory;
+    if (!matchesCat) return false;
+    if (!normalizedSearch) return true;
+    return (
+      tpl.name.toLowerCase().includes(normalizedSearch) ||
+      tpl.category.toLowerCase().includes(normalizedSearch) ||
+      tpl.description.toLowerCase().includes(normalizedSearch)
+    );
+  });
 
   const activeTemplate =
     draft || templates.find(t => t.id === selectedId) || templates[0];
@@ -422,7 +441,57 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Template Library List */}
         <aside className="lg:col-span-4 space-y-2.5">
-          {templates.map(tpl => {
+          <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={templateSearch}
+                onChange={e => setTemplateSearch(e.target.value)}
+                placeholder="Search templates by domain or keyword..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-accent"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={templateCategory}
+                onChange={e => setTemplateCategory(e.target.value)}
+                aria-label="Filter templates by category"
+                className="flex-1 px-2.5 py-1.5 text-xs bg-surface border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:border-accent"
+              >
+                <option value="ALL">All Categories ({templates.length})</option>
+                {templateCategories.map(cat => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] font-medium text-slate-500 whitespace-nowrap">
+                {filteredTemplates.length} of {templates.length}
+              </span>
+            </div>
+          </div>
+
+          {filteredTemplates.length === 0 ? (
+            <div className="p-5 bg-white border border-slate-200 rounded-xl text-center space-y-2">
+              <p className="text-xs text-slate-500">
+                No templates match &ldquo;{templateSearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setTemplateSearch('');
+                  setTemplateCategory('ALL');
+                }}
+                className="px-3 py-1 text-xs font-semibold text-accent-ink bg-accent-tint/70 border border-accent-border rounded-lg cursor-pointer"
+              >
+                Reset Filters
+              </button>
+            </div>
+          ) : null}
+
+          <div className="space-y-2.5 lg:max-h-[78vh] lg:overflow-y-auto lg:pr-1">
+          {filteredTemplates.map(tpl => {
             const isActive = activeTemplate?.id === tpl.id && !draft;
             return (
               <div
@@ -511,6 +580,7 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
               </div>
             );
           })}
+          </div>
         </aside>
 
         {/* Template Viewer / Editor */}

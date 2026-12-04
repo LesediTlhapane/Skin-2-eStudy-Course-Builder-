@@ -4,7 +4,10 @@ import {
   BarChart3,
   Building2,
   CheckCircle2,
+  Copy,
   Image as ImageIcon,
+  KeyRound,
+  Link2,
   Loader2,
   Minus,
   Palette,
@@ -102,6 +105,12 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
   const [inviteGovernanceRoles, setInviteGovernanceRoles] = useState<GovernanceRole[]>([]);
   const [inviteTempPassword, setInviteTempPassword] = useState('');
 
+  // Shareable workspace invite code
+  const [codeRole, setCodeRole] = useState<'author' | 'reviewer' | 'viewer'>('author');
+  const [generatedInviteCode, setGeneratedInviteCode] = useState<string | null>(null);
+  const [generatedCodeExpiresAt, setGeneratedCodeExpiresAt] = useState<string | null>(null);
+  const [copiedCodeLabel, setCopiedCodeLabel] = useState<'code' | 'link' | null>(null);
+
   const wasOpenRef = useRef(false);
   const syncedCompanyIdRef = useRef<string | null>(null);
 
@@ -133,6 +142,9 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
       }
       setNotice(null);
       setErrorMsg(null);
+      setGeneratedInviteCode(null);
+      setGeneratedCodeExpiresAt(null);
+      setCopiedCodeLabel(null);
     }
   }, [isOpen, activeCompany, surfaceMode, savedBackgroundSettings, initialTab]);
 
@@ -235,6 +247,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
     const normalized: WorkspaceBackgroundSettings = {
       imageId: next.imageId,
       opacity: clampBackgroundOpacity(next.opacity),
+      autoRotate: next.autoRotate !== false,
     };
     if (normalized.imageId !== 'none') {
       setLastActiveBgId(normalized.imageId);
@@ -304,6 +317,53 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
       setErrorMsg(err?.message || 'Team invitation failed.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleGenerateInviteCode = async () => {
+    if (!isAdmin) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setNotice(null);
+    setCopiedCodeLabel(null);
+    try {
+      const res = await apiFetch('/api/v2/tenant/invite-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: codeRole, expiresInHours: 168 }),
+      });
+      const data = await parseApiJson<any>(res);
+      if (!res.ok || !data.success || !data.inviteCode) {
+        throw new Error(data.error || 'Could not generate workspace invite code.');
+      }
+      setGeneratedInviteCode(String(data.inviteCode));
+      setGeneratedCodeExpiresAt(String(data.expiresAt || ''));
+      setNotice(
+        `Generated a 7-day ${data.role} invite code for ${activeCompany.companyName}. Share it with your colleague to bind their registration to this workspace.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not generate invite code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyInvite = async (mode: 'code' | 'link') => {
+    if (!generatedInviteCode) return;
+    const value =
+      mode === 'link' && typeof window !== 'undefined'
+        ? `${window.location.origin}/?invite=${encodeURIComponent(generatedInviteCode)}`
+        : generatedInviteCode;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedCodeLabel(mode);
+      setTimeout(() => setCopiedCodeLabel(null), 2500);
+    } catch {
+      setNotice(
+        mode === 'link'
+          ? `Copy registration link: ${value}`
+          : `Copy invite code: ${value}`
+      );
     }
   };
 
@@ -624,7 +684,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       <span>Workspace Background Image (Optional)</span>
                     </span>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Enhance your workspace with a subtle low-opacity image, adjust intensity, or keep pure brand colours.
+                      Automatically rotates across workspace visuals every 5 minutes (starting at {DEFAULT_BACKGROUND_OPACITY}% opacity), or pick pure brand colours.
                     </p>
                   </div>
                   <div className="flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg shrink-0">
@@ -640,6 +700,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                             draftBackground.opacity === 0
                               ? DEFAULT_BACKGROUND_OPACITY
                               : draftBackground.opacity,
+                          autoRotate: draftBackground.autoRotate !== false,
                         })
                       }
                       className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -656,6 +717,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                         applyBackgroundDraft({
                           imageId: 'none',
                           opacity: draftBackground.opacity,
+                          autoRotate: draftBackground.autoRotate !== false,
                         })
                       }
                       className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -668,6 +730,26 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* 5-Minute Auto-Rotate Toggle */}
+                {draftBackground.imageId !== 'none' && (
+                  <label className="flex items-center justify-between gap-3 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs cursor-pointer">
+                    <span className="font-semibold text-slate-700">
+                      Auto-rotate background images every 5 minutes
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={draftBackground.autoRotate !== false}
+                      onChange={e =>
+                        applyBackgroundDraft({
+                          ...draftBackground,
+                          autoRotate: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-primary cursor-pointer"
+                    />
+                  </label>
+                )}
 
                 {/* Opacity Controls */}
                 <div className="flex flex-wrap items-center gap-3 p-3 bg-white border border-slate-200 rounded-lg">
@@ -782,6 +864,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                               draftBackground.opacity === 0
                                 ? DEFAULT_BACKGROUND_OPACITY
                                 : draftBackground.opacity,
+                            autoRotate: draftBackground.autoRotate !== false,
                           })
                         }
                         className={`rounded-lg border p-1.5 text-left transition-all cursor-pointer ${
@@ -1056,6 +1139,76 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                     Add Member
                   </button>
                 </form>
+              )}
+
+              {isAdmin && (
+                <div className="p-4 bg-white border border-slate-200 rounded-lg space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-primary flex items-center gap-1.5">
+                        <KeyRound className="w-4 h-4 text-accent-ink" />
+                        <span>Shareable Workspace Invite Code</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Generate a signed 7-day code for {activeCompany.companyName}. New users who register with this code are automatically assigned to this workspace upon email verification.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Invite code role"
+                      value={codeRole}
+                      onChange={e => setCodeRole(e.target.value as 'author' | 'reviewer' | 'viewer')}
+                      className="px-3 py-1.5 text-xs bg-surface border border-slate-200 rounded"
+                    >
+                      <option value="author">Author role</option>
+                      <option value="reviewer">Reviewer role</option>
+                      <option value="viewer">Viewer role (read-only)</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleGenerateInviteCode()}
+                      className="px-3.5 py-1.5 rounded bg-accent hover:bg-accent-dark text-accent-contrast text-xs font-bold cursor-pointer"
+                    >
+                      Generate Invite Code
+                    </button>
+                  </div>
+
+                  {generatedInviteCode && (
+                    <div className="p-3 rounded-lg bg-surface border border-slate-200 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <code className="text-[11px] font-mono text-primary break-all select-all">
+                          {generatedInviteCode}
+                        </code>
+                        {generatedCodeExpiresAt && (
+                          <span className="text-[10px] text-slate-500 whitespace-nowrap">
+                            Expires {new Date(generatedCodeExpiresAt).toLocaleDateString('en-ZA')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInvite('code')}
+                          className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-primary flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedCodeLabel === 'code' ? 'Copied Code!' : 'Copy Code'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInvite('link')}
+                          className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-primary flex items-center gap-1 cursor-pointer"
+                        >
+                          <Link2 className="w-3 h-3" />
+                          <span>{copiedCodeLabel === 'link' ? 'Copied Link!' : 'Copy Registration Link'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
 
               <div className="space-y-2">

@@ -28,6 +28,21 @@ import {
 } from '../utils/brandTheme';
 
 const ACTIVE_COMPANY_STORAGE_KEY = 'estudy_active_company_id';
+const LAST_AUTH_USER_KEY = 'estudy_last_auth_user_id';
+
+function readJwtSub(token: string | null | undefined): string | null {
+  if (!token) return null;
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const decoded = JSON.parse(atob(padded));
+    return typeof decoded?.sub === 'string' && decoded.sub ? decoded.sub : null;
+  } catch {
+    return null;
+  }
+}
 
 interface TenantContextValue {
   isClientSupabaseConfigured: boolean;
@@ -58,7 +73,7 @@ interface TenantContextValue {
   resetBackgroundPreview: () => void;
   setActiveCompanyId: (companyId: string) => Promise<void>;
   refreshTenantContext: (overrideToken?: string, preferredCompanyId?: string) => Promise<void>;
-  acceptPendingInvitations: (overrideToken?: string) => Promise<number>;
+  acceptPendingInvitations: (overrideToken?: string, inviteCode?: string) => Promise<number>;
   signInWithPassword: (
     email: string,
     password: string,
@@ -105,10 +120,9 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const manualSignOutRef = useRef<boolean>(false);
   const skipAutoRefreshForTokenRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    tokenRef.current = session?.access_token || null;
-    companyIdRef.current = activeCompany?.id || null;
-  }, [session?.access_token, activeCompany?.id]);
+  // Sync synchronously during render so child effects (e.g. useV2Store) never observe stale headers
+  tokenRef.current = session?.access_token || null;
+  companyIdRef.current = activeCompany?.id || null;
 
   useEffect(() => {
     setApiAuthContext({
@@ -167,6 +181,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const normalized: WorkspaceBackgroundSettings = {
         imageId: settings.imageId,
         opacity: clampBackgroundOpacity(settings.opacity),
+        autoRotate: settings.autoRotate !== false,
       };
       setSavedBackgroundSettings(normalized);
       setPreviewBackgroundSettings(null);
@@ -179,6 +194,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setPreviewBackgroundSettings({
       imageId: settings.imageId,
       opacity: clampBackgroundOpacity(settings.opacity),
+      autoRotate: settings.autoRotate !== false,
     });
   }, []);
 
@@ -201,6 +217,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const clearActiveCompanyStorage = useCallback(() => {
     try {
       localStorage.removeItem(ACTIVE_COMPANY_STORAGE_KEY);
+      localStorage.removeItem(LAST_AUTH_USER_KEY);
     } catch {
       /* ignore storage unavailable */
     }
@@ -211,6 +228,8 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       refreshSeqRef.current++;
       inFlightRefreshRef.current = null;
       skipAutoRefreshForTokenRef.current = null;
+      tokenRef.current = null;
+      companyIdRef.current = null;
       setIsTenantLoading(false);
       setHasLoadedTenantContext(false);
       setSession(null);
@@ -221,8 +240,6 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setActiveGovernanceRoles([]);
       setIsPasswordRecoveryMode(false);
       setIsPasswordSetupMode(false);
-      tokenRef.current = null;
-      companyIdRef.current = null;
       if (message !== undefined) {
         setAuthError(message);
       }
@@ -238,16 +255,24 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
+      const tokenUserId = readJwtSub(token);
+      let storedCompanyId: string | undefined;
+      try {
+        const lastUserId = localStorage.getItem(LAST_AUTH_USER_KEY);
+        if (lastUserId && tokenUserId && lastUserId !== tokenUserId) {
+          // Different user signed in on the same browser: never inherit the previous user's active company
+          localStorage.removeItem(ACTIVE_COMPANY_STORAGE_KEY);
+        } else {
+          storedCompanyId = localStorage.getItem(ACTIVE_COMPANY_STORAGE_KEY) || undefined;
+        }
+      } catch {
+        storedCompanyId = undefined;
+      }
+
       const savedCompanyId =
         preferredCompanyId ||
         companyIdRef.current ||
-        (() => {
-          try {
-            return localStorage.getItem(ACTIVE_COMPANY_STORAGE_KEY) || undefined;
-          } catch {
-            return undefined;
-          }
-        })();
+        storedCompanyId;
 
       const dedupeKey = `${token}::${savedCompanyId || ''}`;
       if (inFlightRefreshRef.current && inFlightRefreshRef.current.key === dedupeKey) {
@@ -308,6 +333,10 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             ? data.activeGovernanceRoles
             : [];
 
+          // Commit companyIdRef synchronously before React state update so children never see mismatched IDs
+          tokenRef.current = token;
+          companyIdRef.current = nextCompany?.id || null;
+
           setProfile(data.profile || null);
           setMemberships(nextMemberships);
           setActiveCompany(nextCompany);
@@ -315,15 +344,18 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setActiveGovernanceRoles(nextGovernanceRoles);
           setHasLoadedTenantContext(true);
 
-          if (nextCompany?.id) {
-            companyIdRef.current = nextCompany.id;
-            try {
-              localStorage.setItem(ACTIVE_COMPANY_STORAGE_KEY, nextCompany.id);
-            } catch {
-              /* ignore storage unavailable */
+          try {
+            const effectiveUserId = data.profile?.id || tokenUserId;
+            if (effectiveUserId) {
+              localStorage.setItem(LAST_AUTH_USER_KEY, String(effectiveUserId));
             }
-          } else {
-            companyIdRef.current = null;
+            if (nextCompany?.id) {
+              localStorage.setItem(ACTIVE_COMPANY_STORAGE_KEY, nextCompany.id);
+            } else {
+              localStorage.removeItem(ACTIVE_COMPANY_STORAGE_KEY);
+            }
+          } catch {
+            /* ignore storage unavailable */
           }
         } finally {
           if (seq === refreshSeqRef.current) {
@@ -345,21 +377,23 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const acceptPendingInvitations = useCallback(
-    async (overrideToken?: string): Promise<number> => {
+    async (overrideToken?: string, inviteCode?: string): Promise<number> => {
       const token = overrideToken || tokenRef.current;
       if (!token) return 0;
+      const trimmedCode = String(inviteCode || '').trim();
       const res = await fetch('/api/v2/tenant/invitations/accept', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
+        ...(trimmedCode ? { body: JSON.stringify({ inviteCode: trimmedCode }) } : {}),
       });
       const data = await parseApiJson<any>(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Could not accept pending invitations.');
       }
-      await refreshTenantContext(token);
+      await refreshTenantContext(token, data.joinedCompanyId || undefined);
       return Number(data.activatedMembershipsCount || 0);
     },
     [refreshTenantContext]
@@ -589,6 +623,7 @@ export const TenantProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [clearActiveCompanyStorage, resetUnauthenticatedState]);
 
   const updateLocalActiveCompany = useCallback((company: CompanyWorkspace) => {
+    companyIdRef.current = company.id;
     setActiveCompany(company);
     setMemberships(prev =>
       prev.map(m => (m.companyId === company.id ? { ...m, company } : m))

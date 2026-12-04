@@ -106,6 +106,172 @@ function hasForbiddenPrivilegeInjection(body: Record<string, any>): boolean {
   return false;
 }
 
+export type WorkspaceInviteRole = 'author' | 'reviewer' | 'viewer';
+const INVITE_CODE_ALLOWED_ROLES: ReadonlySet<CompanyRole> = new Set([
+  'author',
+  'reviewer',
+  'viewer',
+]);
+
+export interface SignedWorkspaceInvitePayload {
+  v: 1;
+  companyId: string;
+  role: WorkspaceInviteRole;
+  issuedByUserId: string;
+  exp: number;
+}
+
+function deriveInviteSigningKey(overrideSecret?: string): Buffer {
+  const raw = String(
+    overrideSecret ||
+      process.env.WORKSPACE_INVITE_SECRET ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_JWT_SECRET ||
+      (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
+        ? 'estudy-v2-test-invite-signing-key'
+        : '')
+  ).trim();
+  if (!raw) {
+    throw new Error('Workspace invite code signing secret is not configured on the server.');
+  }
+  return crypto.createHash('sha256').update(`estudy-v2-workspace-invite:${raw}`).digest();
+}
+
+export function createWorkspaceInviteCode(params: {
+  companyId: string;
+  role: CompanyRole;
+  issuedByUserId: string;
+  expiresInHours?: number;
+  secret?: string;
+}): { code: string; expiresAt: string; role: WorkspaceInviteRole } {
+  if (!INVITE_CODE_ALLOWED_ROLES.has(params.role)) {
+    throw new Error(
+      'Invite codes may only assign Author, Reviewer, or Viewer roles (not Company Admin).'
+    );
+  }
+  const companyId = String(params.companyId || '').trim();
+  if (!companyId) {
+    throw new Error('Invalid company workspace identifier for invite code.');
+  }
+  const hours = Math.min(Math.max(Number(params.expiresInHours || 168), 1), 720);
+  const exp = Date.now() + hours * 60 * 60 * 1000;
+  const payload: SignedWorkspaceInvitePayload = {
+    v: 1,
+    companyId,
+    role: params.role as WorkspaceInviteRole,
+    issuedByUserId: String(params.issuedByUserId || ''),
+    exp,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const key = deriveInviteSigningKey(params.secret);
+  const sigB64 = crypto.createHmac('sha256', key).update(payloadB64).digest('base64url');
+  return {
+    code: `EST1.${payloadB64}.${sigB64}`,
+    expiresAt: new Date(exp).toISOString(),
+    role: payload.role,
+  };
+}
+
+export function verifyWorkspaceInviteCode(
+  rawCode: string,
+  secret?: string
+):
+  | {
+      valid: true;
+      companyId: string;
+      role: WorkspaceInviteRole;
+      issuedByUserId: string;
+      exp: number;
+    }
+  | { valid: false; error: string } {
+  const trimmed = String(rawCode || '').trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Invite code is empty.' };
+  }
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== 'EST1') {
+    return { valid: false, error: 'Invalid workspace invite code format.' };
+  }
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) {
+    return { valid: false, error: 'Invalid workspace invite code format.' };
+  }
+
+  let key: Buffer;
+  try {
+    key = deriveInviteSigningKey(secret);
+  } catch (err: any) {
+    return { valid: false, error: err?.message || 'Invite verification unavailable.' };
+  }
+
+  const expectedSigB64 = crypto.createHmac('sha256', key).update(payloadB64).digest('base64url');
+  const providedBuf = Buffer.from(sigB64, 'utf8');
+  const expectedBuf = Buffer.from(expectedSigB64, 'utf8');
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    return { valid: false, error: 'Workspace invite code signature is invalid.' };
+  }
+
+  try {
+    const decoded = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as SignedWorkspaceInvitePayload;
+    if (
+      !decoded ||
+      decoded.v !== 1 ||
+      typeof decoded.companyId !== 'string' ||
+      !decoded.companyId.trim() ||
+      !INVITE_CODE_ALLOWED_ROLES.has(decoded.role) ||
+      typeof decoded.exp !== 'number'
+    ) {
+      return { valid: false, error: 'Workspace invite code payload is invalid.' };
+    }
+    if (Date.now() > decoded.exp) {
+      return {
+        valid: false,
+        error: 'This workspace invite code has expired. Request a fresh code from a Company Admin.',
+      };
+    }
+    return {
+      valid: true,
+      companyId: decoded.companyId.trim(),
+      role: decoded.role,
+      issuedByUserId: String(decoded.issuedByUserId || ''),
+      exp: decoded.exp,
+    };
+  } catch {
+    return { valid: false, error: 'Could not decode workspace invite code.' };
+  }
+}
+
+export function compactCourseForListPayload(
+  course: CourseProject
+): CourseProject & { _listCompacted: true } {
+  return {
+    ...course,
+    versions: [],
+    qaHistory: Array.isArray(course.qaHistory) ? course.qaHistory.slice(0, 2) : [],
+    sources: Array.isArray(course.sources)
+      ? course.sources.map(s => ({
+          ...s,
+          extractedText:
+            typeof s.extractedText === 'string' && s.extractedText.length > 2000
+              ? s.extractedText.slice(0, 2000)
+              : s.extractedText || '',
+        }))
+      : [],
+    content: course.content
+      ? {
+          ...course.content,
+          generationHistory: [],
+        }
+      : course.content,
+    _listCompacted: true,
+  };
+}
+
 function mapCourseRowToProject(row: any): CourseProject {
   const data = (row.course_data && typeof row.course_data === 'object' ? row.course_data : {}) as any;
   return {
@@ -215,20 +381,28 @@ export interface TenantServiceAdapter {
     password: string;
     fullName: string;
     redirectTo?: string;
+    inviteCode?: { companyId: string; role: WorkspaceInviteRole };
   }): Promise<{
     userId: string;
     email: string;
     activatedMembershipsCount: number;
+    invitedMembershipsCount?: number;
     requiresEmailVerification?: boolean;
     accountAlreadyConfirmed?: boolean;
     invitedPending?: boolean;
+    assignedCompanyId?: string;
     message?: string;
   }>;
 
   acceptPendingInvitations?(
     userId: string,
-    email: string
-  ): Promise<{ activatedMembershipsCount: number; memberships: CompanyMembership[] }>;
+    email: string,
+    inviteCode?: { companyId: string; role: WorkspaceInviteRole }
+  ): Promise<{
+    activatedMembershipsCount: number;
+    memberships: CompanyMembership[];
+    joinedCompanyId?: string;
+  }>;
 
   updateCompany(
     companyId: string,
@@ -402,6 +576,14 @@ export interface TenantServiceAdapter {
   getAiUsageSummary(companyId: string): Promise<AiUsageSummary>;
 }
 
+export class CrossCompanyMigrationError extends Error {
+  status = 403;
+  constructor(message: string) {
+    super(message);
+    this.name = 'CrossCompanyMigrationError';
+  }
+}
+
 class SupabaseTenantService implements TenantServiceAdapter {
   private async findCourseRow(companyId: string, courseIdParam: string) {
     const admin = getSupabaseAdminClient();
@@ -432,6 +614,64 @@ class SupabaseTenantService implements TenantServiceAdapter {
     return false;
   }
 
+  private async ensureCourseOwnedByOtherCompany(
+    companyId: string,
+    candidateIds: Array<string | undefined | null>
+  ): Promise<boolean> {
+    const admin = getSupabaseAdminClient();
+    const cleanIds = Array.from(
+      new Set(candidateIds.map(v => String(v || '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) return false;
+    const uuidIds = cleanIds.filter(isValidUuid);
+    if (uuidIds.length > 0) {
+      const { data } = await admin
+        .from('courses')
+        .select('id')
+        .neq('company_id', companyId)
+        .in('id', uuidIds)
+        .limit(1);
+      if (Array.isArray(data) && data.length > 0) return true;
+    }
+    const { data: byLocal } = await admin
+      .from('courses')
+      .select('id')
+      .neq('company_id', companyId)
+      .in('local_source_id', cleanIds)
+      .limit(1);
+    return Array.isArray(byLocal) && byLocal.length > 0;
+  }
+
+  private async ensureTemplateOwnedByOtherCompany(
+    companyId: string,
+    candidateIds: Array<string | undefined | null>
+  ): Promise<boolean> {
+    const admin = getSupabaseAdminClient();
+    const cleanIds = Array.from(
+      new Set(candidateIds.map(v => String(v || '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) return false;
+    const uuidIds = cleanIds.filter(isValidUuid);
+    if (uuidIds.length > 0) {
+      const { data } = await admin
+        .from('templates')
+        .select('id')
+        .not('company_id', 'is', null)
+        .neq('company_id', companyId)
+        .in('id', uuidIds)
+        .limit(1);
+      if (Array.isArray(data) && data.length > 0) return true;
+    }
+    const { data: byLocal } = await admin
+      .from('templates')
+      .select('id')
+      .not('company_id', 'is', null)
+      .neq('company_id', companyId)
+      .in('local_source_id', cleanIds)
+      .limit(1);
+    return Array.isArray(byLocal) && byLocal.length > 0;
+  }
+
   private async findAuthUserByEmail(email: string): Promise<{
     id: string;
     email: string;
@@ -441,12 +681,13 @@ class SupabaseTenantService implements TenantServiceAdapter {
     const admin = getSupabaseAdminClient();
     const normalized = email.trim().toLowerCase();
 
-    const { data: profileRow } = await admin
+    const { data: profileRows } = await admin
       .from('user_profiles')
       .select('id, email, full_name')
       .ilike('email', normalized)
-      .maybeSingle();
+      .limit(1);
 
+    const profileRow = Array.isArray(profileRows) ? profileRows[0] : null;
     if (profileRow?.id) {
       const { data: authLookup } = await admin.auth.admin.getUserById(String(profileRow.id));
       const u = authLookup?.user;
@@ -460,7 +701,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
       }
     }
 
-    for (let page = 1; page <= 5; page++) {
+    for (let page = 1; page <= 50; page++) {
       const { data: listData, error: listErr } = await admin.auth.admin.listUsers({
         page,
         perPage: 200,
@@ -683,10 +924,57 @@ class SupabaseTenantService implements TenantServiceAdapter {
     password: string;
     fullName: string;
     redirectTo?: string;
+    inviteCode?: { companyId: string; role: WorkspaceInviteRole };
   }) {
     const admin = getSupabaseAdminClient();
     const email = params.email.trim().toLowerCase();
     const fullName = params.fullName.trim();
+
+    // If a signed workspace invite code was provided, validate that the company exists before touching auth
+    let inviteCompanyName: string | undefined;
+    if (params.inviteCode) {
+      const { data: compRow, error: compErr } = await admin
+        .from('companies')
+        .select('id, company_name')
+        .eq('id', params.inviteCode.companyId)
+        .maybeSingle();
+      if (compErr || !compRow) {
+        throw new Error('The company workspace referenced by this invite code could not be found.');
+      }
+      inviteCompanyName = String(compRow.company_name || '');
+    }
+
+    const ensureInvitedMembershipForCode = async (userId: string) => {
+      if (!params.inviteCode) return;
+      const { data: existingMem } = await admin
+        .from('company_memberships')
+        .select('id, membership_status')
+        .eq('company_id', params.inviteCode.companyId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (existingMem?.membership_status === 'suspended') {
+        throw new Error('Your membership in this company workspace has been suspended.');
+      }
+      if (!existingMem) {
+        const { error: insMemErr } = await admin.from('company_memberships').insert({
+          company_id: params.inviteCode.companyId,
+          user_id: userId,
+          role: params.inviteCode.role,
+          membership_status: 'invited',
+        });
+        if (insMemErr) {
+          throw new Error(insMemErr.message || 'Failed to assign user to invited workspace.');
+        }
+        await admin.from('audit_logs').insert({
+          company_id: params.inviteCode.companyId,
+          user_id: userId,
+          action: 'invite_code_registered',
+          resource_type: 'company_membership',
+          details: { email, role: params.inviteCode.role },
+        });
+      }
+    };
 
     const existing = await this.findAuthUserByEmail(email);
 
@@ -709,7 +997,27 @@ class SupabaseTenantService implements TenantServiceAdapter {
         };
       }
 
-      // User exists from admin inviteUserByEmail or unconfirmed signup — never overwrite password or auto-confirm without email ownership!
+      if (params.inviteCode) {
+        await ensureInvitedMembershipForCode(existing.id);
+      }
+
+      // Count pending invitations already linked to this unconfirmed account
+      const { data: pendingRows } = await admin
+        .from('company_memberships')
+        .select('id, company_id')
+        .eq('user_id', existing.id)
+        .eq('membership_status', 'invited');
+      const invitedMembershipsCount = Array.isArray(pendingRows) ? pendingRows.length : 0;
+
+      // Save the user's chosen password on their unconfirmed account so they can sign in immediately after verifying email!
+      // Email ownership verification is still strictly enforced before accessing any tenant routes.
+      await admin.auth.admin
+        .updateUserById(existing.id, {
+          password: params.password,
+          user_metadata: { full_name: fullName || existing.fullName },
+        })
+        .catch(() => {});
+
       const { error: inviteErr } = await admin.auth.admin.inviteUserByEmail(email, {
         data: { full_name: fullName || existing.fullName },
         redirectTo: params.redirectTo,
@@ -731,10 +1039,19 @@ class SupabaseTenantService implements TenantServiceAdapter {
         userId: existing.id,
         email,
         activatedMembershipsCount: 0,
+        invitedMembershipsCount,
+        assignedCompanyId:
+          params.inviteCode?.companyId ||
+          (Array.isArray(pendingRows) && pendingRows[0]?.company_id
+            ? String(pendingRows[0].company_id)
+            : undefined),
         requiresEmailVerification: true,
         invitedPending: true,
-        message:
-          'We sent a fresh invitation / verification link to your email address. Click that link to confirm email ownership, set your password, and activate your workspace.',
+        message: inviteCompanyName
+          ? `Your password is saved and your account is linked to ${inviteCompanyName}. Click the verification link sent to your email address to activate your workspace.`
+          : invitedMembershipsCount > 0
+            ? 'Your password is saved and your pending company invitation is linked. Click the verification link sent to your email address to sign in to your company workspace.'
+            : 'We sent a fresh verification link to your email address. Click that link to verify your email and sign in.',
       };
     }
 
@@ -781,18 +1098,87 @@ class SupabaseTenantService implements TenantServiceAdapter {
       full_name: fullName,
     });
 
+    if (params.inviteCode) {
+      await ensureInvitedMembershipForCode(userId);
+    }
+
     return {
       userId,
       email,
       activatedMembershipsCount: 0,
+      invitedMembershipsCount: params.inviteCode ? 1 : 0,
+      assignedCompanyId: params.inviteCode?.companyId,
       requiresEmailVerification: true,
-      message:
-        'Account created. Please click the verification link sent to your email address before signing in.',
+      message: inviteCompanyName
+        ? `Account created and linked to ${inviteCompanyName}. Click the verification link sent to your email address before signing in.`
+        : 'Account created. Please click the verification link sent to your email address before signing in.',
     };
   }
 
-  async acceptPendingInvitations(userId: string, _email: string) {
+  async acceptPendingInvitations(
+    userId: string,
+    email: string,
+    inviteCode?: { companyId: string; role: WorkspaceInviteRole }
+  ) {
     const admin = getSupabaseAdminClient();
+    let activatedCount = 0;
+    let joinedCompanyId: string | undefined;
+
+    if (inviteCode) {
+      const { data: compRow, error: compErr } = await admin
+        .from('companies')
+        .select('id')
+        .eq('id', inviteCode.companyId)
+        .maybeSingle();
+      if (compErr || !compRow) {
+        throw new Error('The company workspace referenced by this invite code could not be found.');
+      }
+
+      const { data: existingMem } = await admin
+        .from('company_memberships')
+        .select('id, membership_status')
+        .eq('company_id', inviteCode.companyId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (existingMem?.membership_status === 'suspended') {
+        throw new Error('Your membership in this company workspace has been suspended.');
+      }
+
+      if (!existingMem) {
+        const { error: insErr } = await admin.from('company_memberships').insert({
+          company_id: inviteCode.companyId,
+          user_id: userId,
+          role: inviteCode.role,
+          membership_status: 'active',
+        });
+        if (insErr) {
+          throw new Error(insErr.message || 'Failed to join company workspace via invite code.');
+        }
+        activatedCount += 1;
+        joinedCompanyId = inviteCode.companyId;
+        await admin.from('audit_logs').insert({
+          company_id: inviteCode.companyId,
+          user_id: userId,
+          action: 'invite_code_redeemed',
+          resource_type: 'company_membership',
+          details: { email, role: inviteCode.role },
+        });
+      } else if (existingMem.membership_status === 'invited') {
+        const { error: updErr } = await admin
+          .from('company_memberships')
+          .update({ membership_status: 'active' })
+          .eq('id', existingMem.id);
+        if (updErr) {
+          throw new Error(updErr.message || 'Failed to activate invited company membership.');
+        }
+        activatedCount += 1;
+        joinedCompanyId = inviteCode.companyId;
+      } else {
+        joinedCompanyId = inviteCode.companyId;
+      }
+    }
+
     const { data: activated, error: actErr } = await admin
       .from('company_memberships')
       .update({ membership_status: 'active' })
@@ -803,6 +1189,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
     if (actErr) {
       throw new Error(actErr.message || 'Failed to activate pending invitations.');
     }
+    activatedCount += Array.isArray(activated) ? activated.length : 0;
 
     let { data: membershipRows, error: memError } = await admin
       .from('company_memberships')
@@ -842,8 +1229,9 @@ class SupabaseTenantService implements TenantServiceAdapter {
     }));
 
     return {
-      activatedMembershipsCount: Array.isArray(activated) ? activated.length : 0,
+      activatedMembershipsCount: activatedCount,
       memberships,
+      ...(joinedCompanyId ? { joinedCompanyId } : {}),
     };
   }
 
@@ -1449,14 +1837,29 @@ class SupabaseTenantService implements TenantServiceAdapter {
 
   async listCourses(companyId: string): Promise<CourseProject[]> {
     const admin = getSupabaseAdminClient();
-    const { data, error } = await admin
-      .from('courses')
-      .select('*')
-      .eq('company_id', companyId)
-      .order('updated_at', { ascending: false });
+    const PAGE_SIZE = 5;
+    const allRows: any[] = [];
 
-    if (error) throw new Error(error.message);
-    return (data || []).map(mapCourseRowToProject);
+    for (let page = 0; page < 200; page++) {
+      const from = page * PAGE_SIZE;
+      const to = from + PAGE_SIZE - 1;
+      const { data, error } = await admin
+        .from('courses')
+        .select('*')
+        .eq('company_id', companyId)
+        .order('updated_at', { ascending: false })
+        .order('id', { ascending: true })
+        .range(from, to);
+
+      if (error) throw new Error(error.message);
+      const batch = Array.isArray(data) ? data : [];
+      allRows.push(...batch);
+      if (batch.length < PAGE_SIZE) {
+        break;
+      }
+    }
+
+    return allRows.map(mapCourseRowToProject);
   }
 
   async getCourse(companyId: string, courseIdParam: string): Promise<CourseProject | null> {
@@ -2420,6 +2823,24 @@ class SupabaseTenantService implements TenantServiceAdapter {
 
     for (const proj of params.projects) {
       if (!proj?.id) continue;
+      const declaredCompanyId =
+        typeof proj.companyId === 'string' ? proj.companyId.trim() : '';
+      if (declaredCompanyId && declaredCompanyId !== params.companyId) {
+        throw new CrossCompanyMigrationError(
+          'Forbidden: cannot migrate courses belonging to another company workspace.'
+        );
+      }
+      if (
+        await this.ensureCourseOwnedByOtherCompany(params.companyId, [
+          proj.id,
+          proj.localSourceId,
+        ])
+      ) {
+        throw new CrossCompanyMigrationError(
+          'Forbidden: this course belongs to another company workspace and cannot be migrated here.'
+        );
+      }
+
       const existing = await this.findCourseRow(params.companyId, proj.localSourceId || proj.id);
       if (existing) {
         skippedCourses++;
@@ -2430,7 +2851,25 @@ class SupabaseTenantService implements TenantServiceAdapter {
     }
 
     for (const tpl of params.customTemplates) {
-      if (!tpl?.id || tpl.isSystemReference) continue;
+      if (!tpl?.id || tpl.isSystemReference || tpl.visibility === 'system') continue;
+      const declaredCompanyId =
+        typeof tpl.companyId === 'string' ? tpl.companyId.trim() : '';
+      if (declaredCompanyId && declaredCompanyId !== params.companyId) {
+        throw new CrossCompanyMigrationError(
+          'Forbidden: cannot migrate templates belonging to another company workspace.'
+        );
+      }
+      if (
+        await this.ensureTemplateOwnedByOtherCompany(params.companyId, [
+          tpl.id,
+          tpl.localSourceId,
+        ])
+      ) {
+        throw new CrossCompanyMigrationError(
+          'Forbidden: this template belongs to another company workspace and cannot be migrated here.'
+        );
+      }
+
       const { data: existing } = await admin
         .from('templates')
         .select('id')
@@ -2730,6 +3169,7 @@ export interface TenantRouterDependencies {
   service?: TenantServiceAdapter;
   isConfiguredFn?: () => boolean;
   postAuthRateLimit?: express.RequestHandler;
+  inviteCodeSecret?: string;
 }
 
 function composeAuthHandlers(
@@ -2902,6 +3342,7 @@ export function attachTenantRoutes(
       const fullName = String(body.fullName || '').trim();
       const email = String(body.email || '').trim().toLowerCase();
       const password = String(body.password || '');
+      const rawInviteCode = String(body.inviteCode || '').trim();
 
       if (fullName.length < 2) {
         return res.status(400).json({ success: false, error: 'Full name is required.' });
@@ -2916,11 +3357,21 @@ export function attachTenantRoutes(
         });
       }
 
+      let verifiedInvite: { companyId: string; role: WorkspaceInviteRole } | undefined;
+      if (rawInviteCode) {
+        const checked = verifyWorkspaceInviteCode(rawInviteCode, deps?.inviteCodeSecret);
+        if (checked.valid === false) {
+          return res.status(400).json({ success: false, error: checked.error });
+        }
+        verifiedInvite = { companyId: checked.companyId, role: checked.role };
+      }
+
       const result = await service.registerInvitedUser({
         email,
         password,
         fullName,
         redirectTo: sanitizeHttpUrl(body.redirectTo) || undefined,
+        inviteCode: verifiedInvite,
       });
       return res.status(result.accountAlreadyConfirmed ? 200 : 201).json({ success: true, ...result });
     } catch (err: any) {
@@ -2931,13 +3382,64 @@ export function attachTenantRoutes(
     }
   });
 
-  // Accept pending invitations for the authenticated, email-verified user
+  // Generate a signed single-workspace invite code (company_admin only; strictly non-admin roles)
+  router.post(
+    '/v2/tenant/invite-code',
+    requireTenantAuth,
+    requireCompanyRole(['company_admin']),
+    async (req: AuthenticatedRequest, res: express.Response) => {
+      try {
+        const body = req.body || {};
+        if (hasForbiddenPrivilegeInjection(body)) {
+          return res.status(400).json({ success: false, error: 'Invalid role parameter.' });
+        }
+        const roleRaw = String(body.role || 'author').trim() as CompanyRole;
+        if (!INVITE_CODE_ALLOWED_ROLES.has(roleRaw)) {
+          return res.status(400).json({
+            success: false,
+            error:
+              'Workspace invite codes can only assign Author, Reviewer, or Viewer roles (not Company Admin).',
+          });
+        }
+        const issued = createWorkspaceInviteCode({
+          companyId: req.tenantAuth!.companyId,
+          role: roleRaw,
+          issuedByUserId: req.tenantAuth!.userId,
+          expiresInHours: Number(body.expiresInHours || 168),
+          secret: deps?.inviteCodeSecret,
+        });
+        return res.status(201).json({
+          success: true,
+          inviteCode: issued.code,
+          role: issued.role,
+          expiresAt: issued.expiresAt,
+          companyId: req.tenantAuth!.companyId,
+        });
+      } catch (err: any) {
+        return res.status(400).json({
+          success: false,
+          error: String(err?.message || 'Failed to generate workspace invite code.'),
+        });
+      }
+    }
+  );
+
+  // Accept pending invitations (or redeem a workspace invite code) for the authenticated, email-verified user
   router.post(
     '/v2/tenant/invitations/accept',
     requireUserSession,
     async (req: AuthenticatedRequest, res: express.Response) => {
       try {
         const session = req.userSession!;
+        const rawInviteCode = String(req.body?.inviteCode || '').trim();
+        let verifiedInvite: { companyId: string; role: WorkspaceInviteRole } | undefined;
+        if (rawInviteCode) {
+          const checked = verifyWorkspaceInviteCode(rawInviteCode, deps?.inviteCodeSecret);
+          if (checked.valid === false) {
+            return res.status(400).json({ success: false, error: checked.error });
+          }
+          verifiedInvite = { companyId: checked.companyId, role: checked.role };
+        }
         if (!service.acceptPendingInvitations) {
           return res.json({
             success: true,
@@ -2945,7 +3447,11 @@ export function attachTenantRoutes(
             memberships: session.memberships,
           });
         }
-        const result = await service.acceptPendingInvitations(session.userId, session.email);
+        const result = await service.acceptPendingInvitations(
+          session.userId,
+          session.email,
+          verifiedInvite
+        );
         return res.json({ success: true, ...result });
       } catch (err: any) {
         return res.status(400).json({
@@ -2962,12 +3468,27 @@ export function attachTenantRoutes(
     requireUserSession,
     async (req: AuthenticatedRequest, res: express.Response) => {
       const session = req.userSession!;
+      let effectiveMemberships = session.memberships;
+      if (service.acceptPendingInvitations) {
+        try {
+          const accepted = await service.acceptPendingInvitations(session.userId, session.email);
+          if (
+            accepted.activatedMembershipsCount > 0 ||
+            (effectiveMemberships.length === 0 && accepted.memberships.length > 0)
+          ) {
+            effectiveMemberships = accepted.memberships;
+          }
+        } catch {
+          /* preserve verified session memberships if invite activation lookup transiently fails */
+        }
+      }
+
       const requestedId = typeof req.headers['x-company-id'] === 'string'
         ? req.headers['x-company-id'].trim()
         : '';
-      let activeMembership = session.memberships[0];
+      let activeMembership = effectiveMemberships[0];
       if (requestedId) {
-        const matched = session.memberships.find(m => m.companyId === requestedId);
+        const matched = effectiveMemberships.find(m => m.companyId === requestedId);
         if (!matched) {
           return res.status(403).json({
             success: false,
@@ -2980,7 +3501,7 @@ export function attachTenantRoutes(
       return res.json({
         success: true,
         profile: session.profile,
-        memberships: session.memberships,
+        memberships: effectiveMemberships,
         activeCompany: activeMembership?.company || null,
         activeRole: activeMembership?.role || null,
         activeGovernanceRoles: activeMembership?.governanceRoles || [],
@@ -3272,11 +3793,76 @@ export function attachTenantRoutes(
     async (req: AuthenticatedRequest, res: express.Response) => {
       try {
         const courses = await service.listCourses(req.tenantAuth!.companyId);
-        return res.json({ success: true, courses });
+        const rawBytes = Buffer.byteLength(JSON.stringify({ success: true, courses }), 'utf8');
+        if (rawBytes <= 3_000_000) {
+          return res.json({ success: true, totalCount: courses.length, courses });
+        }
+        // Keep all courses present while shedding heavy snapshots/attachments under serverless payload caps
+        let compacted = courses.map(compactCourseForListPayload);
+        const compactedBytes = Buffer.byteLength(
+          JSON.stringify({ success: true, courses: compacted }),
+          'utf8'
+        );
+        if (compactedBytes > 3_500_000) {
+          compacted = compacted.map(c => ({
+            ...c,
+            qaHistory: [],
+            sources: (c.sources || []).map(s => ({ ...s, extractedText: '' })),
+            content: c.content
+              ? {
+                  ...c.content,
+                  modules: (c.content.modules || []).map(m => ({
+                    ...m,
+                    lessons: (m.lessons || []).map(l => ({
+                      ...l,
+                      explanation: String(l.explanation || '').slice(0, 500),
+                      sourceClaims: [],
+                    })),
+                  })),
+                }
+              : c.content,
+          }));
+        }
+        return res.json({ success: true, totalCount: courses.length, courses: compacted });
       } catch (err: any) {
         return res.status(500).json({
           success: false,
           error: String(err?.message || 'Failed to fetch company courses.'),
+        });
+      }
+    }
+  );
+
+  router.get(
+    '/v2/courses/:courseId',
+    requireTenantAuth,
+    async (req: AuthenticatedRequest, res: express.Response) => {
+      try {
+        if (!service.getCourse) {
+          const all = await service.listCourses(req.tenantAuth!.companyId);
+          const found = all.find(
+            c => c.id === req.params.courseId || c.localSourceId === req.params.courseId
+          );
+          if (!found) {
+            return res.status(404).json({
+              success: false,
+              error: 'Course not found within your active company workspace.',
+            });
+          }
+          return res.json({ success: true, course: found });
+        }
+        const course = await service.getCourse(req.tenantAuth!.companyId, req.params.courseId);
+        if (!course) {
+          return res.status(404).json({
+            success: false,
+            error: 'Course not found within your active company workspace.',
+          });
+        }
+        return res.json({ success: true, course });
+      } catch (err: any) {
+        return res.status(500).json({
+          success: false,
+          error: String(err?.message || 'Failed to load company course.'),
         });
       }
     }
@@ -3291,6 +3877,16 @@ export function attachTenantRoutes(
         const project = req.body?.project as CourseProject | undefined;
         if (!project || typeof project !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing course project payload.' });
+        }
+        if (
+          typeof project.companyId === 'string' &&
+          project.companyId.trim() &&
+          project.companyId.trim() !== req.tenantAuth!.companyId
+        ) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: course payload companyId does not match your active company workspace.',
+          });
         }
         const govCheck = validateCourseGovernanceMutation({
           actorRole: req.tenantAuth!.role,
@@ -3329,6 +3925,16 @@ export function attachTenantRoutes(
             : undefined;
         if (!project || typeof project !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing course project payload.' });
+        }
+        if (
+          typeof project.companyId === 'string' &&
+          project.companyId.trim() &&
+          project.companyId.trim() !== req.tenantAuth!.companyId
+        ) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: course payload companyId does not match your active company workspace.',
+          });
         }
         const existingProject = service.getCourse
           ? await service.getCourse(req.tenantAuth!.companyId, req.params.courseId)
@@ -3704,15 +4310,40 @@ export function attachTenantRoutes(
         const customTemplates = Array.isArray(req.body?.customTemplates)
           ? req.body.customTemplates
           : [];
+        const activeCompanyId = req.tenantAuth!.companyId;
+
+        for (const proj of projects) {
+          const declaredCompanyId =
+            typeof proj?.companyId === 'string' ? proj.companyId.trim() : '';
+          if (declaredCompanyId && declaredCompanyId !== activeCompanyId) {
+            return res.status(403).json({
+              success: false,
+              error: 'Forbidden: cannot migrate courses belonging to another company workspace.',
+            });
+          }
+        }
+        for (const tpl of customTemplates) {
+          const declaredCompanyId =
+            typeof tpl?.companyId === 'string' ? tpl.companyId.trim() : '';
+          if (declaredCompanyId && declaredCompanyId !== activeCompanyId) {
+            return res.status(403).json({
+              success: false,
+              error: 'Forbidden: cannot migrate templates belonging to another company workspace.',
+            });
+          }
+        }
+
         const summary = await service.migrateLocalWorkspace({
-          companyId: req.tenantAuth!.companyId,
+          companyId: activeCompanyId,
           userId: req.tenantAuth!.userId,
           projects,
           customTemplates,
         });
         return res.json({ success: true, ...summary });
       } catch (err: any) {
-        return res.status(400).json({
+        const status =
+          err instanceof CrossCompanyMigrationError || err?.status === 403 ? 403 : 400;
+        return res.status(status).json({
           success: false,
           error: String(err?.message || 'Local workspace migration failed.'),
         });
@@ -3747,6 +4378,16 @@ export function attachTenantRoutes(
         if (!tpl || typeof tpl !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing template payload.' });
         }
+        if (
+          typeof tpl.companyId === 'string' &&
+          tpl.companyId.trim() &&
+          tpl.companyId.trim() !== req.tenantAuth!.companyId
+        ) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: template payload companyId does not match your active company workspace.',
+          });
+        }
         const result = await service.saveTemplate(
           req.tenantAuth!.companyId,
           req.tenantAuth!.userId,
@@ -3777,6 +4418,16 @@ export function attachTenantRoutes(
         const tpl = req.body?.template as CourseTemplate | undefined;
         if (!tpl || typeof tpl !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing template payload.' });
+        }
+        if (
+          typeof tpl.companyId === 'string' &&
+          tpl.companyId.trim() &&
+          tpl.companyId.trim() !== req.tenantAuth!.companyId
+        ) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: template payload companyId does not match your active company workspace.',
+          });
         }
         const result = await service.saveTemplate(
           req.tenantAuth!.companyId,

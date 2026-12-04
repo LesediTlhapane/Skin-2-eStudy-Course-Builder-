@@ -13,7 +13,10 @@ import type {
   TenantAuthVerifier,
   VerifiedUserSession,
 } from '../../src/server/authMiddleware.js';
-import type { TenantServiceAdapter } from '../../src/server/tenantRoutes.js';
+import {
+  CrossCompanyMigrationError,
+  type TenantServiceAdapter,
+} from '../../src/server/tenantRoutes.js';
 import {
   canApproveGovernanceRole,
   getRolePermissions,
@@ -849,15 +852,32 @@ export function createInMemoryTenantEnv() {
 
     async registerInvitedUser(params) {
       const email = params.email.trim().toLowerCase();
-      const user = findUserByEmail(email);
+      let user = findUserByEmail(email);
       let accountAlreadyConfirmed = false;
+      const inviteCompany = params.inviteCode ? companies.get(params.inviteCode.companyId) : undefined;
+      if (params.inviteCode && !inviteCompany) {
+        throw new Error('The company workspace referenced by this invite code could not be found.');
+      }
+
       if (!user) {
-        const hasInvite = memberships.some(
-          m => usersById.get(m.userId)?.email === email && m.membershipStatus === 'invited'
-        );
+        const hasInvite =
+          Boolean(params.inviteCode) ||
+          memberships.some(
+            m => usersById.get(m.userId)?.email === email && m.membershipStatus === 'invited'
+          );
         if (!hasInvite) {
           throw new Error('No invitation found for this email address.');
         }
+        const newUserId = `user-${crypto.randomUUID()}`;
+        user = {
+          userId: newUserId,
+          email,
+          fullName: params.fullName,
+          passwordHash: params.password,
+          emailVerified: false,
+        };
+        usersById.set(newUserId, user);
+        tokens.set(`token-${email}`, newUserId);
       } else {
         if (user.emailVerified) {
           accountAlreadyConfirmed = true;
@@ -868,28 +888,89 @@ export function createInMemoryTenantEnv() {
         }
       }
 
+      if (params.inviteCode && !accountAlreadyConfirmed) {
+        const existingMem = memberships.find(
+          m => m.companyId === params.inviteCode!.companyId && m.userId === user!.userId
+        );
+        if (!existingMem) {
+          memberships.push({
+            id: `mem-${crypto.randomUUID()}`,
+            companyId: params.inviteCode.companyId,
+            userId: user.userId,
+            role: params.inviteCode.role,
+            governanceRoles: [],
+            membershipStatus: 'invited',
+            createdAt: new Date().toISOString(),
+            company: inviteCompany,
+            profile: { id: user.userId, email: user.email, fullName: user.fullName },
+          });
+        }
+      }
+
       let activated = 0;
-      if (user) {
+      let invitedCount = 0;
+      if (user && !accountAlreadyConfirmed) {
         for (const m of memberships) {
           if (m.userId === user.userId && m.membershipStatus === 'invited') {
-            m.membershipStatus = 'active';
-            activated += 1;
+            if (user.emailVerified) {
+              m.membershipStatus = 'active';
+              activated += 1;
+            } else {
+              invitedCount += 1;
+            }
           }
         }
       }
 
       return {
-        userId: user!.userId,
+        userId: user.userId,
         email,
         activatedMembershipsCount: activated,
-        requiresEmailVerification: !user!.emailVerified,
+        invitedMembershipsCount: invitedCount,
+        assignedCompanyId: params.inviteCode?.companyId,
+        requiresEmailVerification: !user.emailVerified,
         accountAlreadyConfirmed,
-        invitedPending: activated === 0 && !user!.emailVerified,
+        invitedPending: activated === 0 && !user.emailVerified,
       };
     },
 
-    async acceptPendingInvitations(userId) {
+    async acceptPendingInvitations(userId, _email, inviteCode) {
       let activated = 0;
+      let joinedCompanyId: string | undefined;
+      if (inviteCode) {
+        const comp = companies.get(inviteCode.companyId);
+        if (!comp) {
+          throw new Error('The company workspace referenced by this invite code could not be found.');
+        }
+        const existingMem = memberships.find(
+          m => m.companyId === inviteCode.companyId && m.userId === userId
+        );
+        if (existingMem?.membershipStatus === 'suspended') {
+          throw new Error('Your membership in this company workspace has been suspended.');
+        }
+        if (!existingMem) {
+          const usr = usersById.get(userId);
+          memberships.push({
+            id: `mem-${crypto.randomUUID()}`,
+            companyId: inviteCode.companyId,
+            userId,
+            role: inviteCode.role,
+            governanceRoles: [],
+            membershipStatus: 'active',
+            createdAt: new Date().toISOString(),
+            company: comp,
+            profile: usr
+              ? { id: usr.userId, email: usr.email, fullName: usr.fullName }
+              : undefined,
+          });
+          activated += 1;
+        } else if (existingMem.membershipStatus === 'invited') {
+          existingMem.membershipStatus = 'active';
+          activated += 1;
+        }
+        joinedCompanyId = inviteCode.companyId;
+      }
+
       for (const m of memberships) {
         if (m.userId === userId && m.membershipStatus === 'invited') {
           m.membershipStatus = 'active';
@@ -898,6 +979,7 @@ export function createInMemoryTenantEnv() {
       }
       return {
         activatedMembershipsCount: activated,
+        joinedCompanyId,
         memberships: memberships
           .filter(m => m.userId === userId && m.membershipStatus === 'active')
           .map(m => ({ ...m, company: companies.get(m.companyId) })),
@@ -1343,11 +1425,95 @@ export function createInMemoryTenantEnv() {
     },
 
     async migrateLocalWorkspace(params) {
+      let migratedCourses = 0;
+      let skippedCourses = 0;
+      let migratedTemplates = 0;
+      let skippedTemplates = 0;
+
+      const targetCourses = coursesByCompany.get(params.companyId) || new Map<string, CourseProject>();
+      coursesByCompany.set(params.companyId, targetCourses);
+      const targetTemplates =
+        templatesByCompany.get(params.companyId) || new Map<string, CourseTemplate>();
+      templatesByCompany.set(params.companyId, targetTemplates);
+
+      for (const proj of params.projects) {
+        if (!proj?.id) continue;
+        const declaredCompanyId =
+          typeof proj.companyId === 'string' ? proj.companyId.trim() : '';
+        if (declaredCompanyId && declaredCompanyId !== params.companyId) {
+          throw new CrossCompanyMigrationError(
+            'Forbidden: cannot migrate courses belonging to another company workspace.'
+          );
+        }
+        const candidateIds = new Set(
+          [proj.id, proj.localSourceId].filter((v): v is string => Boolean(v && v.trim()))
+        );
+        for (const [otherCid, otherStore] of coursesByCompany.entries()) {
+          if (otherCid === params.companyId) continue;
+          for (const otherProj of otherStore.values()) {
+            if (
+              candidateIds.has(otherProj.id) ||
+              (otherProj.localSourceId && candidateIds.has(otherProj.localSourceId))
+            ) {
+              throw new CrossCompanyMigrationError(
+                'Forbidden: this course belongs to another company workspace and cannot be migrated here.'
+              );
+            }
+          }
+        }
+        const lookupKey = proj.localSourceId || proj.id;
+        if (targetCourses.has(proj.id) || targetCourses.has(lookupKey)) {
+          skippedCourses++;
+          continue;
+        }
+        targetCourses.set(proj.id, { ...proj, companyId: params.companyId });
+        migratedCourses++;
+      }
+
+      for (const tpl of params.customTemplates) {
+        if (!tpl?.id || tpl.isSystemReference || tpl.visibility === 'system') continue;
+        const declaredCompanyId =
+          typeof tpl.companyId === 'string' ? tpl.companyId.trim() : '';
+        if (declaredCompanyId && declaredCompanyId !== params.companyId) {
+          throw new CrossCompanyMigrationError(
+            'Forbidden: cannot migrate templates belonging to another company workspace.'
+          );
+        }
+        const candidateIds = new Set(
+          [tpl.id, tpl.localSourceId].filter((v): v is string => Boolean(v && v.trim()))
+        );
+        for (const [otherCid, otherStore] of templatesByCompany.entries()) {
+          if (otherCid === params.companyId) continue;
+          for (const otherTpl of otherStore.values()) {
+            if (
+              candidateIds.has(otherTpl.id) ||
+              (otherTpl.localSourceId && candidateIds.has(otherTpl.localSourceId))
+            ) {
+              throw new CrossCompanyMigrationError(
+                'Forbidden: this template belongs to another company workspace and cannot be migrated here.'
+              );
+            }
+          }
+        }
+        const lookupKey = tpl.localSourceId || tpl.id;
+        if (targetTemplates.has(tpl.id) || targetTemplates.has(lookupKey)) {
+          skippedTemplates++;
+          continue;
+        }
+        targetTemplates.set(tpl.id, {
+          ...tpl,
+          companyId: params.companyId,
+          visibility: 'company',
+          isSystemReference: false,
+        });
+        migratedTemplates++;
+      }
+
       return {
-        migratedCourses: params.projects.length,
-        skippedCourses: 0,
-        migratedTemplates: params.customTemplates.length,
-        skippedTemplates: 0,
+        migratedCourses,
+        skippedCourses,
+        migratedTemplates,
+        skippedTemplates,
       };
     },
 

@@ -14,10 +14,15 @@ import {
   parseApiJson,
   utf8ByteLength,
 } from '../utils/apiClient';
+import { filterEligibleLocalMigrationData } from '../utils/localMigration';
+import { stampLocalBackupCompanyOwnership } from '../hooks/useV2Store';
 
 interface LocalMigrationModalProps {
   isOpen: boolean;
+  activeCompanyId: string;
   companyName: string;
+  cloudProjects: CourseProject[];
+  cloudTemplates: CourseTemplate[];
   readLocalBackup: () => Promise<{ projects: CourseProject[]; customTemplates: CourseTemplate[] }>;
   onClose: () => void;
   onMigrationComplete: () => Promise<void>;
@@ -25,7 +30,10 @@ interface LocalMigrationModalProps {
 
 export const LocalMigrationModal: React.FC<LocalMigrationModalProps> = ({
   isOpen,
+  activeCompanyId,
   companyName,
+  cloudProjects,
+  cloudTemplates,
   readLocalBackup,
   onClose,
   onMigrationComplete,
@@ -52,14 +60,21 @@ export const LocalMigrationModal: React.FC<LocalMigrationModalProps> = ({
     setProgressLabel(null);
     readLocalBackup()
       .then(data => {
-        setLocalProjects(data.projects || []);
-        setLocalTemplates(data.customTemplates || []);
+        const eligible = filterEligibleLocalMigrationData({
+          localProjects: data.projects || [],
+          localTemplates: data.customTemplates || [],
+          cloudProjects,
+          cloudTemplates,
+          targetCompanyId: activeCompanyId,
+        });
+        setLocalProjects(eligible.projects);
+        setLocalTemplates(eligible.customTemplates);
       })
       .catch(() => {
         setErrorMsg('Could not read local browser IndexedDB/localStorage data.');
       })
       .finally(() => setLoadingLocal(false));
-  }, [isOpen, readLocalBackup]);
+  }, [isOpen, activeCompanyId, cloudProjects, cloudTemplates, readLocalBackup]);
 
   if (!isOpen) return null;
 
@@ -73,18 +88,21 @@ export const LocalMigrationModal: React.FC<LocalMigrationModalProps> = ({
     let migratedTemplates = 0;
     let skippedTemplates = 0;
     let trimmedCourses = 0;
+    const processedProjectIds: string[] = [];
+    const processedTemplateIds: string[] = [];
 
     try {
       // 1. Migrate custom templates first (individually to stay well under request size limits)
       for (let i = 0; i < localTemplates.length; i++) {
+        const tpl = localTemplates[i];
         setProgressLabel(`Migrating custom template ${i + 1} of ${localTemplates.length}...`);
         const templatePayload = JSON.stringify({
           projects: [],
-          customTemplates: [localTemplates[i]],
+          customTemplates: [tpl],
         });
         if (utf8ByteLength(templatePayload) > 3_800_000) {
           throw new Error(
-            `Custom template "${localTemplates[i]?.name || i + 1}" exceeds the 4.5 MB Vercel request limit even on its own.`
+            `Custom template "${tpl?.name || i + 1}" exceeds the 4.5 MB Vercel request limit even on its own.`
           );
         }
         const res = await apiFetch('/api/v2/courses/migrate-local', {
@@ -98,6 +116,8 @@ export const LocalMigrationModal: React.FC<LocalMigrationModalProps> = ({
         }
         migratedTemplates += Number(data.migratedTemplates || 0);
         skippedTemplates += Number(data.skippedTemplates || 0);
+        if (tpl.id) processedTemplateIds.push(tpl.id);
+        if (tpl.localSourceId) processedTemplateIds.push(tpl.localSourceId);
       }
 
       // 2. Migrate each course individually and compact oversized version snapshots/attachments
@@ -130,6 +150,16 @@ export const LocalMigrationModal: React.FC<LocalMigrationModalProps> = ({
         }
         migratedCourses += Number(data.migratedCourses || 0);
         skippedCourses += Number(data.skippedCourses || 0);
+        if (proj.id) processedProjectIds.push(proj.id);
+        if (proj.localSourceId) processedProjectIds.push(proj.localSourceId);
+      }
+
+      if (processedProjectIds.length > 0 || processedTemplateIds.length > 0) {
+        await stampLocalBackupCompanyOwnership(
+          activeCompanyId,
+          processedProjectIds,
+          processedTemplateIds
+        );
       }
 
       setProgressLabel(null);
@@ -142,6 +172,13 @@ export const LocalMigrationModal: React.FC<LocalMigrationModalProps> = ({
       });
       await onMigrationComplete();
     } catch (err: any) {
+      if (processedProjectIds.length > 0 || processedTemplateIds.length > 0) {
+        await stampLocalBackupCompanyOwnership(
+          activeCompanyId,
+          processedProjectIds,
+          processedTemplateIds
+        ).catch(() => {});
+      }
       setProgressLabel(null);
       setErrorMsg(err?.message || 'Migration failed.');
       if (migratedCourses > 0 || migratedTemplates > 0) {

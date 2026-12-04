@@ -273,11 +273,31 @@ export const AuthScreens: React.FC = () => {
   const [userEmail, setUserEmail] = useState('');
   const [userPassword, setUserPassword] = useState('');
   const [userConfirmPassword, setUserConfirmPassword] = useState('');
+  const [userInviteCode, setUserInviteCode] = useState('');
+  const [pendingInviteCode, setPendingInviteCode] = useState('');
 
   // Forgot & Reset Password fields
   const [forgotEmail, setForgotEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const inviteParam = params.get('invite')?.trim();
+      if (inviteParam) {
+        setUserInviteCode(inviteParam);
+        setPendingInviteCode(inviteParam);
+        if (!session) {
+          setTab('register_user');
+          setShowAuthPortal(true);
+        }
+      }
+    } catch {
+      /* ignore URL parsing failure */
+    }
+  }, [session]);
 
   const handleIntensityChange = (next: number) => {
     setMotionIntensity(next);
@@ -451,6 +471,7 @@ export const AuthScreens: React.FC = () => {
           email: userEmail.trim().toLowerCase(),
           password: userPassword,
           redirectTo,
+          ...(userInviteCode.trim() ? { inviteCode: userInviteCode.trim() } : {}),
         }),
       });
       const data = await parseApiJson<any>(res);
@@ -721,39 +742,50 @@ export const AuthScreens: React.FC = () => {
             )}
 
             {session.user?.email_confirmed_at ? (
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-slate-700">
-                <div className="space-y-0.5 max-w-md">
-                  <div className="font-bold text-[#052B66]">Joining an Existing Company?</div>
-                  <p className="text-[11px] text-slate-600 leading-relaxed">
-                    Ask your Company Administrator to add{' '}
-                    <strong>{profile?.email || session.user.email}</strong> in{' '}
-                    <strong>Team &amp; Roles</strong>, then click below to enter directly without
-                    creating a new company.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    setErrorMsg(null);
-                    try {
-                      const count = await acceptPendingInvitations();
-                      if (count === 0) {
-                        setErrorMsg(
-                          'No pending invitation found for this email yet. Ask your Company Administrator to invite this exact email in Team & Roles.'
-                        );
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs text-slate-700">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5 max-w-md">
+                    <div className="font-bold text-[#052B66]">Joining an Existing Company?</div>
+                    <p className="text-[11px] text-slate-600 leading-relaxed">
+                      Ask your Company Administrator to add{' '}
+                      <strong>{profile?.email || session.user.email}</strong> in{' '}
+                      <strong>Team &amp; Roles</strong>, or paste a signed Workspace Invite Code below.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setErrorMsg(null);
+                      try {
+                        const count = await acceptPendingInvitations(undefined, pendingInviteCode.trim() || undefined);
+                        if (count === 0) {
+                          setErrorMsg(
+                            'No pending invitation found for this email yet. Ask your Company Administrator to invite this exact email or send a Workspace Invite Code.'
+                          );
+                        }
+                      } catch (err: any) {
+                        setErrorMsg(err?.message || 'Could not accept invitation.');
+                      } finally {
+                        setBusy(false);
                       }
-                    } catch (err: any) {
-                      setErrorMsg(err?.message || 'Could not check pending invitations.');
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="px-3.5 py-2 rounded-lg bg-[#052B66] text-white font-semibold hover:bg-[#042150] cursor-pointer shrink-0"
-                >
-                  Check &amp; Accept Invitation
-                </button>
+                    }}
+                    className="px-3.5 py-2 rounded-lg bg-[#052B66] text-white font-semibold hover:bg-[#042150] cursor-pointer shrink-0"
+                  >
+                    {pendingInviteCode.trim() ? 'Join with Invite Code' : 'Check & Accept Invitation'}
+                  </button>
+                </div>
+                <label className="block space-y-1 text-[11px] font-semibold text-slate-700">
+                  <span>Workspace Invite Code (Optional)</span>
+                  <input
+                    type="text"
+                    value={pendingInviteCode}
+                    onChange={e => setPendingInviteCode(e.target.value)}
+                    placeholder="Paste code starting with EST1..."
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-[#052B66]"
+                  />
+                </label>
               </div>
             ) : (
               <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-1">
@@ -1263,9 +1295,8 @@ export const AuthScreens: React.FC = () => {
           {tab === 'register_user' && (
             <form onSubmit={handleRegisterUser} className="space-y-4">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Joining an existing company? Ask your Company Administrator to add your email in{' '}
-                <strong>Team &amp; Roles</strong> first, then register with that exact email here to
-                unlock access automatically without needing to create a new company.
+                Joining an existing company? Enter either the email invited by your Company Administrator in{' '}
+                <strong>Team &amp; Roles</strong> or a signed <strong>Workspace Invite Code</strong> to be assigned directly to that company upon email verification.
               </p>
               <label className="block space-y-1.5 text-xs font-semibold text-slate-700">
                 <span>Full Name</span>
@@ -1278,13 +1309,23 @@ export const AuthScreens: React.FC = () => {
                 />
               </label>
               <label className="block space-y-1.5 text-xs font-semibold text-slate-700">
-                <span>Invited Email Address</span>
+                <span>Work Email Address</span>
                 <input
                   type="email"
                   required
                   value={userEmail}
                   onChange={e => setUserEmail(e.target.value)}
                   className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-[#052B66] focus:ring-2 focus:ring-[#45CC42]/25 transition-all"
+                />
+              </label>
+              <label className="block space-y-1.5 text-xs font-semibold text-slate-700">
+                <span>Workspace Invite Code (Optional if already invited by email)</span>
+                <input
+                  type="text"
+                  value={userInviteCode}
+                  onChange={e => setUserInviteCode(e.target.value)}
+                  placeholder="EST1..."
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-[#052B66] focus:ring-2 focus:ring-[#45CC42]/25 transition-all"
                 />
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -23,6 +23,10 @@ import {
   type CloudRecoveryDraft,
 } from '../utils/cloudRecovery';
 import { generateUniqueId } from '../utils/id';
+import {
+  filterEligibleLocalMigrationData,
+  recordLocalMigrationOwnership,
+} from '../utils/localMigration';
 
 const FALLBACK_PROJECTS_KEY = 'estudy_v2_projects_fallback';
 const FALLBACK_TEMPLATES_KEY = 'estudy_v2_templates_fallback';
@@ -110,6 +114,95 @@ export async function readLocalBackupSnapshot(): Promise<{
       };
     } catch {
       return { projects: [], customTemplates: [] };
+    }
+  }
+}
+
+export async function stampLocalBackupCompanyOwnership(
+  companyId: string,
+  projectIds: string[],
+  templateIds: string[]
+): Promise<void> {
+  const cleanCompanyId = String(companyId || '').trim();
+  if (!cleanCompanyId) return;
+  recordLocalMigrationOwnership(cleanCompanyId, projectIds, templateIds);
+
+  const projSet = new Set(projectIds.map(id => String(id || '').trim()).filter(Boolean));
+  const tplSet = new Set(templateIds.map(id => String(id || '').trim()).filter(Boolean));
+  if (projSet.size === 0 && tplSet.size === 0) return;
+
+  try {
+    const [loadedProjects, loadedTemplates] = await Promise.all([
+      idbGetAll<CourseProject>(STORE_PROJECTS),
+      idbGetAll<CourseTemplate>(STORE_TEMPLATES),
+    ]);
+
+    let projectsChanged = false;
+    const nextProjects = (loadedProjects || []).map(p => {
+      const matches = projSet.has(p.id) || (p.localSourceId ? projSet.has(p.localSourceId) : false);
+      if (matches && !p.companyId) {
+        projectsChanged = true;
+        return { ...p, companyId: cleanCompanyId };
+      }
+      return p;
+    });
+
+    let templatesChanged = false;
+    const nextTemplates = (loadedTemplates || []).map(t => {
+      const matches = tplSet.has(t.id) || (t.localSourceId ? tplSet.has(t.localSourceId) : false);
+      if (matches && !t.companyId && !t.isSystemReference && t.visibility !== 'system') {
+        templatesChanged = true;
+        return { ...t, companyId: cleanCompanyId };
+      }
+      return t;
+    });
+
+    await Promise.all([
+      projectsChanged ? idbPutAll(STORE_PROJECTS, nextProjects) : Promise.resolve(),
+      templatesChanged ? idbPutAll(STORE_TEMPLATES, nextTemplates) : Promise.resolve(),
+    ]);
+  } catch {
+    try {
+      const pRaw = localStorage.getItem(FALLBACK_PROJECTS_KEY);
+      if (pRaw && projSet.size > 0) {
+        const parsed = JSON.parse(pRaw);
+        if (Array.isArray(parsed)) {
+          let changed = false;
+          const updated = parsed.map((p: CourseProject) => {
+            const matches =
+              projSet.has(p.id) || (p.localSourceId ? projSet.has(p.localSourceId) : false);
+            if (matches && !p.companyId) {
+              changed = true;
+              return { ...p, companyId: cleanCompanyId };
+            }
+            return p;
+          });
+          if (changed) {
+            localStorage.setItem(FALLBACK_PROJECTS_KEY, JSON.stringify(updated));
+          }
+        }
+      }
+      const tRaw = localStorage.getItem(FALLBACK_TEMPLATES_KEY);
+      if (tRaw && tplSet.size > 0) {
+        const parsed = JSON.parse(tRaw);
+        if (Array.isArray(parsed)) {
+          let changed = false;
+          const updated = parsed.map((t: CourseTemplate) => {
+            const matches =
+              tplSet.has(t.id) || (t.localSourceId ? tplSet.has(t.localSourceId) : false);
+            if (matches && !t.companyId && !t.isSystemReference && t.visibility !== 'system') {
+              changed = true;
+              return { ...t, companyId: cleanCompanyId };
+            }
+            return t;
+          });
+          if (changed) {
+            localStorage.setItem(FALLBACK_TEMPLATES_KEY, JSON.stringify(updated));
+          }
+        }
+      }
+    } catch {
+      /* ignore localStorage fallback errors */
     }
   }
 }
@@ -296,12 +389,45 @@ export interface UseV2StoreOptions {
   companyId?: string | null;
   accessToken?: string | null;
   isCloudMode?: boolean;
+  isCloudAuthEnabled?: boolean;
 }
 
 export function useV2Store(options?: UseV2StoreOptions) {
   const companyId = options?.companyId || null;
   const accessToken = options?.accessToken || null;
   const isCloudMode = Boolean(options?.isCloudMode && companyId && accessToken);
+  const isCloudAuthEnabled = Boolean(options?.isCloudAuthEnabled || isCloudMode);
+
+  const companyIdRef = useRef<string | null>(companyId);
+  const accessTokenRef = useRef<string | null>(accessToken);
+  const isCloudModeRef = useRef<boolean>(isCloudMode);
+  const isCloudAuthEnabledRef = useRef<boolean>(isCloudAuthEnabled);
+  companyIdRef.current = companyId;
+  accessTokenRef.current = accessToken;
+  isCloudModeRef.current = isCloudMode;
+  isCloudAuthEnabledRef.current = isCloudAuthEnabled;
+
+  const tenantApiFetch = useCallback(
+    (
+      input: RequestInfo | URL,
+      init: RequestInit = {},
+      overrideTenant?: { companyId?: string | null; accessToken?: string | null }
+    ): Promise<Response> => {
+      const headers = new Headers(init.headers || {});
+      const tok =
+        overrideTenant && overrideTenant.accessToken !== undefined
+          ? overrideTenant.accessToken
+          : accessTokenRef.current;
+      const cid =
+        overrideTenant && overrideTenant.companyId !== undefined
+          ? overrideTenant.companyId
+          : companyIdRef.current;
+      if (tok) headers.set('Authorization', `Bearer ${tok}`);
+      if (cid) headers.set('X-Company-Id', cid);
+      return apiFetch(input, { ...init, headers });
+    },
+    []
+  );
 
   const [projects, setProjects] = useState<CourseProject[]>([]);
   const [customTemplates, setCustomTemplates] = useState<CourseTemplate[]>([]);
@@ -369,6 +495,8 @@ export function useV2Store(options?: UseV2StoreOptions) {
   const editRevisionRef = useRef<Map<string, number>>(new Map());
   const lastSyncedUpdatedAtRef = useRef<Map<string, string>>(new Map());
   const lastCloudCompanyIdRef = useRef<string | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const hydratingCourseIdsRef = useRef<Set<string>>(new Set());
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const authBlockedRef = useRef<boolean>(false);
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -470,6 +598,20 @@ export function useV2Store(options?: UseV2StoreOptions) {
 
   const reloadCloudWorkspace = useCallback(async () => {
     if (!isCloudMode || !companyId || !accessToken) return;
+    const seq = ++loadSeqRef.current;
+    const targetCompanyId = companyId;
+    const targetToken = accessToken;
+    const previousCompanyId = lastCloudCompanyIdRef.current;
+    const switchedCompany = Boolean(previousCompanyId && previousCompanyId !== targetCompanyId);
+
+    if (previousCompanyId && switchedCompany && dirtyProjectIdsRef.current.size > 0) {
+      backupDirtyProjects(
+        previousCompanyId,
+        'Switched workspace before cloud sync completed.'
+      );
+    }
+
+    lastCloudCompanyIdRef.current = targetCompanyId;
     setIsLoaded(false);
     setSaveError(null);
     authBlockedRef.current = false;
@@ -477,41 +619,91 @@ export function useV2Store(options?: UseV2StoreOptions) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-    dirtyProjectIdsRef.current.clear();
-    unsavedNewCourseIdsRef.current.clear();
-    editRevisionRef.current.clear();
-    lastSyncedUpdatedAtRef.current.clear();
+
+    if (switchedCompany || !previousCompanyId) {
+      commitProjects([]);
+      setCustomTemplates([]);
+      setActiveProjectId(null);
+      setRouteState('dashboard');
+      setPendingRecoveryDrafts([]);
+      setRecoveryNotice(null);
+      hydratingCourseIdsRef.current.clear();
+    }
+
+    // Never wipe tracking for courses that have an in-flight POST/create for the SAME company
+    for (const id of Array.from(dirtyProjectIdsRef.current)) {
+      if (switchedCompany || !pendingCreationPromisesRef.current.has(id)) {
+        dirtyProjectIdsRef.current.delete(id);
+      }
+    }
+    for (const id of Array.from(unsavedNewCourseIdsRef.current)) {
+      if (switchedCompany || !pendingCreationPromisesRef.current.has(id)) {
+        unsavedNewCourseIdsRef.current.delete(id);
+      }
+    }
+    if (switchedCompany) {
+      editRevisionRef.current.clear();
+      lastSyncedUpdatedAtRef.current.clear();
+    }
 
     try {
+      const tenantOverride = { companyId: targetCompanyId, accessToken: targetToken };
       const [coursesRes, templatesRes, localBackup, localRecoveryDrafts] = await Promise.all([
-        apiFetch('/api/v2/courses'),
-        apiFetch('/api/v2/templates'),
+        tenantApiFetch('/api/v2/courses', {}, tenantOverride),
+        tenantApiFetch('/api/v2/templates', {}, tenantOverride),
         readLocalBackupSnapshot(),
-        loadCloudRecoveryDrafts(companyId),
+        loadCloudRecoveryDrafts(targetCompanyId),
       ]);
+
+      if (seq !== loadSeqRef.current || companyIdRef.current !== targetCompanyId) {
+        return;
+      }
 
       const coursesData = await parseApiJson<any>(coursesRes);
       const templatesData = await parseApiJson<any>(templatesRes);
+
+      if (seq !== loadSeqRef.current || companyIdRef.current !== targetCompanyId) {
+        return;
+      }
 
       if (!coursesRes.ok || !coursesData.success) {
         throw new Error(coursesData.error || 'Failed to load company courses.');
       }
 
       const loadedCloudProjects: CourseProject[] = Array.isArray(coursesData.courses)
-        ? coursesData.courses.map(normalizeProjectSchema)
+        ? coursesData.courses.map((rawCourse: any) => {
+            const norm = normalizeProjectSchema({
+              ...rawCourse,
+              companyId: rawCourse?.companyId || targetCompanyId,
+            });
+            if (rawCourse?._listCompacted) {
+              (norm as any)._listCompacted = true;
+            }
+            return norm;
+          })
         : [];
       const loadedCloudTemplates: CourseTemplate[] = Array.isArray(templatesData.templates)
         ? templatesData.templates.filter((t: CourseTemplate) => !t.isSystemReference)
         : [];
 
+      lastSyncedUpdatedAtRef.current.clear();
       for (const proj of loadedCloudProjects) {
         if (proj.updatedAt) {
           lastSyncedUpdatedAtRef.current.set(proj.id, proj.updatedAt);
         }
       }
 
+      // Preserve any newly created local courses whose POST is still in-flight or just completed
+      const inFlightCourses = projectsRef.current.filter(
+        p =>
+          p.companyId === targetCompanyId &&
+          pendingCreationPromisesRef.current.has(p.id) &&
+          !loadedCloudProjects.some(c => c.id === p.id)
+      );
+      const mergedCloudProjects = [...inFlightCourses, ...loadedCloudProjects];
+
       const reconciled = reconcileCloudRecoveryDrafts(
-        loadedCloudProjects,
+        mergedCloudProjects,
         localRecoveryDrafts,
         normalizeProjectSchema
       );
@@ -527,7 +719,9 @@ export function useV2Store(options?: UseV2StoreOptions) {
         editRevisionRef.current.set(id, (editRevisionRef.current.get(id) || 0) + 1);
       }
 
-      setHasUnsavedChanges(reconciled.autoRecoveredIds.length > 0);
+      setHasUnsavedChanges(
+        reconciled.autoRecoveredIds.length > 0 || dirtyProjectIdsRef.current.size > 0
+      );
       setPendingRecoveryDrafts(reconciled.conflictingDrafts);
       if (reconciled.autoRecoveredIds.length > 0) {
         setRecoveryNotice(
@@ -535,60 +729,123 @@ export function useV2Store(options?: UseV2StoreOptions) {
         );
       }
 
-      // Count local IndexedDB projects not yet mirrored in cloud workspace
-      const cloudKnownIds = new Set(
+      // Bind any local backup entries that already exist in this company's cloud workspace
+      // so other companies in this browser never treat them as unmigrated local drafts.
+      const cloudKnownProjectIds = new Set(
         reconciled.projects.flatMap(p => [p.id, p.localSourceId].filter(Boolean) as string[])
       );
-      const unmigratedLocal = (localBackup.projects || []).filter(
-        p => !cloudKnownIds.has(p.id) && !(p.localSourceId && cloudKnownIds.has(p.localSourceId))
+      const cloudKnownTemplateIds = new Set(
+        loadedCloudTemplates.flatMap(t => [t.id, t.localSourceId].filter(Boolean) as string[])
       );
-      setPendingLocalMigrationCount(unmigratedLocal.length);
+      const matchedLocalProjectIds = (localBackup.projects || [])
+        .filter(
+          p =>
+            (!p.companyId || p.companyId === targetCompanyId) &&
+            (cloudKnownProjectIds.has(p.id) ||
+              (p.localSourceId ? cloudKnownProjectIds.has(p.localSourceId) : false))
+        )
+        .flatMap(p => [p.id, p.localSourceId].filter(Boolean) as string[]);
+      const matchedLocalTemplateIds = (localBackup.customTemplates || [])
+        .filter(
+          t =>
+            (!t.companyId || t.companyId === targetCompanyId) &&
+            (cloudKnownTemplateIds.has(t.id) ||
+              (t.localSourceId ? cloudKnownTemplateIds.has(t.localSourceId) : false))
+        )
+        .flatMap(t => [t.id, t.localSourceId].filter(Boolean) as string[]);
+      if (matchedLocalProjectIds.length > 0 || matchedLocalTemplateIds.length > 0) {
+        void stampLocalBackupCompanyOwnership(
+          targetCompanyId,
+          matchedLocalProjectIds,
+          matchedLocalTemplateIds
+        );
+      }
+
+      // Count ONLY genuine un-tenanted or same-company local drafts not owned by another company
+      const eligibleLocal = filterEligibleLocalMigrationData({
+        localProjects: localBackup.projects || [],
+        localTemplates: localBackup.customTemplates || [],
+        cloudProjects: reconciled.projects,
+        cloudTemplates: loadedCloudTemplates,
+        targetCompanyId,
+      });
+      setPendingLocalMigrationCount(eligibleLocal.projects.length);
 
       commitProjects(reconciled.projects);
       setCustomTemplates(loadedCloudTemplates);
 
-      const sessionActiveId = readSessionActiveProjectId(companyId);
-      const candidateActiveId = activeProjectIdRef.current || sessionActiveId;
+      const sessionActiveId = readSessionActiveProjectId(targetCompanyId);
+      const candidateActiveId = switchedCompany
+        ? sessionActiveId
+        : activeProjectIdRef.current || sessionActiveId;
       const restoredActiveExists =
         Boolean(candidateActiveId) &&
         reconciled.projects.some(p => p.id === candidateActiveId);
       setActiveProjectId(restoredActiveExists ? candidateActiveId : null);
       if (restoredActiveExists && candidateActiveId) {
         setRouteState('workspace');
-        writeSessionActiveProjectId(companyId, candidateActiveId);
-      } else if (sessionActiveId) {
-        writeSessionActiveProjectId(companyId, null);
+        writeSessionActiveProjectId(targetCompanyId, candidateActiveId);
+      } else {
+        setRouteState('dashboard');
+        if (sessionActiveId) {
+          writeSessionActiveProjectId(targetCompanyId, null);
+        }
       }
 
       setLastSavedAt(new Date().toISOString());
     } catch (err: any) {
-      setSaveError(err?.message || 'Unable to load cloud workspace.');
+      if (seq === loadSeqRef.current && companyIdRef.current === targetCompanyId) {
+        commitProjects([]);
+        setCustomTemplates([]);
+        setActiveProjectId(null);
+        setRouteState('dashboard');
+        setSaveError(err?.message || 'Unable to load cloud workspace.');
+      }
     } finally {
-      setIsLoaded(true);
+      if (seq === loadSeqRef.current) {
+        setIsLoaded(true);
+      }
     }
-  }, [isCloudMode, companyId, accessToken]);
+  }, [isCloudMode, companyId, accessToken, tenantApiFetch, backupDirtyProjects, commitProjects]);
 
   // Initial load: Cloud mode (Supabase PostgreSQL via Express) OR legacy Local IndexedDB mode
   useEffect(() => {
     if (isCloudMode && companyId) {
-      lastCloudCompanyIdRef.current = companyId;
       void reloadCloudWorkspace();
       return;
     }
 
-    // If transitioning out of Cloud mode (e.g., kicked out / session expired), preserve any dirty cloud drafts immediately
-    if (lastCloudCompanyIdRef.current && dirtyProjectIdsRef.current.size > 0) {
-      backupDirtyProjects(
-        lastCloudCompanyIdRef.current,
-        'Session ended before cloud sync completed.'
-      );
+    // If transitioning out of Cloud mode (e.g., sign out / session expired), clear cloud workspace immediately
+    loadSeqRef.current++;
+    if (lastCloudCompanyIdRef.current) {
+      if (dirtyProjectIdsRef.current.size > 0) {
+        backupDirtyProjects(
+          lastCloudCompanyIdRef.current,
+          'Session ended before cloud sync completed.'
+        );
+      }
       dirtyProjectIdsRef.current.clear();
       unsavedNewCourseIdsRef.current.clear();
+      editRevisionRef.current.clear();
+      lastSyncedUpdatedAtRef.current.clear();
       setHasUnsavedChanges(false);
+      setPendingLocalMigrationCount(0);
+      commitProjects([]);
+      setCustomTemplates([]);
+      setActiveProjectId(null);
+      setRouteState('dashboard');
+      lastCloudCompanyIdRef.current = null;
     }
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
+    }
+
+    // When Supabase cloud auth is active, never seed or expose local IndexedDB starter courses while signed out
+    if (isCloudAuthEnabled) {
+      setPendingLocalMigrationCount(0);
+      setIsLoaded(true);
+      return;
     }
 
     (async () => {
@@ -597,6 +854,8 @@ export function useV2Store(options?: UseV2StoreOptions) {
           idbGetAll<CourseProject>(STORE_PROJECTS),
           idbGetAll<CourseTemplate>(STORE_TEMPLATES),
         ]);
+
+        if (isCloudModeRef.current || isCloudAuthEnabledRef.current) return;
 
         if (loadedProjects.length > 0) {
           const normalized = loadedProjects
@@ -630,7 +889,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
         setIsLoaded(true);
       }
     })();
-  }, [isCloudMode, companyId, reloadCloudWorkspace, backupDirtyProjects]);
+  }, [isCloudMode, isCloudAuthEnabled, companyId, reloadCloudWorkspace, backupDirtyProjects, commitProjects]);
 
   // Cross-tab course sync notifications so concurrent tabs avoid silent last-write-wins overwrites
   useEffect(() => {
@@ -650,8 +909,13 @@ export function useV2Store(options?: UseV2StoreOptions) {
         }
         void (async () => {
           try {
-            const res = await apiFetch(`/api/v2/courses/${encodeURIComponent(msg.courseId)}`);
+            const res = await tenantApiFetch(
+              `/api/v2/courses/${encodeURIComponent(msg.courseId)}`,
+              {},
+              { companyId, accessToken }
+            );
             const data = await parseApiJson<any>(res);
+            if (companyIdRef.current !== companyId) return;
             if (res.ok && data.success && data.course) {
               const normalized = normalizeProjectSchema(data.course);
               if (normalized.updatedAt) {
@@ -671,11 +935,14 @@ export function useV2Store(options?: UseV2StoreOptions) {
         broadcastChannelRef.current = null;
       }
     };
-  }, [isCloudMode, companyId]);
+  }, [isCloudMode, companyId, accessToken, tenantApiFetch, commitProjects]);
 
   const persistNow = useCallback(
     async (projList?: CourseProject[], tplList?: CourseTemplate[]): Promise<boolean> => {
       let succeeded = true;
+      const capturedCompanyId = companyId;
+      const capturedToken = accessToken;
+      const capturedCloudMode = isCloudMode;
       const runSave = async () => {
         const currentProjects = projList || projectsRef.current;
         const currentTemplates = tplList || customTemplatesRef.current;
@@ -683,10 +950,17 @@ export function useV2Store(options?: UseV2StoreOptions) {
         beginSaving();
         setSaveError(null);
         try {
-          if (isCloudMode && companyId) {
+          if (capturedCloudMode && capturedCompanyId && capturedToken) {
+            if (companyIdRef.current !== capturedCompanyId) {
+              return;
+            }
+            const tenantOverride = { companyId: capturedCompanyId, accessToken: capturedToken };
             for (let pass = 0; pass < 4 && dirtyProjectIdsRef.current.size > 0; pass++) {
               const dirtyIds = Array.from(dirtyProjectIdsRef.current);
               for (const id of dirtyIds) {
+                if (companyIdRef.current !== capturedCompanyId) {
+                  return;
+                }
                 const pendingCreation = pendingCreationPromisesRef.current.get(id);
                 if (pendingCreation) {
                   await pendingCreation.catch(() => {});
@@ -698,13 +972,13 @@ export function useV2Store(options?: UseV2StoreOptions) {
                 const target =
                   projectsRef.current.find(p => p.id === id) ||
                   currentProjects.find(p => p.id === id);
-                if (!target) {
+                if (!target || (target.companyId && target.companyId !== capturedCompanyId)) {
                   dirtyProjectIdsRef.current.delete(id);
                   continue;
                 }
 
                 const sentRevision = editRevisionRef.current.get(id) || 0;
-                const draft = buildDraftForProject(companyId, target);
+                const draft = buildDraftForProject(capturedCompanyId, target);
                 void saveCloudRecoveryDraft(draft);
 
                 const compacted = compactProjectForCloudPayload(target, 2_800_000).project;
@@ -713,7 +987,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
                   ? lastSyncedUpdatedAtRef.current.get(id)
                   : undefined;
 
-                let res = await apiFetch(
+                let res = await tenantApiFetch(
                   isNewUnsaved
                     ? '/api/v2/courses'
                     : `/api/v2/courses/${encodeURIComponent(id)}`,
@@ -725,17 +999,22 @@ export function useV2Store(options?: UseV2StoreOptions) {
                         ? { project: compacted, expectedUpdatedAt }
                         : { project: compacted }
                     ),
-                  }
+                  },
+                  tenantOverride
                 );
                 let data = await parseApiJson<any>(res);
 
                 // If PUT returned 404 for a course that was never successfully POSTed, retry as POST
                 if (!isNewUnsaved && res.status === 404 && !lastSyncedUpdatedAtRef.current.has(id)) {
-                  res = await apiFetch('/api/v2/courses', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ project: compacted }),
-                  });
+                  res = await tenantApiFetch(
+                    '/api/v2/courses',
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ project: compacted }),
+                    },
+                    tenantOverride
+                  );
                   data = await parseApiJson<any>(res);
                 }
 
@@ -743,11 +1022,11 @@ export function useV2Store(options?: UseV2StoreOptions) {
                   const conflictMsg =
                     data.error ||
                     'Another session updated this course in the cloud. Review your local draft before overwriting.';
-                  const conflictDraft = buildDraftForProject(companyId, target, conflictMsg);
+                  const conflictDraft = buildDraftForProject(capturedCompanyId, target, conflictMsg);
                   saveCloudRecoveryDraftsSync([conflictDraft]);
                   void saveCloudRecoveryDraft(conflictDraft);
 
-                  if (data.serverCourse) {
+                  if (data.serverCourse && companyIdRef.current === capturedCompanyId) {
                     const serverNorm = normalizeProjectSchema(data.serverCourse);
                     if (serverNorm.updatedAt) {
                       lastSyncedUpdatedAtRef.current.set(id, serverNorm.updatedAt);
@@ -772,7 +1051,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
                   const friendlyError = isAuthIssue
                     ? 'Your session expired or workspace access changed. Your latest edits are backed up locally in this browser — sign in again to sync them to the cloud.'
                     : data.error || `Cloud save failed (HTTP ${res.status}). Local backup preserved.`;
-                  void saveCloudRecoveryDraft(buildDraftForProject(companyId, target, friendlyError));
+                  void saveCloudRecoveryDraft(buildDraftForProject(capturedCompanyId, target, friendlyError));
                   const err = new Error(friendlyError) as Error & { status?: number };
                   err.status = res.status;
                   throw err;
@@ -785,7 +1064,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
                   lastSyncedUpdatedAtRef.current.set(id, syncedTimestamp);
                   broadcastChannelRef.current?.postMessage({
                     type: 'course_saved',
-                    companyId,
+                    companyId: capturedCompanyId,
                     courseId: id,
                     updatedAt: syncedTimestamp,
                     tabId: tabIdRef.current,
@@ -795,12 +1074,16 @@ export function useV2Store(options?: UseV2StoreOptions) {
                 // Only mark clean if no newer local edits happened while the request was in flight
                 if ((editRevisionRef.current.get(id) || 0) === sentRevision) {
                   dirtyProjectIdsRef.current.delete(id);
-                  await clearCloudRecoveryDraft(companyId, id);
+                  await clearCloudRecoveryDraft(capturedCompanyId, id);
                 }
               }
             }
             setHasUnsavedChanges(dirtyProjectIdsRef.current.size > 0);
             setLastSavedAt(new Date().toISOString());
+            return;
+          }
+
+          if (capturedCloudMode || isCloudAuthEnabledRef.current) {
             return;
           }
 
@@ -811,7 +1094,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
           setLastSavedAt(new Date().toISOString());
         } catch (err: any) {
           succeeded = false;
-          if (!isCloudMode) {
+          if (!capturedCloudMode && !isCloudAuthEnabledRef.current) {
             try {
               localStorage.setItem(FALLBACK_PROJECTS_KEY, JSON.stringify(currentProjects));
               localStorage.setItem(FALLBACK_TEMPLATES_KEY, JSON.stringify(currentTemplates));
@@ -821,8 +1104,8 @@ export function useV2Store(options?: UseV2StoreOptions) {
             } catch {
               /* ignore localStorage unavailable */
             }
-          } else if (companyId) {
-            backupDirtyProjects(companyId, err?.message || 'Cloud save failed.');
+          } else if (capturedCompanyId) {
+            backupDirtyProjects(capturedCompanyId, err?.message || 'Cloud save failed.');
             setHasUnsavedChanges(dirtyProjectIdsRef.current.size > 0);
 
             const status = typeof err?.status === 'number' ? err.status : 0;
@@ -831,7 +1114,11 @@ export function useV2Store(options?: UseV2StoreOptions) {
             if (!isAuthIssue && !isConflict && dirtyProjectIdsRef.current.size > 0 && !retryTimerRef.current) {
               retryTimerRef.current = setTimeout(() => {
                 retryTimerRef.current = null;
-                if (dirtyProjectIdsRef.current.size > 0 && !authBlockedRef.current) {
+                if (
+                  dirtyProjectIdsRef.current.size > 0 &&
+                  !authBlockedRef.current &&
+                  companyIdRef.current === capturedCompanyId
+                ) {
                   void persistNow();
                 }
               }, 5000);
@@ -851,7 +1138,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       await chained;
       return succeeded;
     },
-    [isCloudMode, companyId, buildDraftForProject, backupDirtyProjects, beginSaving, endSaving]
+    [isCloudMode, companyId, accessToken, tenantApiFetch, buildDraftForProject, backupDirtyProjects, beginSaving, endSaving, commitProjects]
   );
 
   // Retry automatically when browser regains network connectivity
@@ -988,37 +1275,44 @@ export function useV2Store(options?: UseV2StoreOptions) {
 
   const createProject = useCallback(
     async (project: CourseProject): Promise<boolean> => {
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
       const normalized = normalizeProjectSchema(project);
       const enriched: CourseProject =
-        isCloudMode && companyId ? { ...normalized, companyId } : normalized;
-      if (isCloudMode && companyId) {
+        isCloudMode && targetCompanyId ? { ...normalized, companyId: targetCompanyId } : normalized;
+      if (isCloudMode && targetCompanyId) {
         unsavedNewCourseIdsRef.current.add(enriched.id);
         dirtyProjectIdsRef.current.add(enriched.id);
         editRevisionRef.current.set(enriched.id, 1);
         setHasUnsavedChanges(true);
-        void saveCloudRecoveryDraft(buildDraftForProject(companyId, enriched));
-        writeSessionActiveProjectId(companyId, enriched.id);
+        void saveCloudRecoveryDraft(buildDraftForProject(targetCompanyId, enriched));
+        writeSessionActiveProjectId(targetCompanyId, enriched.id);
       }
       commitProjects(prev => [enriched, ...prev]);
       setActiveProjectId(enriched.id);
       setRouteState('workspace');
 
-      if (isCloudMode && companyId) {
+      if (isCloudMode && targetCompanyId && targetToken) {
         let createdOk = true;
         const createPromise = (async () => {
           beginSaving();
           const sentRevision = editRevisionRef.current.get(enriched.id) || 1;
           try {
             const compacted = compactProjectForCloudPayload(enriched, 2_800_000).project;
-            const res = await apiFetch('/api/v2/courses', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ project: compacted }),
-            });
+            const res = await tenantApiFetch(
+              '/api/v2/courses',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ project: compacted }),
+              },
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to save new course to cloud.');
             }
+            if (companyIdRef.current !== targetCompanyId) return;
             unsavedNewCourseIdsRef.current.delete(enriched.id);
             const syncedAt = String(data.course?.updatedAt || enriched.updatedAt || '');
             if (syncedAt) {
@@ -1027,7 +1321,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
             if ((editRevisionRef.current.get(enriched.id) || 0) === sentRevision) {
               dirtyProjectIdsRef.current.delete(enriched.id);
               setHasUnsavedChanges(dirtyProjectIdsRef.current.size > 0);
-              await clearCloudRecoveryDraft(companyId, enriched.id);
+              await clearCloudRecoveryDraft(targetCompanyId, enriched.id);
             }
             setLastSavedAt(new Date().toISOString());
           } catch (err: any) {
@@ -1035,7 +1329,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
             const msg =
               err?.message ||
               'Failed to save new course to cloud. Local recovery copy preserved.';
-            void saveCloudRecoveryDraft(buildDraftForProject(companyId, enriched, msg));
+            void saveCloudRecoveryDraft(buildDraftForProject(targetCompanyId, enriched, msg));
             setSaveError(msg);
           } finally {
             pendingCreationPromisesRef.current.delete(enriched.id);
@@ -1048,14 +1342,16 @@ export function useV2Store(options?: UseV2StoreOptions) {
       }
       return true;
     },
-    [isCloudMode, companyId, buildDraftForProject, beginSaving, endSaving]
+    [isCloudMode, companyId, accessToken, tenantApiFetch, buildDraftForProject, beginSaving, endSaving, commitProjects]
   );
 
   const openProject = useCallback(
     (projectId: string, stage?: WorkflowStage) => {
       setActiveProjectId(projectId);
-      if (isCloudMode && companyId) {
-        writeSessionActiveProjectId(companyId, projectId);
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
+      if (isCloudMode && targetCompanyId) {
+        writeSessionActiveProjectId(targetCompanyId, projectId);
       }
       if (stage) {
         if (isCloudMode) {
@@ -1068,8 +1364,49 @@ export function useV2Store(options?: UseV2StoreOptions) {
         );
       }
       setRouteState('workspace');
+
+      // Lazy-hydrate full course details if list payload was compacted due to total payload size
+      const existing = projectsRef.current.find(p => p.id === projectId) as any;
+      if (
+        isCloudMode &&
+        targetCompanyId &&
+        targetToken &&
+        existing?._listCompacted &&
+        !hydratingCourseIdsRef.current.has(projectId)
+      ) {
+        hydratingCourseIdsRef.current.add(projectId);
+        void (async () => {
+          try {
+            const res = await tenantApiFetch(
+              `/api/v2/courses/${encodeURIComponent(projectId)}`,
+              {},
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
+            const data = await parseApiJson<any>(res);
+            if (
+              companyIdRef.current === targetCompanyId &&
+              res.ok &&
+              data.success &&
+              data.course &&
+              !dirtyProjectIdsRef.current.has(projectId)
+            ) {
+              const fullNorm = normalizeProjectSchema(data.course);
+              if (fullNorm.updatedAt) {
+                lastSyncedUpdatedAtRef.current.set(fullNorm.id, fullNorm.updatedAt);
+              }
+              commitProjects(prev =>
+                prev.map(p => (p.id === projectId ? fullNorm : p))
+              );
+            }
+          } catch {
+            /* ignore transient lazy hydration failure; compacted copy remains usable */
+          } finally {
+            hydratingCourseIdsRef.current.delete(projectId);
+          }
+        })();
+      }
     },
-    [isCloudMode, companyId, commitProjects]
+    [isCloudMode, companyId, accessToken, tenantApiFetch, commitProjects]
   );
 
   const updateProject = useCallback(
@@ -1116,7 +1453,9 @@ export function useV2Store(options?: UseV2StoreOptions) {
       );
 
       const snap = createdSnapshot as CourseVersionSnapshot | null;
-      if (isCloudMode && snapshotOptions && snap) {
+      if (isCloudMode && companyId && accessToken && snapshotOptions && snap) {
+        const targetCompanyId = companyId;
+        const targetToken = accessToken;
         const snapshotPayload: CourseVersionSnapshot = {
           ...snap,
           data: compactProjectForCloudPayload(snap.data as CourseProject, 2_500_000)
@@ -1128,25 +1467,28 @@ export function useV2Store(options?: UseV2StoreOptions) {
             if (pendingCreation) {
               await pendingCreation.catch(() => {});
             }
-            const res = await apiFetch(
+            const res = await tenantApiFetch(
               `/api/v2/courses/${encodeURIComponent(projectId)}/versions`,
               {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ snapshot: snapshotPayload }),
-              }
+              },
+              { companyId: targetCompanyId, accessToken: targetToken }
             );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to persist version snapshot to cloud.');
             }
           } catch (err: any) {
-            setSaveError(err?.message || 'Failed to persist version snapshot to cloud.');
+            if (companyIdRef.current === targetCompanyId) {
+              setSaveError(err?.message || 'Failed to persist version snapshot to cloud.');
+            }
           }
         })();
       }
     },
-    [isCloudMode, commitProjects]
+    [isCloudMode, companyId, accessToken, tenantApiFetch, commitProjects]
   );
 
   const syncProjectFromServer = useCallback(
@@ -1176,11 +1518,14 @@ export function useV2Store(options?: UseV2StoreOptions) {
   const loadCourseVersions = useCallback(
     async (projectId: string): Promise<CourseVersionSnapshot[]> => {
       const localExisting = projects.find(p => p.id === projectId)?.versions || [];
-      if (!isCloudMode) {
+      if (!isCloudMode || !companyId || !accessToken) {
         return localExisting;
       }
-      const res = await apiFetch(
-        `/api/v2/courses/${encodeURIComponent(projectId)}/versions`
+      const targetCompanyId = companyId;
+      const res = await tenantApiFetch(
+        `/api/v2/courses/${encodeURIComponent(projectId)}/versions`,
+        {},
+        { companyId: targetCompanyId, accessToken }
       );
       const data = await parseApiJson<any>(res);
       if (!res.ok || !data.success) {
@@ -1191,6 +1536,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       const cloudVersions: CourseVersionSnapshot[] = Array.isArray(data.versions)
         ? data.versions
         : [];
+      if (companyIdRef.current !== targetCompanyId) return cloudVersions;
       commitProjects(prev =>
         prev.map(p => {
           if (p.id !== projectId) return p;
@@ -1209,7 +1555,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       );
       return cloudVersions;
     },
-    [isCloudMode, projects, commitProjects]
+    [isCloudMode, companyId, accessToken, tenantApiFetch, projects, commitProjects]
   );
 
   const restoreProjectVersion = useCallback(
@@ -1244,7 +1590,9 @@ export function useV2Store(options?: UseV2StoreOptions) {
       }
       commitProjects(prev => prev.map(p => (p.id === projectId ? restored : p)));
 
-      if (isCloudMode) {
+      if (isCloudMode && companyId && accessToken) {
+        const targetCompanyId = companyId;
+        const targetToken = accessToken;
         void (async () => {
           try {
             const pendingCreation = pendingCreationPromisesRef.current.get(projectId);
@@ -1258,35 +1606,41 @@ export function useV2Store(options?: UseV2StoreOptions) {
                 2_500_000
               ).project,
             };
-            const verRes = await apiFetch(
+            const verRes = await tenantApiFetch(
               `/api/v2/courses/${encodeURIComponent(projectId)}/versions`,
               {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ snapshot: snapshotPayload }),
-              }
+              },
+              { companyId: targetCompanyId, accessToken: targetToken }
             );
             const verData = await parseApiJson<any>(verRes);
             if (!verRes.ok || !verData.success) {
               throw new Error(verData.error || 'Failed to archive pre-restore version snapshot.');
             }
           } catch (err: any) {
-            setSaveError(err?.message || 'Failed to persist version restore snapshot to cloud.');
+            if (companyIdRef.current === targetCompanyId) {
+              setSaveError(err?.message || 'Failed to persist version restore snapshot to cloud.');
+            }
           }
         })();
       }
     },
-    [projects, isCloudMode]
+    [projects, isCloudMode, companyId, accessToken, tenantApiFetch, commitProjects]
   );
 
   const duplicateProject = useCallback(
     (projectId: string) => {
       const target = projects.find(p => p.id === projectId);
       if (!target) return;
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
       const now = new Date().toISOString();
       const copy: CourseProject = {
         ...JSON.parse(JSON.stringify(target)),
         id: generateUniqueId('course'),
+        companyId: isCloudMode && targetCompanyId ? targetCompanyId : target.companyId,
         localSourceId: undefined,
         lifecycleStatus: 'draft',
         createdAt: now,
@@ -1294,30 +1648,35 @@ export function useV2Store(options?: UseV2StoreOptions) {
         versions: [],
       };
       copy.brief.title = `${target.brief.title || 'Untitled Course'} (Copy)`;
-      if (isCloudMode && companyId) {
+      if (isCloudMode && targetCompanyId) {
         unsavedNewCourseIdsRef.current.add(copy.id);
         dirtyProjectIdsRef.current.add(copy.id);
         editRevisionRef.current.set(copy.id, 1);
         setHasUnsavedChanges(true);
-        void saveCloudRecoveryDraft(buildDraftForProject(companyId, copy));
+        void saveCloudRecoveryDraft(buildDraftForProject(targetCompanyId, copy));
       }
       commitProjects(prev => [copy, ...prev]);
 
-      if (isCloudMode && companyId) {
+      if (isCloudMode && targetCompanyId && targetToken) {
         const dupPromise = (async () => {
           beginSaving();
           const sentRevision = editRevisionRef.current.get(copy.id) || 1;
           try {
             const compacted = compactProjectForCloudPayload(copy, 2_800_000).project;
-            const res = await apiFetch('/api/v2/courses', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ project: compacted }),
-            });
+            const res = await tenantApiFetch(
+              '/api/v2/courses',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ project: compacted }),
+              },
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to duplicate course in cloud.');
             }
+            if (companyIdRef.current !== targetCompanyId) return;
             unsavedNewCourseIdsRef.current.delete(copy.id);
             const syncedAt = String(data.course?.updatedAt || copy.updatedAt || '');
             if (syncedAt) {
@@ -1326,15 +1685,17 @@ export function useV2Store(options?: UseV2StoreOptions) {
             if ((editRevisionRef.current.get(copy.id) || 0) === sentRevision) {
               dirtyProjectIdsRef.current.delete(copy.id);
               setHasUnsavedChanges(dirtyProjectIdsRef.current.size > 0);
-              await clearCloudRecoveryDraft(companyId, copy.id);
+              await clearCloudRecoveryDraft(targetCompanyId, copy.id);
             }
             setLastSavedAt(new Date().toISOString());
           } catch (err: any) {
             const msg =
               err?.message ||
               'Failed to duplicate course in cloud. Local recovery copy preserved.';
-            void saveCloudRecoveryDraft(buildDraftForProject(companyId, copy, msg));
-            setSaveError(msg);
+            void saveCloudRecoveryDraft(buildDraftForProject(targetCompanyId, copy, msg));
+            if (companyIdRef.current === targetCompanyId) {
+              setSaveError(msg);
+            }
           } finally {
             pendingCreationPromisesRef.current.delete(copy.id);
             endSaving();
@@ -1344,49 +1705,57 @@ export function useV2Store(options?: UseV2StoreOptions) {
         void dupPromise;
       }
     },
-    [projects, isCloudMode, companyId, buildDraftForProject, beginSaving, endSaving]
+    [projects, isCloudMode, companyId, accessToken, tenantApiFetch, buildDraftForProject, beginSaving, endSaving, commitProjects]
   );
 
   const deleteProject = useCallback(
     (projectId: string) => {
       const removed = projects.find(p => p.id === projectId);
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
       dirtyProjectIdsRef.current.delete(projectId);
       unsavedNewCourseIdsRef.current.delete(projectId);
       setHasUnsavedChanges(dirtyProjectIdsRef.current.size > 0);
-      if (companyId) {
-        void clearCloudRecoveryDraft(companyId, projectId);
+      if (targetCompanyId) {
+        void clearCloudRecoveryDraft(targetCompanyId, projectId);
       }
       commitProjects(prev => prev.filter(p => p.id !== projectId));
       if (activeProjectId === projectId) {
         setActiveProjectId(null);
-        if (companyId) writeSessionActiveProjectId(companyId, null);
+        if (targetCompanyId) writeSessionActiveProjectId(targetCompanyId, null);
         setRouteState('dashboard');
       }
-      if (isCloudMode) {
+      if (isCloudMode && targetCompanyId && targetToken) {
         void (async () => {
           try {
-            const res = await apiFetch(`/api/v2/courses/${encodeURIComponent(projectId)}`, {
-              method: 'DELETE',
-            });
+            const res = await tenantApiFetch(
+              `/api/v2/courses/${encodeURIComponent(projectId)}`,
+              { method: 'DELETE' },
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to delete course from cloud.');
             }
           } catch (err: any) {
-            if (removed) {
-              commitProjects(prev => [removed, ...prev]);
+            if (companyIdRef.current === targetCompanyId) {
+              if (removed) {
+                commitProjects(prev => [removed, ...prev]);
+              }
+              setSaveError(err?.message || 'Failed to delete course from cloud.');
             }
-            setSaveError(err?.message || 'Failed to delete course from cloud.');
           }
         })();
       }
     },
-    [projects, activeProjectId, isCloudMode, companyId, commitProjects]
+    [projects, activeProjectId, isCloudMode, companyId, accessToken, tenantApiFetch, commitProjects]
   );
 
   const saveTemplate = useCallback(
     (tpl: CourseTemplate) => {
       const now = new Date().toISOString();
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
       const updatedTpl: CourseTemplate = {
         ...tpl,
         isSystemReference: false,
@@ -1400,25 +1769,31 @@ export function useV2Store(options?: UseV2StoreOptions) {
         }
         return [updatedTpl, ...prev];
       });
-      if (isCloudMode) {
+      if (isCloudMode && targetCompanyId && targetToken) {
         void (async () => {
           try {
-            const res = await apiFetch('/api/v2/templates', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ template: updatedTpl }),
-            });
+            const res = await tenantApiFetch(
+              '/api/v2/templates',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ template: updatedTpl }),
+              },
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to save template to cloud.');
             }
           } catch (err: any) {
-            setSaveError(err?.message || 'Failed to save template to cloud.');
+            if (companyIdRef.current === targetCompanyId) {
+              setSaveError(err?.message || 'Failed to save template to cloud.');
+            }
           }
         })();
       }
     },
-    [isCloudMode]
+    [isCloudMode, companyId, accessToken, tenantApiFetch]
   );
 
   const duplicateTemplate = useCallback(
@@ -1426,6 +1801,8 @@ export function useV2Store(options?: UseV2StoreOptions) {
       const found = allTemplates.find(t => t.id === templateId);
       if (!found) return null;
       const now = new Date().toISOString();
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
       const copy: CourseTemplate = {
         ...JSON.parse(JSON.stringify(found)),
         id: generateUniqueId('tpl-custom'),
@@ -1436,53 +1813,65 @@ export function useV2Store(options?: UseV2StoreOptions) {
         updatedAt: now,
       };
       setCustomTemplates(prev => [copy, ...prev]);
-      if (isCloudMode) {
+      if (isCloudMode && targetCompanyId && targetToken) {
         void (async () => {
           try {
-            const res = await apiFetch('/api/v2/templates', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ template: copy }),
-            });
+            const res = await tenantApiFetch(
+              '/api/v2/templates',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ template: copy }),
+              },
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to save duplicated template to cloud.');
             }
           } catch (err: any) {
-            setCustomTemplates(prev => prev.filter(t => t.id !== copy.id));
-            setSaveError(err?.message || 'Failed to save duplicated template to cloud.');
+            if (companyIdRef.current === targetCompanyId) {
+              setCustomTemplates(prev => prev.filter(t => t.id !== copy.id));
+              setSaveError(err?.message || 'Failed to save duplicated template to cloud.');
+            }
           }
         })();
       }
       return copy;
     },
-    [allTemplates, isCloudMode]
+    [allTemplates, isCloudMode, companyId, accessToken, tenantApiFetch]
   );
 
   const deleteTemplate = useCallback(
     (templateId: string) => {
       const removed = customTemplates.find(t => t.id === templateId);
+      const targetCompanyId = companyId;
+      const targetToken = accessToken;
       setCustomTemplates(prev => prev.filter(t => t.id !== templateId));
-      if (isCloudMode) {
+      if (isCloudMode && targetCompanyId && targetToken) {
         void (async () => {
           try {
-            const res = await apiFetch(`/api/v2/templates/${encodeURIComponent(templateId)}`, {
-              method: 'DELETE',
-            });
+            const res = await tenantApiFetch(
+              `/api/v2/templates/${encodeURIComponent(templateId)}`,
+              { method: 'DELETE' },
+              { companyId: targetCompanyId, accessToken: targetToken }
+            );
             const data = await parseApiJson<any>(res);
             if (!res.ok || !data.success) {
               throw new Error(data.error || 'Failed to delete template from cloud.');
             }
           } catch (err: any) {
-            if (removed) {
-              setCustomTemplates(prev => [removed, ...prev]);
+            if (companyIdRef.current === targetCompanyId) {
+              if (removed) {
+                setCustomTemplates(prev => [removed, ...prev]);
+              }
+              setSaveError(err?.message || 'Failed to delete template from cloud.');
             }
-            setSaveError(err?.message || 'Failed to delete template from cloud.');
           }
         })();
       }
     },
-    [customTemplates, isCloudMode]
+    [customTemplates, isCloudMode, companyId, accessToken, tenantApiFetch]
   );
 
   const exportWorkspaceJson = useCallback(
@@ -1520,6 +1909,37 @@ export function useV2Store(options?: UseV2StoreOptions) {
   const importWorkspaceJson = useCallback(
     (rawJson: string) => {
       const parsed = JSON.parse(rawJson);
+      if (isCloudMode && companyId) {
+        const exportedCompanyId =
+          typeof parsed?.company?.id === 'string' ? parsed.company.id.trim() : '';
+        const hasForeignProject =
+          Array.isArray(parsed?.projects) &&
+          parsed.projects.some(
+            (p: any) =>
+              typeof p?.companyId === 'string' &&
+              p.companyId.trim() &&
+              p.companyId.trim() !== companyId
+          );
+        const hasForeignTemplate =
+          Array.isArray(parsed?.customTemplates) &&
+          parsed.customTemplates.some(
+            (t: any) =>
+              typeof t?.companyId === 'string' &&
+              t.companyId.trim() &&
+              t.companyId.trim() !== companyId
+          );
+        if (
+          (exportedCompanyId && exportedCompanyId !== companyId) ||
+          hasForeignProject ||
+          hasForeignTemplate
+        ) {
+          setSaveError(
+            'Blocked: you cannot import or migrate courses exported from another company workspace.'
+          );
+          return;
+        }
+      }
+
       const importedProjects: CourseProject[] = [];
       const importedTemplates: CourseTemplate[] = [];
 
@@ -1543,15 +1963,21 @@ export function useV2Store(options?: UseV2StoreOptions) {
           setCustomTemplates(prev => [...incoming, ...prev]);
         }
       }
-      if (isCloudMode && (importedProjects.length > 0 || importedTemplates.length > 0)) {
+      if (isCloudMode && companyId && accessToken && (importedProjects.length > 0 || importedTemplates.length > 0)) {
+        const targetCompanyId = companyId;
+        const targetToken = accessToken;
         void (async () => {
           try {
             for (const tpl of importedTemplates) {
-              const res = await apiFetch('/api/v2/courses/migrate-local', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ projects: [], customTemplates: [tpl] }),
-              });
+              const res = await tenantApiFetch(
+                '/api/v2/courses/migrate-local',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ projects: [], customTemplates: [tpl] }),
+                },
+                { companyId: targetCompanyId, accessToken: targetToken }
+              );
               const data = await parseApiJson<any>(res);
               if (!res.ok || !data.success) {
                 throw new Error(data.error || 'Failed to import template to cloud.');
@@ -1559,24 +1985,32 @@ export function useV2Store(options?: UseV2StoreOptions) {
             }
             for (const proj of importedProjects) {
               const compacted = compactProjectForCloudPayload(proj, 2_800_000).project;
-              const res = await apiFetch('/api/v2/courses/migrate-local', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ projects: [compacted], customTemplates: [] }),
-              });
+              const res = await tenantApiFetch(
+                '/api/v2/courses/migrate-local',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ projects: [compacted], customTemplates: [] }),
+                },
+                { companyId: targetCompanyId, accessToken: targetToken }
+              );
               const data = await parseApiJson<any>(res);
               if (!res.ok || !data.success) {
                 throw new Error(data.error || 'Failed to import course to cloud.');
               }
             }
-            await reloadCloudWorkspace();
+            if (companyIdRef.current === targetCompanyId) {
+              await reloadCloudWorkspace();
+            }
           } catch (err: any) {
-            setSaveError(err?.message || 'Cloud import failed.');
+            if (companyIdRef.current === targetCompanyId) {
+              setSaveError(err?.message || 'Cloud import failed.');
+            }
           }
         })();
       }
     },
-    [projects, customTemplates, isCloudMode, reloadCloudWorkspace]
+    [projects, customTemplates, isCloudMode, companyId, accessToken, tenantApiFetch, reloadCloudWorkspace, commitProjects]
   );
 
   return {

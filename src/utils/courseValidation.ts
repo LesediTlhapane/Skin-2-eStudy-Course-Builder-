@@ -831,8 +831,11 @@ export function runStructuralAndConsistencyAudit(project: CourseProject): Struct
       });
     }
 
-    // Methodology Stage 2: Root-Cause Analysis (when Master v9.0 template is active)
-    if (project.templateId === 'tpl-estudy-master-v9' && !tfv.rootCauses?.trim()) {
+    // Methodology Stage 2: Root-Cause Analysis (when any Master v9.0 template is active)
+    if (
+      (project.templateId === 'tpl-estudy-master-v9' || Boolean(project.templateId?.endsWith('-v9'))) &&
+      !tfv.rootCauses?.trim()
+    ) {
       warnings.push({
         id: 'warn-missing-root-cause-analysis',
         severity: 'warning',

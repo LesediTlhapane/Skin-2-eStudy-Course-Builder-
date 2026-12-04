@@ -7,9 +7,11 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import {
+  BACKGROUND_ROTATION_INTERVAL_MS,
   clampBackgroundOpacity,
   DEFAULT_WORKSPACE_BACKGROUND,
   getBackgroundAssetSrc,
+  getNextBackgroundAssetId,
   WORKSPACE_BACKGROUND_ASSETS,
 } from '../src/utils/brandTheme.js';
 import {
@@ -640,8 +642,12 @@ describe('Company Branding Persistence, Logo Validation & Export Logo Audit', ()
     expect(indexHtml).toContain('/src/assets/logo.jpg');
 
     expect(getBackgroundAssetSrc('none')).toBeNull();
-    expect(DEFAULT_WORKSPACE_BACKGROUND.opacity).toBeGreaterThan(0);
-    expect(DEFAULT_WORKSPACE_BACKGROUND.opacity).toBeLessThanOrEqual(15);
+    expect(DEFAULT_WORKSPACE_BACKGROUND.opacity).toBe(20);
+    expect(DEFAULT_WORKSPACE_BACKGROUND.autoRotate).toBe(true);
+    expect(BACKGROUND_ROTATION_INTERVAL_MS).toBe(5 * 60 * 1000);
+    expect(getNextBackgroundAssetId('bg8')).toBe('bg9');
+    expect(getNextBackgroundAssetId('bg15')).toBe('bg1');
+    expect(getNextBackgroundAssetId('none')).toBe('bg1');
 
     expect(clampBackgroundOpacity(-5)).toBe(0);
     expect(clampBackgroundOpacity(18.6)).toBe(19);

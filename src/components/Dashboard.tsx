@@ -304,24 +304,58 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       )}
 
+      {filtered.length < projects.length && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Showing <strong>{filtered.length}</strong> of <strong>{projects.length}</strong> courses in{' '}
+            <strong>{brandTitle}</strong> (filtered view).
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setStatusFilter('all');
+            }}
+            className="px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100 cursor-pointer"
+          >
+            Show all {projects.length} courses
+          </button>
+        </div>
+      )}
+
       {/* Course Cards Grid */}
       {filtered.length === 0 ? (
         <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-12 text-center space-y-3">
           <FolderOpen className="w-10 h-10 text-accent-ink/60 mx-auto" />
           <h2 className="text-base font-bold text-primary">No matching course projects</h2>
           <p className="text-sm text-slate-500 max-w-md mx-auto">
-            {perms.canCreateOrDeleteCourse
+            {projects.length > 0
+              ? `All ${projects.length} course(s) in ${brandTitle} are currently hidden by your search or status filter.`
+              : perms.canCreateOrDeleteCourse
               ? 'Create a new course from a brief, uploaded source material, or an existing course document to begin.'
               : 'Ask an Author or Company Administrator to create a course project.'}
           </p>
-          {perms.canCreateOrDeleteCourse && (
+          {projects.length > 0 ? (
             <button
               type="button"
-              onClick={onCreateNewCourse}
-              className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-dark text-accent-contrast text-xs font-bold cursor-pointer"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+              }}
+              className="px-4 py-2 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast text-xs font-bold cursor-pointer"
             >
-              Create New Course
+              Reset Filters & Show All ({projects.length})
             </button>
+          ) : (
+            perms.canCreateOrDeleteCourse && (
+              <button
+                type="button"
+                onClick={onCreateNewCourse}
+                className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-dark text-accent-contrast text-xs font-bold cursor-pointer"
+              >
+                Create New Course
+              </button>
+            )
           )}
         </div>
       ) : (

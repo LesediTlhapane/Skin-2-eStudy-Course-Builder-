@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { computeFullAlignmentReport } from '../src/utils/alignmentHelpers.js';
+import { SYSTEM_TEMPLATES } from '../src/data/templates.js';
 import {
   normalizeAssessmentPlanOutput,
   normalizeCourseIntroduction,
   normalizeCurriculumProposal,
   normalizeLearningOutcomesPlan,
   normalizeLessonContentOutput,
+  normalizeModuleScaffoldOutput,
 } from '../src/utils/aiOutputValidation.js';
 import {
   computeUpstreamStageSignatures,
@@ -336,5 +338,78 @@ describe('Course Creation Quality Engine & Pedagogical Benchmark Tests', () => {
     modified.outcomes.courseOutcomes[0].statement = 'Updated measurable outcome statement.';
     const afterOutcomeEdit = computeUpstreamStageSignatures(modified);
     expect(afterOutcomeEdit.outcomesSignature).not.toBe(initialSigs.outcomesSignature);
+  });
+
+  it('exposes 13 curated templates including 10 complete 9-section eStudy v9.0 templates with unique IDs and strict qualityRules', () => {
+    expect(SYSTEM_TEMPLATES.length).toBe(13);
+    expect(SYSTEM_TEMPLATES[0].id).toBe('tpl-estudy-master-v9');
+
+    const ids = new Set(SYSTEM_TEMPLATES.map(t => t.id));
+    expect(ids.size).toBe(13);
+
+    const v9Templates = SYSTEM_TEMPLATES.filter(t => t.version === 'v9.0');
+    expect(v9Templates.length).toBe(10);
+
+    for (const tpl of v9Templates) {
+      expect(tpl.sections).toHaveLength(9);
+      expect(tpl.qualityRules.length).toBeGreaterThanOrEqual(6);
+      expect(tpl.sections[0].fields.some(f => f.key === 'problemStatement' && f.required)).toBe(true);
+      expect(tpl.sections[0].fields.some(f => f.key === 'rootCauses' && f.required)).toBe(true);
+      expect(tpl.sections.flatMap(s => s.fields).length).toBeGreaterThanOrEqual(24);
+    }
+  });
+
+  it('preserves elevated multi-scenario, multi-case-study, 5-knowledge-check, and multi-worked-example Stage 5 outputs cleanly', () => {
+    const project = buildBenchmarkCommercialCourse();
+    const modPlan = project.curriculum.modules[0];
+    const scaffold = normalizeModuleScaffoldOutput(
+      {
+        introduction: 'Two-paragraph module introduction grounding emotional regulation frameworks.',
+        workplaceCaseStudies: [
+          {
+            title: 'Case 1: High-Stakes Review',
+            background: 'Illustrative hypothetical scenario.',
+            analysisQuestions: ['Q1', 'Q2', 'Q3'],
+            facilitatorNotes: 'Notes 1',
+          },
+          {
+            title: 'Case 2: Cross-Team Conflict',
+            background: 'Illustrative hypothetical scenario.',
+            analysisQuestions: ['Q1', 'Q2', 'Q3'],
+            facilitatorNotes: 'Notes 2',
+          },
+        ],
+        scenarios: [
+          { title: 'Sc 1', contextType: 'Workplace', situation: 'S1', challenge: 'C1', decisionPrompt: 'D1', modelDebrief: 'M1', keyTakeaway: 'K1' },
+          { title: 'Sc 2', contextType: 'Branching / Decision', situation: 'S2', challenge: 'C2', decisionPrompt: 'D2', modelDebrief: 'M2', keyTakeaway: 'K2' },
+          { title: 'Sc 3', contextType: 'AI Application', situation: 'S3', challenge: 'C3', decisionPrompt: 'D3', modelDebrief: 'M3', keyTakeaway: 'K3' },
+        ],
+        knowledgeChecks: [1, 2, 3, 4, 5].map(n => ({
+          question: `Applied check ${n}`,
+          options: ['Opt A', 'Opt B', 'Opt C', 'Opt D'],
+          correctIndex: n % 4,
+          explanation: `Diagnostic explanation ${n}`,
+          outcomeCode: 'MLO-1',
+        })),
+      },
+      modPlan,
+      project.outcomes
+    );
+
+    expect(scaffold.workplaceCaseStudies).toHaveLength(2);
+    expect(scaffold.scenarios).toHaveLength(3);
+    expect(scaffold.knowledgeChecks).toHaveLength(5);
+
+    const lesson = normalizeLessonContentOutput(
+      {
+        explanation: '### Why This Matters\nSubstantive framework breakdown.',
+        workedExamples: ['Example 1 — SBI Dialogue', 'Example 2 — Before vs After'],
+      },
+      modPlan,
+      modPlan.lessons[0],
+      0,
+      ['mlo-1']
+    );
+    expect(lesson.workedExamples).toHaveLength(2);
   });
 });

@@ -3,6 +3,8 @@ import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApiRouter, MemoryRateLimitStore } from '../src/server/apiRouter.js';
 import { isMissingSchemaColumnError } from '../src/server/authMiddleware.js';
+import { createEmptyCourseProject, BENCHMARK_PRESETS } from '../src/data/benchmarks.js';
+import { filterEligibleLocalMigrationData } from '../src/utils/localMigration.js';
 import {
   buildGenuineHumanSignOff,
   buildSampleCourseProject,
@@ -358,5 +360,207 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
         'governance_role'
       )
     ).toBe(true);
+  });
+
+  it('lists all 9+ courses in a company workspace, supports full individual course hydration, and isolates cross-company reads', async () => {
+    const { app } = createTestApp();
+
+    // Seed 9 additional courses in Company A (10 total including course-1) and 2 in Company B
+    for (let i = 2; i <= 10; i++) {
+      const createA = await request(app)
+        .post('/api/v2/courses')
+        .set('Authorization', 'Bearer token-admin-a')
+        .set('X-Company-Id', COMPANY_A_ID)
+        .send({
+          project: buildSampleCourseProject({
+            id: `course-a-${i}`,
+            companyId: COMPANY_A_ID,
+            brief: {
+              ...buildSampleCourseProject().brief,
+              title: `Acme Programme ${i}`,
+              code: `ACM-${i}`,
+            },
+          }),
+        });
+      expect(createA.status).toBe(201);
+    }
+
+    for (let j = 1; j <= 2; j++) {
+      const createB = await request(app)
+        .post('/api/v2/courses')
+        .set('Authorization', 'Bearer token-admin-b')
+        .set('X-Company-Id', COMPANY_B_ID)
+        .send({
+          project: buildSampleCourseProject({
+            id: `course-b-${j}`,
+            companyId: COMPANY_B_ID,
+            brief: {
+              ...buildSampleCourseProject().brief,
+              title: `Beta Programme ${j}`,
+              code: `BET-${j}`,
+            },
+          }),
+        });
+      expect(createB.status).toBe(201);
+    }
+
+    // Company A receives all 10 courses and zero Company B courses
+    const listA = await request(app)
+      .get('/api/v2/courses')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID);
+    expect(listA.status).toBe(200);
+    expect(listA.body.totalCount).toBe(10);
+    expect(listA.body.courses).toHaveLength(10);
+    expect(listA.body.courses.every((c: any) => c.companyId === COMPANY_A_ID)).toBe(true);
+
+    // Company B receives strictly its own 2 courses
+    const listB = await request(app)
+      .get('/api/v2/courses')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID);
+    expect(listB.status).toBe(200);
+    expect(listB.body.totalCount).toBe(2);
+    expect(listB.body.courses).toHaveLength(2);
+    expect(listB.body.courses.every((c: any) => c.companyId === COMPANY_B_ID)).toBe(true);
+
+    // Full course hydration endpoint succeeds for owning company and denies/not-founds cross-company
+    const hydrateA = await request(app)
+      .get('/api/v2/courses/course-a-9')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID);
+    expect(hydrateA.status).toBe(200);
+    expect(hydrateA.body.course.id).toBe('course-a-9');
+
+    const crossHydrateB = await request(app)
+      .get('/api/v2/courses/course-a-9')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID);
+    expect(crossHydrateB.status).toBe(404);
+  });
+
+  it('blocks migrating courses or templates belonging to another company workspace via API', async () => {
+    const { app } = createTestApp();
+
+    // 1. Payload explicitly declaring Company A's companyId cannot be migrated into Company B -> 403
+    const crossCompanyProjRes = await request(app)
+      .post('/api/v2/courses/migrate-local')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({
+        projects: [buildSampleCourseProject({ id: 'course-from-a', companyId: COMPANY_A_ID })],
+        customTemplates: [],
+      });
+    expect(crossCompanyProjRes.status).toBe(403);
+
+    // 2. Even if client strips companyId, migrating a course ID already owned by Company A into Company B -> 403
+    const strippedCompanyProjRes = await request(app)
+      .post('/api/v2/courses/migrate-local')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({
+        projects: [{ ...buildSampleCourseProject({ id: 'course-1' }), companyId: undefined }],
+        customTemplates: [],
+      });
+    expect(strippedCompanyProjRes.status).toBe(403);
+
+    // 3. Cross-company custom template migration into Company B -> 403
+    const crossCompanyTplRes = await request(app)
+      .post('/api/v2/courses/migrate-local')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({
+        projects: [],
+        customTemplates: [{ id: 'tpl-a-1', name: 'Acme Custom', companyId: COMPANY_A_ID }],
+      });
+    expect(crossCompanyTplRes.status).toBe(403);
+
+    // 4. Genuine un-tenanted local-only course can still be migrated into Company B and deduplicated
+    const legitLocalCourse = {
+      ...buildSampleCourseProject({ id: 'legacy-local-only-1' }),
+      companyId: undefined,
+    };
+    const legitMigrateRes = await request(app)
+      .post('/api/v2/courses/migrate-local')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({
+        projects: [legitLocalCourse],
+        customTemplates: [],
+      });
+    expect(legitMigrateRes.status).toBe(200);
+    expect(legitMigrateRes.body.migratedCourses).toBe(1);
+
+    const listB = await request(app)
+      .get('/api/v2/courses')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID);
+    expect(listB.body.courses).toHaveLength(1);
+    expect(listB.body.courses[0].id).toBe('legacy-local-only-1');
+    expect(listB.body.courses[0].companyId).toBe(COMPANY_B_ID);
+  });
+
+  it('filters out Company A courses, claimed local copies, and untouched auto-starter stubs when entering Company B', () => {
+    const companyACourse = buildSampleCourseProject({ id: 'crs-a-1', companyId: COMPANY_A_ID });
+    const claimedLegacyCourse = {
+      ...buildSampleCourseProject({ id: 'crs-claimed-a' }),
+      companyId: undefined,
+    };
+    const untouchedAutoStarter = createEmptyCourseProject({
+      templateId: 'tpl-technical-engineering',
+      templateName: 'Technical & Engineering Mastery Template',
+      creationMode: 'brief',
+      preset: BENCHMARK_PRESETS[0],
+    });
+    const genuineUnownedDraft = {
+      ...buildSampleCourseProject({ id: 'crs-real-local-draft' }),
+      companyId: undefined,
+    };
+
+    const eligibleForB = filterEligibleLocalMigrationData({
+      localProjects: [
+        companyACourse,
+        claimedLegacyCourse,
+        untouchedAutoStarter,
+        genuineUnownedDraft,
+      ],
+      localTemplates: [
+        {
+          id: 'tpl-company-a',
+          name: 'Acme Template',
+          category: 'Custom',
+          description: '',
+          version: '1.0',
+          defaultAiMode: 'none',
+          qualityRules: [],
+          sections: [],
+          companyId: COMPANY_A_ID,
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'tpl-local-only',
+          name: 'Local Template',
+          category: 'Custom',
+          description: '',
+          version: '1.0',
+          defaultAiMode: 'none',
+          qualityRules: [],
+          sections: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      cloudProjects: [],
+      cloudTemplates: [],
+      targetCompanyId: COMPANY_B_ID,
+      ownershipMap: {
+        projects: { 'crs-claimed-a': COMPANY_A_ID },
+        templates: {},
+      },
+    });
+
+    expect(eligibleForB.projects.map(p => p.id)).toEqual(['crs-real-local-draft']);
+    expect(eligibleForB.customTemplates.map(t => t.id)).toEqual(['tpl-local-only']);
   });
 });

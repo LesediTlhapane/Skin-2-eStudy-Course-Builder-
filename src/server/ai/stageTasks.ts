@@ -43,6 +43,22 @@ function summarizeSourcesForPrompt(sources: SourceDocument[]): string {
     .join('\n\n---\n\n');
 }
 
+function summarizeTemplateFieldsForPrompt(brief: CourseBrief): string {
+  const entries = Object.entries(brief.templateFieldValues || {}).filter(([, val]) => {
+    const clean = String(val || '').trim();
+    return (
+      clean.length > 0 &&
+      !/^\[insert\b/i.test(clean) &&
+      !/^\{\{.*\}\}$/.test(clean)
+    );
+  });
+  if (entries.length === 0) return 'No custom template field overrides provided.';
+  return entries
+    .map(([k, v]) => `- ${k}: ${String(v).trim().slice(0, 260)}`)
+    .join('\n')
+    .slice(0, 1800);
+}
+
 /* ============================================================================
  * 1. ANALYSE SOURCE DOCUMENT & DETECT CONFLICTS
  * ============================================================================ */
@@ -285,17 +301,18 @@ export async function proposeCurriculumWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
-    maxTokens: 3200,
+    maxTokens: 3600,
     timeoutMs: 40000,
     systemInstruction: `You are a Principal Curriculum Architect for eStudy South Africa.
-CRITICAL CURRICULUM PRESERVATION, SEQUENCING & DURATION RULES:
+CRITICAL CURRICULUM PRESERVATION, SEQUENCING & INSTRUCTIONAL DEPTH RULES:
 1. Every subject topic supplied in the brief and sources is AUTHORITATIVE. NEVER silently omit, replace, or over-generalise required subject matter.
-2. Sequence modules logically from foundational principles -> core workflows -> applied practice -> synthesis/governance, with zero generic padding or repetitive module themes.
-3. Do NOT force every course into 3 modules or a generic AI/SOP structure. Adapt module count, titles, and sequencing to the actual subject, declared duration (${params.brief.estimatedDuration || 'unspecified'}), and learner level (${params.brief.experienceLevel}).
-4. Reconcile total lesson durationMinutes across all modules PLUS estimated assessment time so the sum aligns cleanly with the declared course duration (${params.brief.estimatedDuration || 'unspecified'}). Explicitly explain this time budget in rationale.
-5. If AI integration mode is "none", do NOT inject AI modules or AI topics.
-6. If QCTO module pattern is enabled (${params.brief.saCompliance?.qctoModulePattern ? 'YES' : 'NO'}), tag modules appropriately as "Knowledge Module", "Practical Skill Module", or "Work Experience Module"; otherwise use "Standard Module".
-7. Build an exhaustive coverageChecks array comparing EVERY supplied topic against your proposed curriculum (status: "mapped", "omitted", "generalised", "clarification_needed", or "recommended").
+2. Sequence modules in a clear capability progression: Foundational Theory & Frameworks -> Core Diagnostic & Practitioner Techniques -> High-Stakes / Complex Workplace Scenarios -> Integration, Ethical Governance & Workplace Transfer. Ensure zero generic padding or repetitive module themes.
+3. For each module, design 2–4 well-scoped topics each with 3–5 concrete, teachable subtopics (not vague placeholders), and 2–4 tightly focused lessons with actionable purposes and precise domain keyTerms (frameworks, mechanisms, protocols).
+4. Do NOT force every course into 3 modules or a generic AI/SOP structure. Adapt module count, titles, and sequencing to the actual subject, declared duration (${params.brief.estimatedDuration || 'unspecified'}), and learner level (${params.brief.experienceLevel}).
+5. Reconcile total lesson durationMinutes across all modules PLUS estimated assessment time so the sum aligns cleanly with the declared course duration (${params.brief.estimatedDuration || 'unspecified'}). Explicitly explain this time budget in rationale.
+6. If AI integration mode is "none", do NOT inject AI modules or AI topics.
+7. If QCTO module pattern is enabled (${params.brief.saCompliance?.qctoModulePattern ? 'YES' : 'NO'}), tag modules appropriately as "Knowledge Module", "Practical Skill Module", or "Work Experience Module"; otherwise use "Standard Module".
+8. Build an exhaustive coverageChecks array comparing EVERY supplied topic against your proposed curriculum (status: "mapped", "omitted", "generalised", "clarification_needed", or "recommended").
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
     prompt: `Design the Stage 2 Curriculum Architecture for:
@@ -310,7 +327,10 @@ Duration: ${params.brief.estimatedDuration || 'To Be Confirmed'}
 AI Integration Mode: ${params.brief.aiIntegrationMode} (${params.brief.aiIntegrationRequirements || 'None'})
 Learning Requirements: ${params.brief.learningRequirements}
 SA Compliance: ${JSON.stringify(params.brief.saCompliance)}
-Requested Module Count: ${params.desiredModuleCount || 'Choose optimal count for scope & duration (typically 3-6)'}
+Requested Module Count: ${params.desiredModuleCount || 'Choose optimal count for scope & duration (typically 4-6 progressive modules)'}
+
+TEMPLATE CONTEXT NOTES:
+${summarizeTemplateFieldsForPrompt(params.brief)}
 
 EXPLICIT SUPPLIED TOPICS TO PRESERVE:
 ${JSON.stringify(uniqueTopics)}
@@ -332,12 +352,12 @@ Return JSON matching:
       "qctoModuleType": "Standard Module",
       "purpose": "Specific module purpose",
       "objectives": ["Module objective 1", "Module objective 2"],
-      "competencies": ["Workplace competency 1"],
+      "competencies": ["Observable workplace competency 1"],
       "topics": [
-        { "id": "top-1-1", "title": "Topic title", "subtopics": ["Subtopic A", "Subtopic B"] }
+        { "id": "top-1-1", "title": "Topic title", "subtopics": ["Subtopic A", "Subtopic B", "Subtopic C"] }
       ],
       "lessons": [
-        { "id": "les-1-1", "title": "Lesson title", "durationMinutes": 35, "purpose": "What this lesson teaches", "keyTerms": ["Term 1", "Term 2"] }
+        { "id": "les-1-1", "title": "Specific action-oriented lesson title", "durationMinutes": 35, "purpose": "What exact capability, framework, or protocol this lesson teaches", "keyTerms": ["Named Framework", "Domain Term 2", "Term 3"] }
       ]
     }
   ],
@@ -452,19 +472,21 @@ export async function generateOutcomesWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
-    maxTokens: 2400,
+    maxTokens: 2700,
     timeoutMs: 36000,
-    systemInstruction: `You are an instructional design specialist writing measurable learning outcomes.
+    systemInstruction: `You are an instructional design specialist writing high-rigour, measurable learning outcomes.
 RULES:
-- Use measurable Bloom's taxonomy action verbs (e.g., Calculate, Diagnose, Demonstrate, Formulate, Evaluate, Implement, Inspect, Resolve).
+- Use measurable Bloom's taxonomy action verbs across Apply, Analyze, Evaluate, and Create where appropriate (e.g., Diagnose, Reframe, Formulate, De-escalate, Audit, Calculate, Execute, Evaluate, Implement).
 - NEVER write vague outcomes starting with "Understand", "Know", "Learn about", or "Appreciate" without demonstrable performance criteria.
-- Connect every outcome to concrete workplace performance for "${params.brief.targetJobRoles || params.brief.targetAudience}".
+- Connect every outcome to concrete, observable workplace behaviour, deliverable, or interpersonal performance for "${params.brief.targetJobRoles || params.brief.targetAudience}" under realistic constraints.
+- Generate 2–3 distinct module outcomes per module covering both conceptual/diagnostic mastery and practical workplace execution.
 - Keep outcomes realistic for "${params.brief.estimatedDuration || 'the programme duration'}".
 - If SA NQF alignment is enabled (${params.brief.saCompliance?.enabled ? `NQF ${params.brief.saCompliance.nqfLevel || 'Unspecified'}` : 'Not enabled'}), reflect cognitive complexity WITHOUT inventing qualification codes or unit standards.
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
     prompt: `Generate measurable Course-Level and Module-Level Learning Outcomes for:
 Course: ${params.brief.title} (${params.brief.industryDomain})
+Workplace Problem: ${params.brief.workplaceProblem}
 Level: ${params.brief.experienceLevel} | Duration: ${params.brief.estimatedDuration}
 SA Compliance: ${JSON.stringify(params.brief.saCompliance)}
 
@@ -539,20 +561,20 @@ export async function designAssessmentsWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     maxTokens: 3200,
-    timeoutMs: 42000,
+    timeoutMs: 38000,
     systemInstruction: `You are an Assessment Architect for eStudy South Africa.
-Design a rigorous, balanced assessment strategy BEFORE course content is written.
+Design a rigorous, balanced, workplace-authentic assessment strategy BEFORE course content is written.
 CRITICAL RULES:
-1. Distinguish between Knowledge Assessment ("knowledge") and Practical Competence ("practical").
+1. Distinguish between Knowledge Assessment ("knowledge") and Practical Competence ("practical"). Include at least 1 formative and 1 practical/summative check per module plus a cross-module capstone synthesis where appropriate.
 2. STRICT WEIGHTING MATH: knowledgeWeightPercent + practicalWeightPercent MUST equal 100. The sum of weightingPercent across ALL items MUST equal 100. The sum of weightingPercent for "knowledge" items MUST equal knowledgeWeightPercent, and the sum of weightingPercent for "practical" items MUST equal practicalWeightPercent. Never allow weighting totals to mismatch.
 3. Treat passRequirementPercent, knowledgeWeightPercent, and practicalWeightPercent as AI-PROPOSED recommendations subject to client/stakeholder confirmation unless explicitly mandated in the brief. State clearly in strategySummary whether thresholds remain proposed pending client approval.
 4. Include an explicit realistic durationMinutes for every assessment item and ensure strategySummary states the exact same passRequirementPercent and Knowledge/Practical weight split.
 5. AUDIENCE SUITABILITY: Match task format strictly to target audience/roles ("${params.brief.targetJobRoles || params.brief.targetAudience}", level: "${params.brief.experienceLevel}"). For Executive, Board, Director, or non-technical decision-maker cohorts, NEVER mandate writing Python/Pandas/Fairlearn/SQL code; instead assess governance interpretation, vendor evaluation, risk-threshold sign-off, ethical impact review, and executive decision memos.
-6. STRONG MCQ DESIGN: Every "mcq" or "multi_response" item MUST have at least 4 distinct, plausible workplace options grounded in realistic misconceptions. NEVER use "All of the above" or "None of the above". Ensure correctIndices are valid 0-based indices within options.
-7. LEARNER VS ASSESSOR SEPARATION: Keep learner-facing "instructions" and "promptOrQuestion" clean without leaking answers; place scoring rules and exemplar answers strictly in "modelAnswer", "markingGuide", and "rubric".
+6. STRONG MCQ DESIGN: Every "mcq" or "multi_response" item MUST present a realistic workplace micro-scenario and 4 distinct, plausible workplace options grounded in common practitioner misconceptions. NEVER use "All of the above" or "None of the above". Ensure correctIndices are valid 0-based indices within options.
+7. LEARNER VS ASSESSOR SEPARATION & MULTI-CRITERION RUBRICS: Keep learner-facing "instructions" and "promptOrQuestion" clean without leaking answers; place scoring rules and exemplar answers strictly in "modelAnswer", "markingGuide", and "rubric". Every practical/open-ended assessment MUST include a multi-criterion rubric (3–4 distinct measurable criteria summing to 100%, never a lazy 1-row rubric).
 8. Use diverse formats from: "mcq", "multi_response", "matching", "sequencing", "short_answer", "case_study", "branching_scenario", "problem_solving", "practical_task", "competency_demo", "reflection".
 9. EVERY outcome ID across courseOutcomes and moduleOutcomes MUST be mapped via outcomeIds to at least one assessment item!
-10. Every item MUST include: objective, instructions, promptOrQuestion, modelAnswer, explanation, feedbackCorrect, feedbackIncorrect, markingGuide, and a 100%-weighted evaluation rubric for practical/open items.
+10. Every item MUST include: objective, instructions, promptOrQuestion, modelAnswer, explanation (diagnosing common errors), feedbackCorrect, feedbackIncorrect, markingGuide, and a 100%-weighted evaluation rubric for practical/open items.
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
     prompt: `Design Stage 4 Assessment Plan for:
@@ -561,6 +583,8 @@ Duration: ${params.brief.estimatedDuration || 'Unspecified'}
 Target Roles: ${params.brief.targetJobRoles || params.brief.targetAudience}
 Experience Level: ${params.brief.experienceLevel}
 Learning Requirements: ${params.brief.learningRequirements}
+Template Assessment Context:
+${summarizeTemplateFieldsForPrompt(params.brief)}
 
 Modules:
 ${JSON.stringify(params.curriculum.modules.map(m => ({ id: m.id, title: m.title, order: m.order })))}
@@ -579,29 +603,41 @@ Return JSON:
       "id": "assess-1",
       "moduleId": "mod-1",
       "title": "Assessment title",
-      "type": "mcq",
-      "assessmentDomain": "knowledge",
-      "classification": "formative",
+      "type": "branching_scenario | case_study | practical_task | competency_demo | mcq",
+      "assessmentDomain": "knowledge | practical",
+      "classification": "formative | summative",
       "outcomeIds": ["mo-1-1"],
       "weightingPercent": 10,
       "durationMinutes": 20,
       "objective": "What this assessment verifies",
       "instructions": "Clear instructions for learner",
-      "promptOrQuestion": "Detailed question, scenario, or task prompt",
+      "promptOrQuestion": "Detailed workplace scenario, dialogue excerpt, or structured task prompt",
       "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctIndices": [1],
       "matchingPairs": [],
       "sequenceSteps": [],
-      "modelAnswer": "Complete model answer or correct option explanation",
-      "explanation": "Why this assesses the concept",
+      "modelAnswer": "Complete model answer or correct option explanation with reasoning",
+      "explanation": "Why this assesses the concept and why common distractors fail",
       "feedbackCorrect": "Constructive confirmation feedback",
-      "feedbackIncorrect": "Diagnostic remediation feedback",
-      "markingGuide": "Assessor scoring criteria",
+      "feedbackIncorrect": "Diagnostic remediation feedback pointing to specific skill adjustment",
+      "markingGuide": "Assessor scoring criteria and evidence checklist",
       "rubric": [
         {
-          "criterion": "Technical accuracy / Execution standard",
-          "weightPercent": 100,
+          "criterion": "Criterion 1: Diagnostic / Conceptual Accuracy",
+          "weightPercent": 35,
           "competentStandard": "Observable competent performance",
+          "notYetCompetentIndicator": "Indicator requiring remediation"
+        },
+        {
+          "criterion": "Criterion 2: Practical Workplace Execution / Communication",
+          "weightPercent": 40,
+          "competentStandard": "Observable competent execution",
+          "notYetCompetentIndicator": "Indicator requiring remediation"
+        },
+        {
+          "criterion": "Criterion 3: Ethical / Policy / Context Alignment",
+          "weightPercent": 25,
+          "competentStandard": "Observable ethical/governance compliance",
           "notYetCompetentIndicator": "Indicator requiring remediation"
         }
       ]
@@ -646,17 +682,17 @@ export async function generateModuleContentWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     timeoutMs: 42000,
-    maxTokens: 4200,
+    maxTokens: 5600,
     systemInstruction: `You are a senior subject-matter educator authoring Module ${params.modulePlan.order} of "${params.brief.title}" for "${params.brief.targetAudience}" (${params.brief.experienceLevel}).
 NON-NEGOTIABLE QUALITY, LEGAL & TECHNICAL ACCURACY STANDARDS:
-1. Teach EVERY topic, subtopic, and lesson in the approved module plan with authentic subject depth.
+1. Teach EVERY topic, subtopic, and lesson in the approved module plan with authoritative practitioner depth (9–10/10 textbook + workshop manual quality).
 2. ${aiRule}
 3. AUDIENCE SUITABILITY: Match activities strictly to "${params.brief.targetJobRoles || params.brief.targetAudience}" (${params.brief.experienceLevel}). For Executive, Board, Director, or non-technical decision-maker audiences, keep mandatory exercises focused on executive interpretation, risk governance, and vendor interrogation — NEVER assign mandatory Python/Fairlearn/SQL coding unless explicitly tagged "[Optional Technical Appendix]".
 4. SOUTH AFRICAN LEGAL PRECISION: When citing POPIA (Act 4 of 2013), use verified sections accurately (Accountability s8; Processing Limitation s9–12, noting s11(1)(a)–(f) has SIX lawful grounds — consent is NOT the only lawful justification; Purpose Specification s13–14; Further Processing s15; Information Quality s16; Openness s17–18; Security Safeguards s19–22; Data Subject Participation s23–25; Automated Decision-Making s71). Always write PEPUDA's exact title: "Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000". Distinguish statute vs regulatory guidance vs governance codes (e.g. King IV), and include an educational non-legal-advice disclaimer when discussing legal duties.
 5. NO FABRICATED EVIDENCE: NEVER invent statistics, percentages, ZAR savings, or real company success stories. Any illustrative numerical or workplace scenario NOT backed by a supplied verified source MUST be explicitly labelled "Illustrative hypothetical scenario (not empirical data)".
 6. AI/ML TECHNICAL PRECISION: Never equate raw model confidence scores to calibrated probability without explaining empirical calibration; never present AUC > 0.8 as a universal readiness rule without prevalence, operating threshold, and asymmetric error cost context; distinguish statistical confidence intervals from prediction intervals and model uncertainty; never claim SHAP values prove real-world causation (SHAP measures correlational feature attribution).
-7. ANTI-REPETITION & COMMERCIAL DEPTH: Teach with real mechanisms, concrete workedExamples (at least 1 substantive step-by-step workplace example per lesson), and specific guidedActivity/practicalApplication tasks. NEVER pad with generic AI phrases ("in today's fast-paced world", "delve into", "game-changer", "ever-evolving landscape") and NEVER echo module outcomes verbatim or repeat material from other modules (${otherModuleTitles || 'none'}).
-8. LEARNER VS FACILITATOR SEPARATION & STRONG KNOWLEDGE CHECKS: Keep learner tasks/questions separate from case study facilitatorNotes and scenario modelDebriefs. Every knowledge check MUST have 4 distinct plausible options without "All/None of the above" and a valid 0-based correctIndex.
+7. AUTHORITATIVE DEPTH & ANTI-REPETITION: Ground every lesson in named, recognised domain frameworks/models (e.g., Mayer-Salovey, Goleman, RULER, SBI, NVC, Edmondson for EQ/Leadership; NIST/ISO/DAMA/COSO/King IV/OHSA for governance/technical domains) with structured subheadings ("### Why This Matters in Practice", "### Core Framework & Mechanics", "### Step-by-Step Workplace Protocol", "### What Fails in Practice & Common Pitfalls"), at least 2 concrete workedExamples (including before-vs-after dialogue, audit, or step-by-step workings), and specific timed guidedActivity/practicalApplication tasks. NEVER pad with generic AI phrases ("in today's fast-paced world", "delve into", "game-changer", "ever-evolving landscape") and NEVER echo module outcomes verbatim or repeat material from other modules (${otherModuleTitles || 'none'}).
+8. MODULE RICHNESS QUOTAS: Produce 2 substantive workplaceCaseStudies, 3–4 realistic scenarios (including "Workplace", "Branching / Decision", and "AI Application" where AI mode allows), and 5 diagnostic knowledgeChecks with 4 distinct plausible options without "All/None of the above" and a valid 0-based correctIndex.
 9. Accessibility & Citation Honesty: Cite supplied sources inline (e.g. [Source 1]) where supported. Include descriptive alt captions ("This diagram illustrates...") when referencing any visual/diagram. Tag sourceClaims accurately ("VERIFIED", "NEEDS REVIEW", or "UNSUPPORTED").
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
@@ -668,6 +704,8 @@ COURSE BRIEF:
 - Purpose: ${params.brief.purpose}
 - Language: ${params.brief.language}
 - Learning Requirements: ${params.brief.learningRequirements}
+- Template Field Guidance:
+${summarizeTemplateFieldsForPrompt(params.brief)}
 
 APPROVED MODULE PLAN:
 ${JSON.stringify(params.modulePlan)}
@@ -687,22 +725,25 @@ Return JSON matching:
   "moduleId": "${params.modulePlan.id}",
   "moduleNumber": ${params.modulePlan.order},
   "title": "${params.modulePlan.title}",
-  "introduction": "Engaging module introduction linking to workplace need and module outcomes",
+  "introduction": "Engaging 2-paragraph module introduction linking to workplace need, prior modules, and module outcomes",
   "learningObjectives": ${JSON.stringify(modOutcomes.map(o => `${o.code}: ${o.statement}`))},
-    "lessons": [
+  "lessons": [
     {
       "id": "les-content-1",
       "lessonPlanId": "matching lesson id from plan",
       "outcomeIds": ${JSON.stringify([...modOutcomes.map(o => o.id), ...params.outcomes.courseOutcomes.map(o => o.id)])},
       "title": "Exact lesson title",
       "durationMinutes": 35,
-      "explanation": "Rich, clear, subject-specific teaching prose (280-450 words) with structured subheadings, mechanics, equations/rules if technical, and common misconceptions",
+      "explanation": "Authoritative, clear teaching prose (550-800 words) using ### subheadings (Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, What Fails in Practice)",
       "keyTerminology": [{ "term": "Term", "definition": "Accurate domain definition" }],
-      "workedExamples": ["Detailed worked example or step-by-step demonstration"],
-      "practicalApplication": "Concrete workplace application for target roles",
-      "guidedActivity": "Structured hands-on learner activity",
+      "workedExamples": [
+        "Example 1 — Step-by-step workplace demonstration / dialogue / calculation",
+        "Example 2 — Before vs After / Counter-example showing common mistake vs mastery"
+      ],
+      "practicalApplication": "Concrete 48-hour workplace transfer protocol for target roles",
+      "guidedActivity": "Timed structured hands-on learner exercise with deliverable and self-check criteria",
       "sourceClaims": [
-        { "id": "clm-1", "claim": "Key technical or regulatory statement made in this lesson", "sourceTitle": "Source name or General Practice", "status": "NEEDS REVIEW" }
+        { "id": "clm-1", "claim": "Key technical, behavioural, or regulatory statement made in this lesson", "sourceTitle": "Source name or General Practice", "status": "NEEDS REVIEW" }
       ],
       "editStatus": "ai_draft"
     }
@@ -711,35 +752,35 @@ Return JSON matching:
     {
       "id": "cs-1",
       "title": "Domain case study title",
-      "background": "Realistic workplace situation and data/context",
-      "analysisQuestions": ["Question 1", "Question 2"],
-      "facilitatorNotes": "Model analysis points"
+      "background": "Detailed workplace situation, characters, constraints, and decision stakes (labelled Illustrative hypothetical scenario if fictional)",
+      "analysisQuestions": ["Diagnostic question 1", "Intervention design question 2", "Governance/ethics question 3"],
+      "facilitatorNotes": "Comprehensive model analysis points and debrief pitfalls"
     }
   ],
   "scenarios": [
     {
       "id": "sc-1",
       "title": "Scenario title",
-      "contextType": "Workplace",
+      "contextType": "Workplace | Branching / Decision | AI Application",
       "situation": "Realistic role scenario",
       "challenge": "Specific dilemma or operational constraint",
-      "decisionPrompt": "What should the learner decide or do next?",
-      "modelDebrief": "Expert reasoning and consequence analysis",
-      "keyTakeaway": "Core principle"
+      "decisionPrompt": "What should the learner decide or say next?",
+      "modelDebrief": "Expert reasoning, verbatim response or protocol, and consequence analysis",
+      "keyTakeaway": "Core transferable principle"
     }
   ],
   "knowledgeChecks": [
     {
       "id": "kc-1",
-      "question": "Concept/application question testing content taught in this module",
+      "question": "Scenario-anchored application question testing this module",
       "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctIndex": 1,
-      "explanation": "Why correct option works and distractors fail",
+      "explanation": "Why correct option works and why each distractor reflects a common misconception",
       "outcomeCode": "MLO-1.1"
     }
   ],
-  "summary": "Concise synthesis of module takeaways",
-  "furtherLearningResources": ["Verified resource or recommended reading"],
+  "summary": "Substantive synthesis linking module protocols to on-the-job execution",
+  "furtherLearningResources": ["Verified framework, book, or regulatory guidance reference"],
   "editStatus": "ai_draft"
 }`,
   });
@@ -804,67 +845,124 @@ export async function generateModuleScaffoldWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     timeoutMs: 32000,
-    maxTokens: 2400,
-    systemInstruction: `You are a senior educator authoring the module overview, workplace case studies, scenarios, and knowledge checks for Module ${params.modulePlan.order} of "${params.brief.title}" (${params.brief.experienceLevel}).
+    maxTokens: 3600,
+    systemInstruction: `You are a Principal Instructional Designer authoring the module overview, workplace case studies, multi-type scenarios, and applied knowledge checks for Module ${params.modulePlan.order} of "${params.brief.title}" (${params.brief.experienceLevel}).
 ${aiRule}
-Tailor scenarios to "${params.brief.industryDomain}" and roles "${params.brief.targetJobRoles || params.brief.targetAudience}" in a South African workplace context. Do not duplicate other modules (${otherModuleTitles || 'none'}).
+Tailor scenarios and case studies to "${params.brief.industryDomain}" and roles "${params.brief.targetJobRoles || params.brief.targetAudience}" in a South African workplace context. Do not duplicate other modules (${otherModuleTitles || 'none'}).
+REQUIRED MODULE DEPTH QUOTAS:
+1. "workplaceCaseStudies": Produce **2 rich, distinct workplace case studies** with realistic South African organisational context, named stakeholder tensions, 3 incisive analysisQuestions, and thorough facilitatorNotes.
+2. "scenarios": Produce **3–4 distinct scenarios** spanning "Workplace" (day-to-day operational/interpersonal dilemma), "Branching / Decision" (moment-of-truth choice with trade-offs), and ${params.brief.aiIntegrationMode === 'none' ? 'an additional "Workplace" cross-team escalation scenario' : '"AI Application" (authentic AI workflow or governance dilemma)'}. Every scenario MUST include concrete decisionPrompt, expert modelDebrief (showing exact recommended dialogue/action and consequences), and crisp keyTakeaway.
+3. "knowledgeChecks": Produce **5 rigorous, scenario-anchored knowledge check questions** spread across the module's outcomes and lessons, each with 4 plausible distinct options (never "All/None of the above") and detailed explanations diagnosing why each distractor fails.
 NON-NEGOTIABLE EVIDENCE & ACCURACY RULES:
-- Never fabricate statistics, percentages, ZAR savings, or real-company case results. Label illustrative workplace scenarios explicitly as "Illustrative hypothetical scenario".
+- Never fabricate statistics, percentages, ZAR savings, or real-company case results. Label illustrative workplace scenarios explicitly as "Illustrative hypothetical scenario (not empirical data)".
 - Ensure any POPIA (Act 4 of 2013) or PEPUDA ("Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000") mentions are exact and educational (not legal advice).
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
-    prompt: `Author the module wrapper (excluding individual lesson essays) for Module ${params.modulePlan.order}: "${params.modulePlan.title}".
-Topics: ${JSON.stringify(params.modulePlan.topics.map(t => t.title))}
-Lessons planned: ${JSON.stringify(params.modulePlan.lessons.map(l => l.title))}
+    prompt: `Author the complete module wrapper (excluding individual lesson essays) for Module ${params.modulePlan.order}: "${params.modulePlan.title}".
+Topics: ${JSON.stringify(params.modulePlan.topics)}
+Lessons planned: ${JSON.stringify(params.modulePlan.lessons.map(l => ({ title: l.title, purpose: l.purpose })))}
 Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ code: o.code, statement: o.statement })))}
 Aligned Assessments: ${JSON.stringify(modAssessments.map(a => ({ title: a.title, type: a.type })))}
+Template Scenario/Ethics Notes:
+${summarizeTemplateFieldsForPrompt(params.brief)}
 Sources: ${summarizeSourcesForPrompt(params.sources)}
 
-Return JSON:
+Return JSON with **2 case studies**, **3–4 scenarios**, and **5 knowledge checks**:
 {
-  "introduction": "Engaging 2-paragraph introduction linking workplace need and module outcomes",
+  "introduction": "Engaging 2-paragraph introduction framing real workplace stakes, prior module connections, and module outcomes",
   "learningObjectives": ${JSON.stringify(modOutcomes.map(o => `${o.code}: ${o.statement}`))},
   "workplaceCaseStudies": [
     {
       "id": "cs-${params.modulePlan.order}-1",
-      "title": "Domain case study title",
-      "background": "Realistic workplace situation and data/context",
-      "analysisQuestions": ["Question 1", "Question 2"],
-      "facilitatorNotes": "Model analysis points"
+      "title": "Case Study 1 Title",
+      "background": "Rich situational narrative with stakeholder dynamics, constraints, and decision stakes (Illustrative hypothetical scenario)",
+      "analysisQuestions": ["Diagnostic root-cause question", "Intervention / action design question", "Ethical / risk mitigation question"],
+      "facilitatorNotes": "Comprehensive model analysis points, blind spots to probe, and benchmark action steps"
+    },
+    {
+      "id": "cs-${params.modulePlan.order}-2",
+      "title": "Case Study 2 Title",
+      "background": "Distinct second workplace situation testing advanced/cross-functional transfer (Illustrative hypothetical scenario)",
+      "analysisQuestions": ["Question 1", "Question 2", "Question 3"],
+      "facilitatorNotes": "Comprehensive model analysis points"
     }
   ],
   "scenarios": [
     {
       "id": "sc-${params.modulePlan.order}-1",
-      "title": "Scenario title",
+      "title": "Scenario 1 Title",
       "contextType": "Workplace",
-      "situation": "Realistic role scenario",
+      "situation": "Realistic day-to-day role situation",
       "challenge": "Specific dilemma or operational constraint",
-      "decisionPrompt": "What should the learner decide or do next?",
-      "modelDebrief": "Expert reasoning and consequence analysis",
+      "decisionPrompt": "What should the learner decide or say next?",
+      "modelDebrief": "Expert reasoning, specific recommended action/script, and consequence analysis",
       "keyTakeaway": "Core principle"
+    },
+    {
+      "id": "sc-${params.modulePlan.order}-2",
+      "title": "Scenario 2 Title",
+      "contextType": "Branching / Decision",
+      "situation": "High-stakes interpersonal or operational pressure point",
+      "challenge": "Competing priorities or emotional/compliance trigger",
+      "decisionPrompt": "Which response option de-escalates and resolves the issue cleanly?",
+      "modelDebrief": "Comparison of impulsive vs principled path and exact next step",
+      "keyTakeaway": "Decision rule"
+    },
+    {
+      "id": "sc-${params.modulePlan.order}-3",
+      "title": "Scenario 3 Title",
+      "contextType": ${params.brief.aiIntegrationMode === 'none' ? '"Workplace"' : '"AI Application"'},
+      "situation": "Complex cross-team or technology-assisted workplace situation",
+      "challenge": "Boundary, accuracy, bias, or accountability tension",
+      "decisionPrompt": "How should the practitioner verify, intervene, or communicate?",
+      "modelDebrief": "Clear governance and human-judgment resolution",
+      "keyTakeaway": "Accountability principle"
     }
   ],
   "knowledgeChecks": [
     {
       "id": "kc-${params.modulePlan.order}-1",
-      "question": "Concept/application question testing this module",
+      "question": "Scenario-based knowledge check 1",
       "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctIndex": 0,
-      "explanation": "Why correct option works and distractors fail",
+      "explanation": "Why correct option works and why distractors fail",
       "outcomeCode": ${JSON.stringify(modOutcomes[0]?.code || 'MLO-1')}
     },
     {
       "id": "kc-${params.modulePlan.order}-2",
-      "question": "Second applied knowledge check question",
+      "question": "Applied diagnostic question 2",
       "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctIndex": 1,
       "explanation": "Clear explanation",
       "outcomeCode": ${JSON.stringify(modOutcomes[Math.min(1, Math.max(0, modOutcomes.length - 1))]?.code || 'MLO-1')}
+    },
+    {
+      "id": "kc-${params.modulePlan.order}-3",
+      "question": "Misconception-testing question 3",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 2,
+      "explanation": "Clear explanation",
+      "outcomeCode": ${JSON.stringify(modOutcomes[0]?.code || 'MLO-1')}
+    },
+    {
+      "id": "kc-${params.modulePlan.order}-4",
+      "question": "Workplace protocol sequencing/choice question 4",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 3,
+      "explanation": "Clear explanation",
+      "outcomeCode": ${JSON.stringify(modOutcomes[Math.min(1, Math.max(0, modOutcomes.length - 1))]?.code || 'MLO-1')}
+    },
+    {
+      "id": "kc-${params.modulePlan.order}-5",
+      "question": "Ethics/governance or integration question 5",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 1,
+      "explanation": "Clear explanation",
+      "outcomeCode": ${JSON.stringify(modOutcomes[0]?.code || 'MLO-1')}
     }
   ],
-  "summary": "Concise synthesis of module takeaways",
-  "furtherLearningResources": ["Recommended reading or verifiable standard"]
+  "summary": "Substantive synthesis linking module frameworks, scenarios, and workplace transfer",
+  "furtherLearningResources": ["Verifiable foundational text, framework, or regulatory guidance (never fabricated links)"]
 }`,
   });
 
@@ -906,23 +1004,36 @@ export async function generateSingleLessonWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     timeoutMs: 32000,
-    maxTokens: 2200,
-    systemInstruction: `You are a senior subject-matter educator writing a single high-rigour lesson for "${params.brief.title}" (${params.brief.experienceLevel}, audience: "${params.brief.targetAudience}").
+    maxTokens: 2800,
+    systemInstruction: `You are a Principal Instructional Author writing a flagship, 9–10/10 publication-grade lesson for "${params.brief.title}" (${params.brief.experienceLevel}, audience: "${params.brief.targetAudience}").
 ${aiRule}
 QUALITY, LEGAL & TECHNICAL GUARDRAILS:
 - Audience Alignment: Match complexity and guidedActivity to "${params.brief.targetJobRoles || params.brief.targetAudience}". For Executive/Board/Leadership audiences, avoid mandatory coding/Python exercises; focus on strategic oversight, governance checklists, and vendor interrogation.
 - South African Law: Use exact POPIA Act 4 of 2013 sections (s8 Accountability, s11(1)(a)-(f) six lawful grounds beyond consent alone, s16 Information Quality, s19-22 Security Safeguards, s23-25 Participation, s71 Automated Decision-Making) and exact PEPUDA title ("Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000"), with an educational non-legal-advice caveat.
-- Anti-Fabrication: Never invent financial savings or statistics; explicitly label illustrative examples as "Illustrative hypothetical scenario" unless backed by a supplied verified source (cite inline as [Source N]).
+- Anti-Fabrication: Never invent financial savings or statistics; explicitly label illustrative examples as "Illustrative hypothetical scenario (not empirical data)" unless backed by a supplied verified source (cite inline as [Source N]).
 - ML Accuracy: Distinguish confidence scores vs model calibration, explain AUC context dependence, separate confidence intervals from prediction intervals, and describe SHAP as associative feature contribution (not causation).
-- Instructional Depth: Write substantive explanation prose (320-480 words), include at least 1 concrete step-by-step workedExample, and avoid generic AI clichés ("delve into", "game-changer", "fast-paced world") or merely echoing outcome statements.
-- Accessibility: Use structured headings, concise paragraphs, and plain-text descriptive alt captions ("This diagram illustrates...") for any visual. Tag sourceClaims honestly ("VERIFIED", "NEEDS REVIEW", or "UNSUPPORTED").
+- Authoritative Instructional Depth (TARGET 550–800 WORDS IN explanation):
+  Structure "explanation" with crisp Markdown subheadings:
+  1. "### Why This Matters in Practice" (real workplace cost/stakes of getting this wrong vs right)
+  2. "### Core Framework & Operational Mechanics" (anchor in named, recognised frameworks/research models for this domain — e.g. for Emotional Intelligence/Leadership use Mayer-Salovey, Goleman, Brackett RULER, Edmondson Psychological Safety, SBI Feedback, Nonviolent Communication; for technical/compliance domains use their canonical mechanisms & formulas — without inventing empirical stats)
+  3. "### Step-by-Step Workplace Protocol" (clear numbered execution protocol or behavioural script)
+  4. "### What Fails in Practice & Common Pitfalls" (diagnose 2–3 subtle practitioner traps and how to correct them)
+- Rich Practical Transfer:
+  - Provide **at least 2 distinct substantive "workedExamples"** (Example 1: complete step-by-step workplace demonstration/dialogue/calculation; Example 2: realistic "Before vs After" or counter-example contrast showing exact behavioural/technical shift).
+  - Write a specific, timed "guidedActivity" (objective, clear step-by-step instructions, expected output/deliverable, and self-check rubric).
+  - Write a concrete "practicalApplication" telling "${params.brief.targetJobRoles || params.brief.targetAudience}" how to apply this within 48 hours on the job.
+  - Include 3–5 accurate "keyTerminology" entries.
+  - Zero generic AI clichés ("delve into", "game-changer", "fast-paced world", "ever-evolving landscape").
+- Accessibility: Concise readable paragraphs, plain-text descriptive alt captions ("This diagram illustrates...") for any visual. Tag sourceClaims honestly ("VERIFIED", "NEEDS REVIEW", or "UNSUPPORTED").
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
     prompt: `Author Lesson ${params.lessonIndex + 1} inside Module ${params.modulePlan.order} ("${params.modulePlan.title}").
 Course Domain: ${params.brief.industryDomain} | Purpose: ${params.brief.purpose}
-Module Topics: ${JSON.stringify(params.modulePlan.topics.map(t => t.title))}
+Module Topics & Subtopics: ${JSON.stringify(params.modulePlan.topics)}
 Lesson Plan: ${JSON.stringify(params.lessonPlan)}
 Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ id: o.id, code: o.code, statement: o.statement })))}
+Template Pedagogical/Domain Context:
+${summarizeTemplateFieldsForPrompt(params.brief)}
 Sources: ${summarizeSourcesForPrompt(params.sources)}
 
 Return JSON:
@@ -932,13 +1043,20 @@ Return JSON:
   "outcomeIds": ${JSON.stringify(fallbackOutcomeIds)},
   "title": ${JSON.stringify(params.lessonPlan.title)},
   "durationMinutes": ${Number(params.lessonPlan.durationMinutes) || 35},
-  "explanation": "Rich, clear teaching prose (320-480 words) with structured subheadings, core principles/equations, and common misconceptions",
-  "keyTerminology": [{ "term": "Term", "definition": "Accurate domain definition" }],
-  "workedExamples": ["Detailed step-by-step worked example or demonstration"],
-  "practicalApplication": "Concrete workplace application for ${params.brief.targetJobRoles || params.brief.targetAudience}",
-  "guidedActivity": "Structured hands-on learner activity",
+  "explanation": "Substantive 550-800 word teaching essay formatted with ### Why This Matters in Practice, ### Core Framework & Operational Mechanics, ### Step-by-Step Workplace Protocol, and ### What Fails in Practice & Common Pitfalls",
+  "keyTerminology": [
+    { "term": "Term 1", "definition": "Accurate, actionable domain definition" },
+    { "term": "Term 2", "definition": "Accurate, actionable domain definition" },
+    { "term": "Term 3", "definition": "Accurate, actionable domain definition" }
+  ],
+  "workedExamples": [
+    "Example 1 — Step-by-step workplace demonstration / script / calculation (labelled Illustrative hypothetical scenario if fictional)",
+    "Example 2 — Before vs After / Common Trap Correction showing ineffective vs mastery response"
+  ],
+  "practicalApplication": "Specific 48-hour workplace transfer protocol and observable success indicator for ${params.brief.targetJobRoles || params.brief.targetAudience}",
+  "guidedActivity": "Timed structured exercise (e.g. 15–20 min): Objective -> Inputs/Prompts -> Deliverable -> Self-Check Criteria",
   "sourceClaims": [
-    { "id": "clm-${params.lessonIndex + 1}-1", "claim": "Key statement taught", "sourceTitle": "Source name or General Practice", "status": "NEEDS REVIEW" }
+    { "id": "clm-${params.lessonIndex + 1}-1", "claim": "Key domain, framework, or regulatory statement taught", "sourceTitle": "Source name or General Practice", "status": "NEEDS REVIEW" }
   ],
   "editStatus": "ai_draft"
 }`,
@@ -1073,13 +1191,14 @@ export async function regenerateComponentWithAI(params: {
     timeoutMs: 32000,
     systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
 Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules.
-If regenerating a knowledge_check, provide 4 distinct plausible workplace options without "All/None of the above" and a valid 0-based correctIndex.
-If regenerating a lesson, write substantive prose (280+ words), at least one realistic workedExample, and avoid generic AI clichés.
+- If regenerating a knowledge_check, provide 4 distinct plausible workplace options without "All/None of the above", a valid 0-based correctIndex, and diagnostic explanation showing why each distractor fails.
+- If regenerating a lesson, write authoritative structured prose (550–800 words with ### subheadings covering Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, and What Fails in Practice), include at least 2 distinct workedExamples (including a before-vs-after or counter-example), a timed guidedActivity, and zero generic AI clichés.
+- If regenerating a case_study or scenario, elevate realism with clear workplace constraints, stakeholder dynamics, 3+ analysisQuestions or clear decisionPrompt, and thorough facilitatorNotes / modelDebrief.
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON matching the exact schema of the target object.`,
     prompt: `Course Brief: ${params.project.brief.title} | Audience: ${params.project.brief.targetAudience} | Level: ${params.project.brief.experienceLevel}
 Module ${modPlan.order}: ${modPlan.title}
-Developer Revision Request: ${params.instruction || 'Improve clarity, technical depth, workplace realism, and alignment to module outcomes.'}
+Developer Revision Request: ${params.instruction || 'Elevate depth, named frameworks, practical realism, worked examples, and alignment to module outcomes to 10/10 executive workshop standard.'}
 
 Current ${params.targetType} JSON to improve (preserve "id"):
 ${JSON.stringify(promptItem, null, 2)}

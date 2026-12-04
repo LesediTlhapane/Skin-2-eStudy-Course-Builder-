@@ -215,7 +215,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     </button>
                   )}
 
-                  {perms.canCreateOrDeleteCourse && onOpenLocalMigration && (
+                  {perms.canCreateOrDeleteCourse && pendingLocalMigrationCount > 0 && onOpenLocalMigration && (
                     <button
                       type="button"
                       onClick={() => {
@@ -228,11 +228,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                         <CloudUpload className="w-3.5 h-3.5 text-primary" />
                         <span>Migrate Local Courses</span>
                       </span>
-                      {pendingLocalMigrationCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">
-                          {pendingLocalMigrationCount}
-                        </span>
-                      )}
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">
+                        {pendingLocalMigrationCount}
+                      </span>
                     </button>
                   )}
 

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
 import { useTenant } from './context/TenantContext';
 import { useV2Store } from './hooks/useV2Store';
@@ -13,10 +13,16 @@ import { CompanySettingsModal } from './components/CompanySettingsModal';
 import { LocalMigrationModal } from './components/LocalMigrationModal';
 
 import { getRolePermissions } from './utils/rbac';
-import { getBackgroundAssetSrc } from './utils/brandTheme';
+import {
+  BACKGROUND_ROTATION_INTERVAL_MS,
+  getBackgroundAssetSrc,
+  getNextBackgroundAssetId,
+  type BackgroundAssetId,
+} from './utils/brandTheme';
 
 export default function App() {
   const {
+    isClientSupabaseConfigured,
     isInitializing,
     isTenantLoading,
     hasLoadedTenantContext,
@@ -41,6 +47,7 @@ export default function App() {
     companyId: activeCompany?.id || null,
     accessToken,
     isCloudMode: Boolean(session && activeCompany),
+    isCloudAuthEnabled: isClientSupabaseConfigured,
   });
 
   const [isNewCourseModalOpen, setIsNewCourseModalOpen] = useState(false);
@@ -66,6 +73,41 @@ export default function App() {
     }
     void proceed();
   };
+
+  const [activeBackgroundId, setActiveBackgroundId] = useState<BackgroundAssetId>(
+    backgroundSettings.imageId
+  );
+
+  useEffect(() => {
+    setActiveBackgroundId(backgroundSettings.imageId);
+  }, [backgroundSettings.imageId, activeCompany?.id]);
+
+  const shouldAutoRotateBackground = Boolean(
+    session &&
+      activeCompany &&
+      !isPasswordRecoveryMode &&
+      !isPasswordSetupMode &&
+      !isCompanySettingsOpen &&
+      backgroundSettings.imageId !== 'none' &&
+      backgroundSettings.autoRotate !== false
+  );
+
+  useEffect(() => {
+    if (!shouldAutoRotateBackground) return;
+    const timer = setInterval(() => {
+      setActiveBackgroundId(prev => getNextBackgroundAssetId(prev));
+    }, BACKGROUND_ROTATION_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [shouldAutoRotateBackground]);
+
+  useEffect(() => {
+    if (!shouldAutoRotateBackground || typeof Image === 'undefined') return;
+    const nextSrc = getBackgroundAssetSrc(getNextBackgroundAssetId(activeBackgroundId));
+    if (nextSrc) {
+      const preload = new Image();
+      preload.src = nextSrc;
+    }
+  }, [shouldAutoRotateBackground, activeBackgroundId]);
 
   const isLoadingCompanyWorkspace = Boolean(
     session &&
@@ -97,9 +139,12 @@ export default function App() {
   const activeTemplate = store.activeProject
     ? store.allTemplates.find(t => t.id === store.activeProject?.templateId)
     : undefined;
-  const backgroundSrc = getBackgroundAssetSrc(backgroundSettings.imageId);
+  const effectiveBackgroundId = isCompanySettingsOpen
+    ? backgroundSettings.imageId
+    : activeBackgroundId;
+  const backgroundSrc = getBackgroundAssetSrc(effectiveBackgroundId);
   const backgroundOpacity =
-    backgroundSettings.imageId === 'none'
+    effectiveBackgroundId === 'none'
       ? 0
       : Math.max(0, Math.min(40, backgroundSettings.opacity)) / 100;
 
@@ -117,7 +162,7 @@ export default function App() {
             onError={e => {
               (e.currentTarget as HTMLImageElement).style.display = 'none';
             }}
-            className="w-full h-full object-cover object-center transition-opacity duration-200"
+            className="w-full h-full object-cover object-center transition-opacity duration-500"
             style={{ opacity: backgroundOpacity }}
           />
         </div>
@@ -425,7 +470,10 @@ export default function App() {
       {perms.canCreateOrDeleteCourse && (
         <LocalMigrationModal
           isOpen={isLocalMigrationOpen}
+          activeCompanyId={activeCompany.id}
           companyName={activeCompany.companyName}
+          cloudProjects={store.projects}
+          cloudTemplates={store.customTemplates}
           readLocalBackup={readLocalBackupSnapshot}
           onClose={() => setIsLocalMigrationOpen(false)}
           onMigrationComplete={store.reloadCloudWorkspace}

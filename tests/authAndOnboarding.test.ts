@@ -182,6 +182,76 @@ describe('Priority 1 — Authentication, Invitations & Email Verification', () =
     expect(blockedRes.status).toBe(429);
     expect(blockedRes.headers['retry-after']).toBeDefined();
   });
+
+  it('issues signed workspace invite codes, blocks privilege escalation, rejects tampered codes, and assigns newly registered users to the issuing company', async () => {
+    const { app, env } = createTestApp(50);
+
+    // Non-admin Author cannot mint invite codes
+    const authorForbidden = await request(app)
+      .post('/api/v2/tenant/invite-code')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID)
+      .send({ role: 'author' });
+    expect(authorForbidden.status).toBe(403);
+
+    // Company Admin cannot mint a company_admin invite code (privilege cap)
+    const escalateDenied = await request(app)
+      .post('/api/v2/tenant/invite-code')
+      .set('Authorization', 'Bearer token-admin-a')
+      .set('X-Company-Id', COMPANY_A_ID)
+      .send({ role: 'company_admin' });
+    expect(escalateDenied.status).toBe(400);
+
+    // Admin mints a signed invite code for Company B (reviewer)
+    const codeRes = await request(app)
+      .post('/api/v2/tenant/invite-code')
+      .set('Authorization', 'Bearer token-admin-b')
+      .set('X-Company-Id', COMPANY_B_ID)
+      .send({ role: 'reviewer' });
+    expect(codeRes.status).toBe(201);
+    expect(codeRes.body.inviteCode).toMatch(/^EST1\./);
+    expect(codeRes.body.role).toBe('reviewer');
+
+    // Tampered invite code is rejected during registration
+    const tamperedCode = `${codeRes.body.inviteCode.slice(0, -4)}XXXX`;
+    const tamperedRes = await request(app)
+      .post('/api/v2/auth/register-user')
+      .send({
+        email: 'tampered.joiner@beta.test',
+        fullName: 'Tampered Joiner',
+        password: 'StrongPassword#2026',
+        inviteCode: tamperedCode,
+      });
+    expect(tamperedRes.status).toBe(400);
+
+    // Valid invite code registers brand-new user directly linked to Company B as reviewer
+    const regWithCodeRes = await request(app)
+      .post('/api/v2/auth/register-user')
+      .send({
+        email: 'invited.reviewer@beta.test',
+        fullName: 'Invited Reviewer',
+        password: 'StrongPassword#2026',
+        inviteCode: codeRes.body.inviteCode,
+      });
+    expect(regWithCodeRes.status).toBe(201);
+    expect(regWithCodeRes.body.assignedCompanyId).toBe(COMPANY_B_ID);
+
+    // Simulate user verifying email and signing in -> lands strictly inside Company B as reviewer
+    env.verifyUserEmail('invited.reviewer@beta.test');
+    const acceptRes = await request(app)
+      .post('/api/v2/tenant/invitations/accept')
+      .set('Authorization', 'Bearer token-invited.reviewer@beta.test');
+    expect(acceptRes.status).toBe(200);
+    expect(acceptRes.body.activatedMembershipsCount).toBe(1);
+
+    const meRes = await request(app)
+      .get('/api/v2/tenant/me')
+      .set('Authorization', 'Bearer token-invited.reviewer@beta.test');
+    expect(meRes.status).toBe(200);
+    expect(meRes.body.activeCompany.id).toBe(COMPANY_B_ID);
+    expect(meRes.body.activeRole).toBe('reviewer');
+    expect(meRes.body.memberships.some((m: any) => m.companyId === COMPANY_A_ID)).toBe(false);
+  });
 });
 
 describe('Priority 2 — Production Rate Limiting Configuration & Fail-Closed Enforcement', () => {
