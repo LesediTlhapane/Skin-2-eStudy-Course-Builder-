@@ -103,6 +103,7 @@ async function executeWithBannedOutputGuard<T>(params: {
   label: string;
   checkToBeConfirmedInLearnerCopy?: boolean;
   maxRetries?: number;
+  deadlineAt?: number;
   runAttempt: (correctionNote?: string) => Promise<{ rawText: string; parsed: T }>;
 }): Promise<{ rawText: string; parsed: T }> {
   const maxRetries = params.maxRetries ?? 2;
@@ -110,6 +111,9 @@ async function executeWithBannedOutputGuard<T>(params: {
   let lastHits: string[] = [];
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0 && params.deadlineAt && params.deadlineAt - Date.now() < 9000) {
+      break;
+    }
     const result = await params.runAttempt(correctionNote);
     const hits = findBannedPlaceholderStrings(result.rawText, {
       checkToBeConfirmedInLearnerCopy: params.checkToBeConfirmedInLearnerCopy,
@@ -674,13 +678,20 @@ ${buildCompliancePackPromptBlock(params.brief)}
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`;
 
-  const runPrompt = async (correctionNote?: string) => {
+  const deadlineAt = Date.now() + 44000;
+
+  const runPrompt = async (correctionNote?: string, budgetOverrideMs?: number) => {
+    const remainingMs = deadlineAt - Date.now();
+    const attemptTimeoutMs = Math.min(
+      budgetOverrideMs ?? 26000,
+      Math.max(10000, remainingMs - 2000)
+    );
     const res = await aiRouter.execute({
       provider: params.provider,
       model: params.model,
       responseFormat: 'json',
-      maxTokens: 3200,
-      timeoutMs: 38000,
+      maxTokens: params.provider === 'gemini' ? 8192 : 3200,
+      timeoutMs: attemptTimeoutMs,
       systemInstruction: buildSystemInstruction(),
       prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Design Stage 4 Assessment Plan for:
 Course: ${params.brief.title} (${params.brief.industryDomain})
@@ -689,7 +700,7 @@ Target Roles: ${params.brief.targetJobRoles || params.brief.targetAudience}
 Experience Level: ${params.brief.experienceLevel}
 Learning Requirements: ${params.brief.learningRequirements}
 Template Assessment Context:
-${summarizeTemplateFieldsForPrompt(params.brief)}
+${summarizeTemplateFieldsForPrompt(params.brief).slice(0, 1400)}
 
 Modules:
 ${JSON.stringify(activeModules.map(m => ({ id: m.id, title: m.title, order: m.order })))}
@@ -697,6 +708,7 @@ ${JSON.stringify(activeModules.map(m => ({ id: m.id, title: m.title, order: m.or
 All Approved Outcomes (EVERY outcome ID must be assessed):
 ${JSON.stringify(compactOutcomes)}
 
+Keep MCQ stems crisp (20-35 words) and feedback/marking guides 1-2 sentences so all 13+ items complete cleanly without truncation.
 Return JSON matching this shape:
 {
   "strategySummary": "<string>",
@@ -744,7 +756,9 @@ Return JSON matching this shape:
   const { parsed } = await executeWithBannedOutputGuard<any>({
     label: 'Stage 4 assessment plan',
     checkToBeConfirmedInLearnerCopy: true,
-    runAttempt: runPrompt,
+    maxRetries: 1,
+    deadlineAt,
+    runAttempt: note => runPrompt(note),
   });
 
   let normalized = normalizeAssessmentPlanOutput(parsed, params.outcomes);
@@ -755,7 +769,8 @@ Return JSON matching this shape:
 
   if (shouldEnforceContract) {
     const firstCheck = validateAssessmentStrategyContract(normalized, params.brief);
-    if (!firstCheck.passed) {
+    const remainingBudgetMs = deadlineAt - Date.now();
+    if (!firstCheck.passed && remainingBudgetMs >= 14000) {
       try {
         const retryNote = `ASSESSMENT CONTRACT CORRECTIONS REQUIRED:\n${firstCheck.violations
           .map(i => `- ${i}`)
@@ -763,7 +778,13 @@ Return JSON matching this shape:
         const { parsed: retryParsed } = await executeWithBannedOutputGuard<any>({
           label: 'Stage 4 assessment plan (contract repair)',
           checkToBeConfirmedInLearnerCopy: true,
-          runAttempt: note => runPrompt(note ? `${retryNote}\n${note}` : retryNote),
+          maxRetries: 0,
+          deadlineAt,
+          runAttempt: note =>
+            runPrompt(
+              note ? `${retryNote}\n${note}` : retryNote,
+              Math.min(22000, Math.max(10000, deadlineAt - Date.now() - 2000))
+            ),
         });
         const retryNormalized = normalizeAssessmentPlanOutput(retryParsed, params.outcomes);
         const retryCheck = validateAssessmentStrategyContract(retryNormalized, params.brief);
@@ -771,7 +792,7 @@ Return JSON matching this shape:
           normalized = retryNormalized;
         }
       } catch {
-        // Keep initial normalized output if retry fails cleanly
+        // Keep initial normalized output if retry fails cleanly within budget
       }
     }
   }
@@ -1159,6 +1180,9 @@ export async function generateLessonCoreWithAI(params: {
   outcomes: LearningOutcomesPlan;
   sources: SourceDocument[];
   previousLessonSummaries?: string[];
+  timeoutMs?: number;
+  maxTokens?: number;
+  deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
 }): Promise<{ rawText: string; parsed: any }> {
@@ -1185,14 +1209,21 @@ export async function generateLessonCoreWithAI(params: {
   return executeWithBannedOutputGuard<any>({
     label: `Lesson "${params.lessonPlan.title}" (Core)`,
     checkToBeConfirmedInLearnerCopy: true,
+    maxRetries: params.deadlineAt ? 1 : 2,
+    deadlineAt: params.deadlineAt,
     runAttempt: async correctionNote => {
+      const budgetRemaining = params.deadlineAt ? params.deadlineAt - Date.now() : 60000;
+      const effectiveTimeout = Math.min(
+        params.timeoutMs ?? 60000,
+        Math.max(9000, budgetRemaining - 2000)
+      );
       const res = await aiRouter.execute({
         provider: params.provider,
         model: params.model,
         taskCategory: 'long_form_content',
         responseFormat: 'json',
-        timeoutMs: 60000,
-        maxTokens: 6000,
+        timeoutMs: effectiveTimeout,
+        maxTokens: params.maxTokens ?? 6000,
         systemInstruction: `You are a Principal Instructional Author writing Part 1 (Core Subject Explanation & Key Terminology) of a flagship lesson for "${params.brief.title}" (${params.brief.experienceLevel}, audience: "${params.brief.targetAudience}").
 ${aiRule}
 PART 1 FOCUS (CORE TEACHING ESSAY & GLOSSARY):
@@ -1258,6 +1289,9 @@ export async function generateLessonPracticeWithAI(params: {
   };
   sources: SourceDocument[];
   previousLessonSummaries?: string[];
+  timeoutMs?: number;
+  maxTokens?: number;
+  deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
 }): Promise<{
@@ -1282,14 +1316,21 @@ export async function generateLessonPracticeWithAI(params: {
   const { parsed } = await executeWithBannedOutputGuard<any>({
     label: `Lesson "${params.lessonPlan.title}" (Practice & Worked Examples)`,
     checkToBeConfirmedInLearnerCopy: true,
+    maxRetries: params.deadlineAt ? 1 : 2,
+    deadlineAt: params.deadlineAt,
     runAttempt: async correctionNote => {
+      const budgetRemaining = params.deadlineAt ? params.deadlineAt - Date.now() : 60000;
+      const effectiveTimeout = Math.min(
+        params.timeoutMs ?? 60000,
+        Math.max(8000, budgetRemaining - 2000)
+      );
       const res = await aiRouter.execute({
         provider: params.provider,
         model: params.model,
         taskCategory: 'long_form_content',
         responseFormat: 'json',
-        timeoutMs: 60000,
-        maxTokens: 5000,
+        timeoutMs: effectiveTimeout,
+        maxTokens: params.maxTokens ?? 5000,
         systemInstruction: `You are a Principal Instructional Author writing Part 2 (Worked Examples, Guided Activity, and 48-Hour Practical Application) for Lesson "${params.lessonPlan.title}" inside "${params.brief.title}".
 PART 2 STRICT CONTRACT:
 1. "workedExamples": Array of AT LEAST 2 rich, concrete demonstrations (>= 40 words each), including complete input -> execution -> output steps AND a before-vs-after or flawed-output-vs-corrected-output contrast.
@@ -1348,6 +1389,8 @@ export async function generateSingleLessonWithAI(params: {
   sources: SourceDocument[];
   previousLessonSummaries?: string[];
   enforceQualityContract?: boolean;
+  timeoutMs?: number;
+  deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
 }): Promise<GeneratedLessonContent> {
@@ -1390,6 +1433,8 @@ export async function generateSingleLessonWithAI(params: {
       },
       sources: params.sources,
       previousLessonSummaries: params.previousLessonSummaries,
+      timeoutMs: params.timeoutMs,
+      deadlineAt: params.deadlineAt,
       provider: params.provider,
       model: params.model,
     });
@@ -1409,22 +1454,25 @@ export async function generateSingleLessonWithAI(params: {
     fallbackOutcomeIds
   );
 
-  // Enforce Lesson Quality Contract on split-generated lessons (at most ONE targeted auto-rewrite)
-  if (!hasMonolithicPayload || params.enforceQualityContract) {
+  // Enforce Lesson Quality Contract on split-generated lessons (at most ONE targeted auto-rewrite when time budget permits)
+  const remainingForRepair = params.deadlineAt ? params.deadlineAt - Date.now() : 60000;
+  if ((!hasMonolithicPayload || params.enforceQualityContract) && remainingForRepair >= 13000) {
     const contract = validateLessonQualityContract(normalized, params.brief);
     if (!contract.passed) {
       const { parsed: repairedRaw } = await executeWithBannedOutputGuard<any>({
         label: `Lesson "${params.lessonPlan.title}" contract repair`,
         checkToBeConfirmedInLearnerCopy: true,
         maxRetries: 1,
+        deadlineAt: params.deadlineAt,
         runAttempt: async correctionNote => {
+          const budgetNow = params.deadlineAt ? params.deadlineAt - Date.now() : 60000;
           const res = await aiRouter.execute({
             provider: params.provider,
             model: params.model,
             taskCategory: 'long_form_content',
             responseFormat: 'json',
-            timeoutMs: 60000,
-            maxTokens: 7000,
+            timeoutMs: Math.min(params.timeoutMs ?? 60000, Math.max(9000, budgetNow - 2000)),
+            maxTokens: params.timeoutMs ? 4800 : 7000,
             systemInstruction: `You are repairing specific Quality Contract defects in a Stage 5 lesson for "${params.brief.title}".
 CRITICAL RULE: Fix ONLY the listed violations while preserving all strong, compliant sections cleanly. NEVER include placeholders or "To Be Confirmed" / "Not Applicable." in learner-facing text. Return ONLY valid JSON matching the exact lesson schema.`,
             prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Fix ONLY these Quality Contract violations:
@@ -1588,6 +1636,8 @@ export async function regenerateComponentWithAI(params: {
   moduleId: string;
   targetId?: string;
   instruction?: string;
+  timeoutMs?: number;
+  deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
 }): Promise<{ updatedItem: any }> {
@@ -1633,13 +1683,16 @@ export async function regenerateComponentWithAI(params: {
   const { parsed: rawUpdated } = await executeWithBannedOutputGuard<any>({
     label: `regenerate ${params.targetType}`,
     checkToBeConfirmedInLearnerCopy: true,
+    maxRetries: params.deadlineAt ? 1 : 2,
+    deadlineAt: params.deadlineAt,
     runAttempt: async correctionNote => {
+      const budgetRemaining = params.deadlineAt ? params.deadlineAt - Date.now() : 32000;
       const res = await aiRouter.execute({
         provider: params.provider,
         model: params.model,
         responseFormat: 'json',
         maxTokens: targetMaxTokens,
-        timeoutMs: 32000,
+        timeoutMs: Math.min(params.timeoutMs ?? 32000, Math.max(8000, budgetRemaining - 2000)),
         systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
 Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules. NEVER leave placeholder strings or "To Be Confirmed" / "Not Applicable." inside learner-facing text.
 - If regenerating a knowledge_check, provide 4 distinct plausible workplace options without "All/None of the above", a valid 0-based correctIndex, and diagnostic explanation showing why each distractor fails.
@@ -1724,7 +1777,11 @@ export async function expandTemplateStubsWithAI(params: {
   updatedContent: CourseProject['content'];
   expandedCount: number;
   remainingNeedsAuthoring: TemplateImportExpansionStub[];
+  clearedLessonPlanIds: string[];
+  errors: string[];
+  lastError?: any;
 }> {
+  const deadlineAt = Date.now() + 45000;
   const nextContent: CourseProject['content'] = JSON.parse(
     JSON.stringify(
       params.project.content || {
@@ -1734,11 +1791,49 @@ export async function expandTemplateStubsWithAI(params: {
       }
     )
   );
+  nextContent.modules = Array.isArray(nextContent.modules) ? nextContent.modules : [];
   let expandedCount = 0;
   const remainingNeedsAuthoring: TemplateImportExpansionStub[] = [];
+  const clearedLessonPlanIds = new Set<string>();
+  const errors: string[] = [];
+  let lastError: any;
   const keyTermQueueByMod = new Map<string, TemplateImportExpansionStub[]>();
 
-  for (const stub of params.expansionQueue || []) {
+  const ensureModContent = (modPlan: CurriculumModulePlan): GeneratedModuleContent => {
+    const existing = nextContent.modules.find(
+      m => m.moduleId === modPlan.id || m.moduleNumber === modPlan.order
+    );
+    if (existing) {
+      if (existing.moduleId !== modPlan.id) {
+        existing.moduleId = modPlan.id;
+      }
+      return existing;
+    }
+    const modOutcomes = (params.project.outcomes?.moduleOutcomes || []).filter(
+      o => o.moduleId === modPlan.id
+    );
+    const created: GeneratedModuleContent = {
+      id: generateUniqueId('cm'),
+      moduleId: modPlan.id,
+      moduleNumber: modPlan.order,
+      title: modPlan.title,
+      introduction: modPlan.purpose || `${modPlan.title} workplace learning module.`,
+      learningObjectives: modOutcomes.map(o => `${o.code}: ${o.statement}`),
+      lessons: [],
+      scenarios: [],
+      workplaceCaseStudies: [],
+      knowledgeChecks: [],
+      summary: '',
+      furtherLearningResources: [],
+      editStatus: 'ai_draft',
+    };
+    nextContent.modules.push(created);
+    return created;
+  };
+
+  const queue = params.expansionQueue || [];
+  for (let qIdx = 0; qIdx < queue.length; qIdx++) {
+    const stub = queue[qIdx];
     if (stub.targetType === 'key_term') {
       const arr = keyTermQueueByMod.get(stub.moduleId) || [];
       arr.push(stub);
@@ -1746,21 +1841,27 @@ export async function expandTemplateStubsWithAI(params: {
       continue;
     }
 
-    const modPlan = (params.project.curriculum?.modules || []).find(
-      m => m.id === stub.moduleId || m.order === stub.moduleOrder
-    );
-    const modContent = (nextContent.modules || []).find(
-      m => m.moduleId === stub.moduleId || m.moduleNumber === stub.moduleOrder
-    );
-    if (!modPlan || !modContent) {
+    if (Date.now() > deadlineAt - 8000) {
       remainingNeedsAuthoring.push(stub);
       continue;
     }
 
+    const modPlan = (params.project.curriculum?.modules || []).find(
+      m => m.id === stub.moduleId || m.order === stub.moduleOrder
+    );
+    if (!modPlan) {
+      remainingNeedsAuthoring.push(stub);
+      continue;
+    }
+    const modContent = ensureModContent(modPlan);
+
     try {
       if (stub.targetType === 'lesson') {
         const idx = modContent.lessons.findIndex(
-          l => l.id === stub.targetId || l.lessonPlanId === stub.targetId || l.title === stub.title
+          l =>
+            l.id === stub.targetId ||
+            l.lessonPlanId === stub.targetId ||
+            l.title.toLowerCase() === stub.title.toLowerCase()
         );
         const existingLesson = idx >= 0 ? modContent.lessons[idx] : undefined;
         const planIdx = modPlan.lessons.findIndex(
@@ -1796,20 +1897,26 @@ export async function expandTemplateStubsWithAI(params: {
           outcomes: params.project.outcomes,
           sources: params.project.sources || [],
           previousLessonSummaries: priorLessonSummaries,
+          timeoutMs: 22000,
+          deadlineAt,
           provider: params.provider,
           model: params.model,
         });
 
+        const resolvedPlanId = existingLesson?.lessonPlanId || lessonPlan.id;
         const finalLesson: GeneratedLessonContent = {
           ...expandedLesson,
           id: existingLesson?.id || expandedLesson.id,
-          lessonPlanId: existingLesson?.lessonPlanId || lessonPlan.id,
+          lessonPlanId: resolvedPlanId,
           needsAuthoring: false,
         };
         if (idx >= 0) {
           modContent.lessons[idx] = finalLesson;
         } else {
           modContent.lessons.push(finalLesson);
+        }
+        if (resolvedPlanId) {
+          clearedLessonPlanIds.add(resolvedPlanId);
         }
         expandedCount++;
       } else if (stub.targetType === 'scenario') {
@@ -1830,6 +1937,8 @@ export async function expandTemplateStubsWithAI(params: {
           moduleId: modPlan.id,
           targetId: modContent.scenarios[scIdx].id,
           instruction: `Expand this imported scenario stub using the full brief and template field context (${stub.templateFieldContext || modPlan.purpose}). Provide realistic role, objective, constraints, concrete situation, challenge, decisionPrompt, decisionOptions, recommendedAction, modelDebrief, commonMistakes, and keyTakeaway.`,
+          timeoutMs: 20000,
+          deadlineAt,
           provider: params.provider,
           model: params.model,
         });
@@ -1856,6 +1965,8 @@ export async function expandTemplateStubsWithAI(params: {
           moduleId: modPlan.id,
           targetId: modContent.workplaceCaseStudies[csIdx].id,
           instruction: `Expand this imported case study stub using the full brief and template field context (${stub.templateFieldContext || modPlan.purpose}). Provide a multi-sentence narrative background paragraph (>= 60 words), named stakeholders, dataPoints (explicitly labelled hypothetical if fictional), 3 incisive analysisQuestions, and thorough facilitatorNotes.`,
+          timeoutMs: 20000,
+          deadlineAt,
           provider: params.provider,
           model: params.model,
         });
@@ -1865,34 +1976,41 @@ export async function expandTemplateStubsWithAI(params: {
         };
         expandedCount++;
       }
-    } catch {
+    } catch (err: any) {
+      lastError = err;
+      errors.push(`${stub.title}: ${String(err?.message || 'AI expansion failed')}`);
       remainingNeedsAuthoring.push(stub);
     }
   }
 
   for (const [modId, termStubs] of keyTermQueueByMod.entries()) {
-    const modPlan = (params.project.curriculum?.modules || []).find(
-      m => m.id === modId || termStubs.some(s => s.moduleOrder === m.order)
-    );
-    const modContent = (nextContent.modules || []).find(
-      m => m.moduleId === modId || termStubs.some(s => s.moduleOrder === m.moduleNumber)
-    );
-    if (!modPlan || !modContent) {
+    if (Date.now() > deadlineAt - 6000) {
       remainingNeedsAuthoring.push(...termStubs);
       continue;
     }
+    const modPlan = (params.project.curriculum?.modules || []).find(
+      m => m.id === modId || termStubs.some(s => s.moduleOrder === m.order)
+    );
+    if (!modPlan) {
+      remainingNeedsAuthoring.push(...termStubs);
+      continue;
+    }
+    const modContent = ensureModContent(modPlan);
 
     try {
       const { parsed } = await executeWithBannedOutputGuard<{ definitions: Array<{ term: string; definition: string }> }>({
         label: `Module ${modPlan.order} key terms`,
         checkToBeConfirmedInLearnerCopy: true,
+        maxRetries: 1,
+        deadlineAt,
         runAttempt: async correctionNote => {
+          const budgetRemaining = Math.max(7000, deadlineAt - Date.now() - 2000);
           const res = await aiRouter.execute({
             provider: params.provider,
             model: params.model,
             responseFormat: 'json',
             maxTokens: 1200,
-            timeoutMs: 24000,
+            timeoutMs: Math.min(20000, budgetRemaining),
             systemInstruction: `Author clear, domain-specific glossary definitions (15–35 words each, free of placeholder text) for terms inside "${params.project.brief.title}" (${params.project.brief.industryDomain}). Return ONLY valid JSON.`,
             prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Module ${modPlan.order}: ${modPlan.title} (${modPlan.purpose})
 Terms needing definitions: ${JSON.stringify(termStubs.map(t => ({ term: t.title, context: t.templateFieldContext })))}
@@ -1941,7 +2059,9 @@ Return JSON:
           }
         }
       }
-    } catch {
+    } catch (err: any) {
+      lastError = err;
+      errors.push(`Key terms M${modPlan.order}: ${String(err?.message || 'AI expansion failed')}`);
       remainingNeedsAuthoring.push(...termStubs);
     }
   }
@@ -1950,6 +2070,9 @@ Return JSON:
     updatedContent: nextContent,
     expandedCount,
     remainingNeedsAuthoring,
+    clearedLessonPlanIds: Array.from(clearedLessonPlanIds),
+    errors,
+    ...(lastError ? { lastError } : {}),
   };
 }
 

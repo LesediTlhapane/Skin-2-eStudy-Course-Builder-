@@ -524,6 +524,14 @@ function pickBestItemIndexForOutcome(
   return fallbackCursor % items.length;
 }
 
+function isNotApplicableModuleLabel(title?: string, purpose?: string): boolean {
+  const isNa = (val?: string) => {
+    const clean = String(val || '').trim().toLowerCase().replace(/[.:\s]+$/, '');
+    return clean === 'not applicable' || clean === 'n/a' || clean === 'na' || clean === 'none';
+  };
+  return isNa(title) || (Boolean(purpose?.trim()) && isNa(purpose));
+}
+
 export function autoFixStage4Assessments(
   project: CourseProject,
   options?: {
@@ -540,21 +548,35 @@ export function autoFixStage4Assessments(
   const courseOutcomeIds = courseOutcomes.map(c => c.id);
   const allOutcomeIds = allOutcomes.map(o => o.id);
 
-  // Build quick lookup of Stage 5 stub lessons so we never strip or falsify needsAuthoring
+  // Build quick lookup of Stage 5 stub vs authored lessons so we never falsify real stubs,
+  // while clearing stale curriculum pl.needsAuthoring when Stage 5 content is already authored.
   const stubLessonPlanIds = new Set<string>();
+  const stubLessonTitleKeys = new Set<string>();
+  const authoredLessonPlanIds = new Set<string>();
+  const authoredLessonTitleKeys = new Set<string>();
+
   for (const cm of project.content?.modules || []) {
+    if (isNotApplicableModuleLabel(cm.title)) continue;
     for (const gl of cm.lessons || []) {
-      if (gl.needsAuthoring && gl.lessonPlanId) {
-        stubLessonPlanIds.add(gl.lessonPlanId);
+      const titleKey = normalizeTitleKey(gl.title);
+      if (gl.needsAuthoring) {
+        if (gl.lessonPlanId) stubLessonPlanIds.add(gl.lessonPlanId);
+        if (gl.id) stubLessonPlanIds.add(gl.id);
+        if (titleKey) stubLessonTitleKeys.add(titleKey);
+      } else if (String(gl.explanation || '').trim().length >= 80) {
+        if (gl.lessonPlanId) authoredLessonPlanIds.add(gl.lessonPlanId);
+        if (titleKey) authoredLessonTitleKeys.add(titleKey);
       }
     }
   }
 
-  // 1. Repair curriculum modules & lessons so no outcome can remain untaught
-  let nextCurriculumModules = (project.curriculum?.modules || []).map(pm => ({
-    ...pm,
-    lessons: Array.isArray(pm.lessons) ? pm.lessons.map(l => ({ ...l })) : [],
-  }));
+  // 1. Repair curriculum modules (dropping empty Not Applicable modules) & lessons so no outcome stays untaught
+  let nextCurriculumModules = (project.curriculum?.modules || [])
+    .filter(pm => !isNotApplicableModuleLabel(pm.title, pm.purpose))
+    .map(pm => ({
+      ...pm,
+      lessons: Array.isArray(pm.lessons) ? pm.lessons.map(l => ({ ...l })) : [],
+    }));
 
   if (nextCurriculumModules.length === 0 && allOutcomes.length > 0) {
     nextCurriculumModules = [
@@ -578,6 +600,19 @@ export function autoFixStage4Assessments(
 
   // Track global lesson signature counts across the course to prevent boilerplate (>3 identical sets)
   const usedSignatures = new Map<string, number>();
+
+  const isPlannedLessonStub = (pl: { id: string; title: string; needsAuthoring?: boolean }) => {
+    const titleKey = normalizeTitleKey(pl.title);
+    if (stubLessonPlanIds.has(pl.id) || (titleKey && stubLessonTitleKeys.has(titleKey))) {
+      return true;
+    }
+    const confirmedAuthoredInContent =
+      authoredLessonPlanIds.has(pl.id) || (titleKey && authoredLessonTitleKeys.has(titleKey));
+    if (confirmedAuthoredInContent) {
+      return false;
+    }
+    return Boolean(pl.needsAuthoring);
+  };
 
   nextCurriculumModules = nextCurriculumModules.map((pm, modIdx) => {
     const modSpecificMos = moduleOutcomes.filter(mo => mo.moduleId === pm.id);
@@ -612,25 +647,32 @@ export function autoFixStage4Assessments(
     };
 
     let nextLessons = pm.lessons.map(pl => {
-      const isStub = Boolean(pl.needsAuthoring || stubLessonPlanIds.has(pl.id));
+      const isStub = isPlannedLessonStub(pl);
       if (isStub) {
         return { ...pl };
       }
-      const cleaned = Array.isArray(pl.outcomeIds)
-        ? Array.from(new Set(pl.outcomeIds.filter(id => validOutcomeIds.has(id))))
+      const basePl =
+        pl.needsAuthoring &&
+        (authoredLessonPlanIds.has(pl.id) ||
+          (normalizeTitleKey(pl.title) && authoredLessonTitleKeys.has(normalizeTitleKey(pl.title))))
+          ? { ...pl, needsAuthoring: false, needsAuthoringReason: undefined }
+          : { ...pl };
+
+      const cleaned = Array.isArray(basePl.outcomeIds)
+        ? Array.from(new Set(basePl.outcomeIds.filter(id => validOutcomeIds.has(id))))
         : [];
       if (cleaned.length > 0) {
         const sig = [...cleaned].sort().join('|');
         const currentSigCount = usedSignatures.get(sig) || 0;
         if (currentSigCount < 3 || allOutcomeIds.length <= 1) {
           usedSignatures.set(sig, currentSigCount + 1);
-          return { ...pl, outcomeIds: cleaned };
+          return { ...basePl, outcomeIds: cleaned };
         }
         // Existing mapping exceeds boilerplate threshold (>3 identical signatures) -> diversify
-        return { ...pl, outcomeIds: pickNonBoilerplateSubset() };
+        return { ...basePl, outcomeIds: pickNonBoilerplateSubset() };
       }
       return {
-        ...pl,
+        ...basePl,
         outcomeIds: pickNonBoilerplateSubset(),
       };
     });
@@ -649,9 +691,7 @@ export function autoFixStage4Assessments(
     }
 
     // Ensure every outcome assigned to this module is taught by at least one authored lesson in the module
-    const authoredLessons = nextLessons.filter(
-      l => !l.needsAuthoring && !stubLessonPlanIds.has(l.id)
-    );
+    const authoredLessons = nextLessons.filter(l => !isPlannedLessonStub(l));
     if (authoredLessons.length > 0) {
       const coveredInMod = new Set(authoredLessons.flatMap(l => l.outcomeIds || []));
       const missingInMod = assignedMoIds.filter(id => !coveredInMod.has(id));
@@ -677,7 +717,7 @@ export function autoFixStage4Assessments(
   const allAuthoredLessons: Array<{ modIdx: number; lessonIdx: number }> = [];
   nextCurriculumModules.forEach((m, modIdx) => {
     m.lessons.forEach((l, lessonIdx) => {
-      if (!l.needsAuthoring && !stubLessonPlanIds.has(l.id)) {
+      if (!isPlannedLessonStub(l)) {
         allAuthoredLessons.push({ modIdx, lessonIdx });
       }
     });
@@ -700,12 +740,12 @@ export function autoFixStage4Assessments(
     });
   }
 
-  // Re-check for any boilerplate collisions introduced by missingInMod merging when alignTo100 or >3
+  // Re-check for any boilerplate collisions introduced by missingInMod merging when >=2 outcomes exist
   if (allOutcomeIds.length >= 2) {
     const sigBuckets = new Map<string, Array<{ modIdx: number; lessonIdx: number }>>();
     nextCurriculumModules.forEach((m, modIdx) => {
       m.lessons.forEach((l, lessonIdx) => {
-        if (l.needsAuthoring || stubLessonPlanIds.has(l.id)) return;
+        if (isPlannedLessonStub(l)) return;
         const ids = (l.outcomeIds || []).filter(id => validOutcomeIds.has(id));
         if (ids.length === 0) return;
         const sig = [...ids].sort().join('|');
@@ -715,20 +755,45 @@ export function autoFixStage4Assessments(
       });
     });
 
-    for (const [, refs] of sigBuckets.entries()) {
+    for (const [oldSig, refs] of sigBuckets.entries()) {
       if (refs.length > 3) {
+        const distinctPool = generateDistinctOutcomeSubsets(
+          allOutcomeIds,
+          allOutcomeIds,
+          refs.length + 4
+        );
         for (let i = 3; i < refs.length; i++) {
           const { modIdx, lessonIdx } = refs[i];
           const target = nextCurriculumModules[modIdx].lessons[lessonIdx];
           const baseIds = target.outcomeIds || [];
-          // Add one distinct outcome from allOutcomeIds to break identical signature without removing coverage
           const extra = allOutcomeIds.find(id => !baseIds.includes(id));
+          let replaced = false;
           if (extra) {
             const candidate = [...baseIds, extra];
             const newSig = [...candidate].sort().join('|');
             if ((sigBuckets.get(newSig)?.length || 0) < 3) {
               target.outcomeIds = candidate;
               sigBuckets.set(newSig, [...(sigBuckets.get(newSig) || []), { modIdx, lessonIdx }]);
+              replaced = true;
+            }
+          }
+          if (!replaced) {
+            const otherLessonsInMod = nextCurriculumModules[modIdx].lessons.filter(
+              (_, lIdx) => lIdx !== lessonIdx
+            );
+            const coveredBySiblings = new Set(otherLessonsInMod.flatMap(s => s.outcomeIds || []));
+            const alt = distinctPool.find(sub => {
+              const sSig = [...sub].sort().join('|');
+              if (sSig === oldSig || (sigBuckets.get(sSig)?.length || 0) >= 3) return false;
+              const modMissingIfChanged = baseIds.filter(
+                id => !sub.includes(id) && !coveredBySiblings.has(id)
+              );
+              return modMissingIfChanged.length === 0;
+            });
+            if (alt) {
+              const altSig = [...alt].sort().join('|');
+              target.outcomeIds = alt;
+              sigBuckets.set(altSig, [...(sigBuckets.get(altSig) || []), { modIdx, lessonIdx }]);
             }
           }
         }
@@ -741,54 +806,79 @@ export function autoFixStage4Assessments(
     nextCurriculumModules
   );
 
-  // 2. Sync Stage 5 content.modules so generated lessons mirror curriculum.modules links cleanly
+  // 2. Sync Stage 5 content.modules so moduleId/lessonPlanId links & outcomes mirror curriculum.modules cleanly
   const contentSignatures = new Map<string, number>();
-  const nextContentModules = (project.content?.modules || []).map(gm => {
-    const matchingPm =
-      nextCurriculumModules.find(pm => pm.id === gm.moduleId) || nextCurriculumModules[0];
-    const pmLessons = matchingPm?.lessons || [];
-    const fallbackModIds = Array.from(
-      new Set([...pmLessons.flatMap(l => l.outcomeIds || []), ...courseOutcomeIds])
-    ).filter(id => validOutcomeIds.has(id));
+  const nextContentModules = (project.content?.modules || [])
+    .filter(gm => !isNotApplicableModuleLabel(gm.title))
+    .map(gm => {
+      const matchingPm =
+        nextCurriculumModules.find(pm => pm.id === gm.moduleId) ||
+        nextCurriculumModules.find(pm => pm.order === gm.moduleNumber) ||
+        nextCurriculumModules.find(
+          pm => normalizeTitleKey(pm.title) && normalizeTitleKey(pm.title) === normalizeTitleKey(gm.title)
+        ) ||
+        nextCurriculumModules[0];
+      const pmLessons = matchingPm?.lessons || [];
+      const fallbackModIds = Array.from(
+        new Set([...pmLessons.flatMap(l => l.outcomeIds || []), ...courseOutcomeIds])
+      ).filter(id => validOutcomeIds.has(id));
+      const extraSubsets = generateDistinctOutcomeSubsets(
+        fallbackModIds,
+        allOutcomeIds,
+        Math.max((gm.lessons || []).length, 4)
+      );
+      let extraCursor = 0;
 
-    const nextGenLessons = (gm.lessons || []).map(gl => {
-      if (gl.needsAuthoring) {
-        return { ...gl };
-      }
-      const cleanedGl = Array.isArray(gl.outcomeIds)
-        ? Array.from(new Set(gl.outcomeIds.filter(id => validOutcomeIds.has(id))))
-        : [];
-      const matchingPl =
-        pmLessons.find(pl => gl.lessonPlanId && pl.id === gl.lessonPlanId) ||
-        pmLessons.find(
-          pl => normalizeTitleKey(pl.title) && normalizeTitleKey(pl.title) === normalizeTitleKey(gl.title)
-        );
-      const plannedIds = (matchingPl?.outcomeIds || []).filter(id => validOutcomeIds.has(id));
+      const nextGenLessons = (gm.lessons || []).map(gl => {
+        const matchingPl =
+          pmLessons.find(pl => gl.lessonPlanId && pl.id === gl.lessonPlanId) ||
+          pmLessons.find(
+            pl => normalizeTitleKey(pl.title) && normalizeTitleKey(pl.title) === normalizeTitleKey(gl.title)
+          );
+        const repairedPlanId = matchingPl?.id || gl.lessonPlanId;
 
-      // Prefer plannedIds if gl was previously empty or shared boilerplate > 3
-      let chosen = plannedIds.length > 0 ? plannedIds : cleanedGl.length > 0 ? cleanedGl : fallbackModIds;
-      if (cleanedGl.length > 0 && plannedIds.length > 0) {
-        const glSig = [...cleanedGl].sort().join('|');
-        if ((contentSignatures.get(glSig) || 0) < 3 && !alignTo100) {
-          chosen = Array.from(new Set([...cleanedGl, ...plannedIds]));
-        } else {
-          chosen = plannedIds;
+        if (gl.needsAuthoring) {
+          return {
+            ...gl,
+            ...(repairedPlanId ? { lessonPlanId: repairedPlanId } : {}),
+          };
         }
-      }
-      const finalSig = [...chosen].sort().join('|');
-      contentSignatures.set(finalSig, (contentSignatures.get(finalSig) || 0) + 1);
+
+        const cleanedGl = Array.isArray(gl.outcomeIds)
+          ? Array.from(new Set(gl.outcomeIds.filter(id => validOutcomeIds.has(id))))
+          : [];
+        const plannedIds = (matchingPl?.outcomeIds || []).filter(id => validOutcomeIds.has(id));
+
+        let chosen =
+          plannedIds.length > 0
+            ? plannedIds
+            : cleanedGl.length > 0
+            ? cleanedGl
+            : extraSubsets[extraCursor++ % extraSubsets.length] || fallbackModIds;
+        if (cleanedGl.length > 0 && plannedIds.length > 0) {
+          const glSig = [...cleanedGl].sort().join('|');
+          if ((contentSignatures.get(glSig) || 0) < 3 && !alignTo100) {
+            chosen = Array.from(new Set([...cleanedGl, ...plannedIds]));
+          } else {
+            chosen = plannedIds;
+          }
+        }
+        const finalSig = [...chosen].sort().join('|');
+        contentSignatures.set(finalSig, (contentSignatures.get(finalSig) || 0) + 1);
+
+        return {
+          ...gl,
+          ...(repairedPlanId ? { lessonPlanId: repairedPlanId } : {}),
+          outcomeIds: chosen,
+        };
+      });
 
       return {
-        ...gl,
-        outcomeIds: chosen,
+        ...gm,
+        ...(matchingPm ? { moduleId: matchingPm.id } : {}),
+        lessons: nextGenLessons,
       };
     });
-
-    return {
-      ...gm,
-      lessons: nextGenLessons,
-    };
-  });
 
   // 3. Repair assessment items: strip stale outcome IDs, fix broken MCQ/multi_response keys,
   // fill evidence/rubrics, and resolve recall_when_practical_expected.

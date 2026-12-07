@@ -38,6 +38,10 @@ import {
   relinkOrphanedContentModules,
 } from '../../utils/stage5Helpers';
 import {
+  collectProjectExpansionStubs,
+  expandStubsInBatches,
+} from '../../utils/stubExpansionClient';
+import {
   applyAllSafeStage5QuickFixes,
   applyStage5QuickFix,
   classifyStage5IssueAction,
@@ -83,6 +87,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const [isDraftingIntro, setIsDraftingIntro] = useState(false);
   const [showWarningsPanel, setShowWarningsPanel] = useState(true);
   const [isExpandingStubs, setIsExpandingStubs] = useState(false);
+  const [stubProgressText, setStubProgressText] = useState<string | null>(null);
   const bulkInFlightRef = useRef(false);
   const introInFlightRef = useRef(false);
   const selectiveInFlightRef = useRef<Set<string>>(new Set());
@@ -146,66 +151,10 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     [project]
   );
 
-  const stage5Stubs = useMemo<TemplateImportExpansionStub[]>(() => {
-    const stubs: TemplateImportExpansionStub[] = [];
-    for (const cm of generatedModules) {
-      const pm = plannedModules.find(m => m.id === cm.moduleId);
-      const moduleOrder = pm?.order ?? cm.moduleNumber;
-      for (const gl of cm.lessons || []) {
-        if (gl.needsAuthoring) {
-          stubs.push({
-            targetType: 'lesson',
-            moduleId: cm.moduleId,
-            moduleOrder,
-            targetId: gl.id,
-            title: gl.title,
-            reason: gl.needsAuthoringReason || 'Imported template lesson stub requires full authoring.',
-            templateFieldContext: gl.sourceSpecContext || pm?.purpose || cm.title,
-          });
-        }
-        for (const kt of gl.keyTerminology || []) {
-          if (kt.needsAuthoring) {
-            stubs.push({
-              targetType: 'key_term',
-              moduleId: cm.moduleId,
-              moduleOrder,
-              targetId: `${gl.id}::${kt.term}`,
-              title: kt.term,
-              reason: 'Key term stub requires plain-language definition.',
-              templateFieldContext: gl.title,
-            });
-          }
-        }
-      }
-      for (const sc of cm.scenarios || []) {
-        if (sc.needsAuthoring) {
-          stubs.push({
-            targetType: 'scenario',
-            moduleId: cm.moduleId,
-            moduleOrder,
-            targetId: sc.id,
-            title: sc.title,
-            reason: sc.needsAuthoringReason || 'Scenario stub requires full situation and model debrief.',
-            templateFieldContext: pm?.purpose || cm.title,
-          });
-        }
-      }
-      for (const cs of cm.workplaceCaseStudies || []) {
-        if (cs.needsAuthoring) {
-          stubs.push({
-            targetType: 'case_study',
-            moduleId: cm.moduleId,
-            moduleOrder,
-            targetId: cs.id,
-            title: cs.title,
-            reason: cs.needsAuthoringReason || 'Case study stub requires background and facilitator guide.',
-            templateFieldContext: pm?.purpose || cm.title,
-          });
-        }
-      }
-    }
-    return stubs;
-  }, [generatedModules, plannedModules]);
+  const stage5Stubs = useMemo<TemplateImportExpansionStub[]>(
+    () => collectProjectExpansionStubs(project),
+    [project]
+  );
 
   const hasUpstreamChange = Boolean(
     generatedModules.length > 0 &&
@@ -818,53 +767,55 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     const queue = subset && subset.length > 0 ? subset : stage5Stubs;
     if (readOnly || isExpandingStubs || queue.length === 0) return;
     setIsExpandingStubs(true);
+    setStubProgressText(`Preparing ${queue.length} stub(s)...`);
     setErrorMsg(null);
     setRegenSuccessMsg(null);
     setBackupNotice(null);
     try {
-      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
-        '/api/v2/templates/expand-stubs',
-        {
-          project: compactProjectForApi(project),
-          expansionQueue: queue,
-          provider: selectedProvider,
-          model: selectedModel,
-        }
-      );
-      if (!res.ok || !data?.success || !data?.updatedContent) {
-        throw new Error(
-          formatAiErrorMessage(
-            res,
-            data,
-            usedBackupModel,
-            'Stub expansion failed. Existing lessons were preserved.'
-          )
+      const result = await expandStubsInBatches({
+        project,
+        queue,
+        provider: selectedProvider,
+        model: selectedModel,
+        autoFixStage4: false,
+        onProgress: info => {
+          if (info.completedBatches < info.totalBatches) {
+            setStubProgressText(
+              `Expanding ${info.currentLabel} (${info.completedBatches + 1}/${info.totalBatches})...`
+            );
+          }
+        },
+        onBatchApplied: (updater, info) => {
+          onUpdateProject(
+            updater,
+            info.batchIndex === 0
+              ? {
+                  trigger: 'ai_generation',
+                  summary: `Expanded Stage 5 stub(s) with AI`,
+                }
+              : undefined
+          );
+        },
+      });
+      if (result.totalExpanded > 0 && result.errors.length === 0) {
+        setRegenSuccessMsg(
+          `Expanded ${result.totalExpanded} stub item(s) with AI.${
+            result.usedBackupModel ? ' (via backup AI model)' : ''
+          }`
         );
+      } else if (result.totalExpanded > 0 && result.errors.length > 0) {
+        setRegenSuccessMsg(
+          `Expanded ${result.totalExpanded} stub item(s) and saved live. ${result.remainingStubs.length} remaining.`
+        );
+        setErrorMsg(result.errors[0]);
+      } else {
+        setErrorMsg(result.errors[0] || 'Unable to expand stubs right now.');
       }
-      onUpdateProject(
-        prev => ({
-          ...prev,
-          content: {
-            ...prev.content,
-            ...data.updatedContent,
-            modules: data.updatedContent.modules || prev.content.modules,
-            approval: { approved: false },
-          },
-        }),
-        {
-          trigger: 'ai_generation',
-          summary: `Expanded ${data.expandedCount || queue.length} Stage 5 stub(s) with AI`,
-        }
-      );
-      setRegenSuccessMsg(
-        `Expanded ${data.expandedCount || 0} stub item(s) with AI.${
-          usedBackupModel ? ' (via backup AI model)' : ''
-        }`
-      );
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to expand stubs right now.');
     } finally {
       setIsExpandingStubs(false);
+      setStubProgressText(null);
     }
   };
 
@@ -1335,7 +1286,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                       )}
                       <span>
                         {isExpandingStubs
-                          ? 'Expanding Stubs...'
+                          ? stubProgressText || 'Expanding Stubs...'
                           : `Expand ${stage5Stubs.length} Stub(s) with AI`}
                       </span>
                     </button>

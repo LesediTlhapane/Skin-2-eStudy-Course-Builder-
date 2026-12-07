@@ -1,6 +1,7 @@
 import type { AIProvider } from '../../types.js';
 import type { AIProviderAdapter, AIRequest, AIResponse } from './types.js';
 import { geminiBackupProvider, openaiBackupProvider } from './backupProvider.js';
+import { isGeminiInCooldown } from './geminiProvider.js';
 import {
   groqProvider,
   GroqAuthError,
@@ -70,6 +71,7 @@ class AIRouter {
   public getConfiguredIndependentBackupAdapters(excludeProvider: AIProvider): AIProviderAdapter[] {
     const candidates = this.backupAdaptersOverride ?? [
       this.adapters.get('gemini')!,
+      this.adapters.get('groq')!,
       this.adapters.get('openai')!,
     ];
     return candidates.filter(a => a && a.provider !== excludeProvider && a.isConfigured());
@@ -85,7 +87,8 @@ class AIRouter {
     if (
       !requested &&
       (taskCategory === 'long_form_content' || taskCategory === 'qa') &&
-      this.adapters.get('gemini')?.isConfigured()
+      this.adapters.get('gemini')?.isConfigured() &&
+      !isGeminiInCooldown()
     ) {
       return 'gemini';
     }
@@ -111,8 +114,13 @@ class AIRouter {
     provider: AIProvider,
     model: string,
     request: AIRequest,
-    initialResponse: AIResponse
+    initialResponse: AIResponse,
+    remainingBudgetMs: number
   ): Promise<AIResponse> {
+    if (remainingBudgetMs < 8000) {
+      return initialResponse;
+    }
+
     // Attempt 1: If Groq truncated and Gemini is configured, escalate to Gemini with expanded token/timeout budget
     const geminiAdapter = this.adapters.get('gemini');
     if (provider !== 'gemini' && geminiAdapter?.isConfigured() && !request.preferBackupModel) {
@@ -122,11 +130,11 @@ class AIRouter {
           provider: 'gemini',
           model: getDefaultModelForProvider('gemini'),
           maxTokens: Math.max(request.maxTokens || 8192, 16384),
-          timeoutMs: Math.max(request.timeoutMs || 45000, 65000),
+          timeoutMs: Math.min(Math.max(request.timeoutMs || 28000, 15000), remainingBudgetMs),
           preferBackupModel: false,
         });
       } catch {
-        // Fall through to continuation on same adapter
+        // Fall through to continuation on same adapter if enough budget remains
       }
     }
 
@@ -147,7 +155,10 @@ class AIRouter {
       model,
       prompt: continuationPrompt,
       maxTokens: expandedTokens,
-      timeoutMs: Math.max(request.timeoutMs || 40000, provider === 'gemini' ? 75000 : 45000),
+      timeoutMs: Math.min(
+        Math.max(request.timeoutMs || 28000, provider === 'gemini' ? 35000 : 28000),
+        Math.max(8000, remainingBudgetMs)
+      ),
     });
 
     if (request.responseFormat !== 'json') {
@@ -160,6 +171,11 @@ class AIRouter {
   }
 
   public async execute(request: AIRequest): Promise<AIResponse> {
+    const startMs = Date.now();
+    const overallDeadlineMs = Math.min(
+      Math.max(request.timeoutMs ? request.timeoutMs + 18000 : 48000, 15000),
+      49000
+    );
     const usageCtx = aiUsageContextStorage.getStore();
     const preferBackupModel = Boolean(request.preferBackupModel || usageCtx?.preferBackupModel);
     const provider = this.resolveProvider(request.provider, request.taskCategory);
@@ -186,16 +202,20 @@ class AIRouter {
       });
 
       if (isFinishReasonTruncated(response.finishReason)) {
-        try {
-          response = await this.recoverTruncatedResponse(
-            adapter,
-            provider,
-            model,
-            request,
-            response
-          );
-        } catch {
-          // Preserve initial response if continuation retry hits transient limit; caller validates JSON
+        const remainingForRecovery = overallDeadlineMs - (Date.now() - startMs);
+        if (remainingForRecovery >= 8000) {
+          try {
+            response = await this.recoverTruncatedResponse(
+              adapter,
+              provider,
+              model,
+              request,
+              response,
+              remainingForRecovery
+            );
+          } catch {
+            // Preserve initial response if continuation retry hits transient limit; caller validates JSON
+          }
         }
       }
 
@@ -209,22 +229,29 @@ class AIRouter {
 
       // Check genuinely independent configured backup providers (Gemini / OpenAI)
       const independentBackups = this.getConfiguredIndependentBackupAdapters(provider);
-      if (independentBackups.length === 0) {
+      const remainingBackupMs = overallDeadlineMs - (Date.now() - startMs);
+      if (independentBackups.length === 0 || remainingBackupMs < 5000) {
         throw primaryErr;
       }
 
       let lastBackupErr: any = null;
       for (const backupAdapter of independentBackups) {
+        const budgetNow = overallDeadlineMs - (Date.now() - startMs);
+        if (budgetNow < 4000) break;
         try {
           const backupResponse = await backupAdapter.execute({
             ...request,
             provider: backupAdapter.provider,
             model: undefined,
-            preferBackupModel: true,
+            preferBackupModel: backupAdapter.provider !== 'groq',
+            maxTokens:
+              backupAdapter.provider === 'groq'
+                ? Math.min(request.maxTokens || 3200, 3200)
+                : request.maxTokens,
             timeoutMs:
               backupAdapter.provider === 'gemini'
-                ? Math.min(Math.max(request.timeoutMs || 45000, 20000), 85000)
-                : Math.min(request.timeoutMs || 20000, 24000),
+                ? Math.min(Math.max(request.timeoutMs || 28000, 12000), Math.max(8000, budgetNow))
+                : Math.min(request.timeoutMs || 20000, Math.max(6000, budgetNow)),
           });
           const enriched: AIResponse = {
             ...backupResponse,

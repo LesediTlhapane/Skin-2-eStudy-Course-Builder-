@@ -156,10 +156,17 @@ export function formatAiErrorMessage(
     );
   }
   if (category === 'provider_capacity') {
+    let cleanRawError = rawError;
+    if (cleanRawError.startsWith('{') || cleanRawError.includes('"error":{')) {
+      const msgMatch = cleanRawError.match(/"message"\s*:\s*"([^"]+)"/);
+      cleanRawError = msgMatch?.[1]
+        ? msgMatch[1].replace(/https?:\/\/\S+/gi, '').replace(/\s+/g, ' ').trim()
+        : 'AI provider quota or rate limit exceeded. Switch models or retry shortly.';
+    }
     const waitSec = Number(data?.providerRetryAfterSeconds);
     const waitNote = Number.isFinite(waitSec) && waitSec > 0 ? ` Retry available in ~${waitSec}s.` : ' Please retry briefly.';
-    return rawError
-      ? `Provider rate limit or capacity reached: ${rawError}${waitNote}${partialSuffix}`
+    return cleanRawError
+      ? `Provider rate limit or capacity reached: ${cleanRawError}${waitNote}${partialSuffix}`
       : `AI provider capacity reached.${waitNote}${partialSuffix}`;
   }
   if (category === 'timeout') {
@@ -209,8 +216,13 @@ export async function apiFetchWithAiBackup<T = any>(
     firstNetworkErr = err;
   }
 
+  const isGatewayOpaque504 =
+    firstRes?.status === 504 && (!firstData || !firstData?.code);
+
   const failureCategory = firstNetworkErr
-    ? 'provider_capacity'
+    ? firstRes?.status === 504
+      ? 'timeout'
+      : 'provider_capacity'
     : classifyAiFailure(firstRes, firstData);
 
   const serverAlreadyExhaustedBackup = Boolean(firstData?.backupAlreadyAttempted);
@@ -220,9 +232,11 @@ export async function apiFetchWithAiBackup<T = any>(
   // Never trigger backup model failover when:
   // - Infra gates (rate limiter, auth outage, concurrency gate, bad API key, invalid/unavailable model config, validation/409) rejected the call
   // - The server already exhausted both primary and backup models/providers within this request
+  // - The reverse proxy already killed the request at its 60s gateway ceiling (opaque 504 without JSON code)
   // - The provider Retry-After exceeds immediate retry budget (>15s)
   const shouldFailoverToBackupModel =
     !serverAlreadyExhaustedBackup &&
+    !isGatewayOpaque504 &&
     !retryWaitTooLong &&
     (Boolean(firstNetworkErr) ||
       failureCategory === 'provider_capacity' ||
@@ -234,6 +248,20 @@ export async function apiFetchWithAiBackup<T = any>(
       data: firstData as T,
       usedBackupModel: false,
       failureCategory,
+    };
+  }
+
+  if (isGatewayOpaque504 && firstRes) {
+    return {
+      res: firstRes,
+      data: {
+        success: false,
+        code: 'AI_SERVER_TIMEOUT',
+        error:
+          'Request timed out at the server gateway (HTTP 504). Try running with a smaller batch or switching to Gemini 4 Hydrogen in the AI model selector.',
+      } as T,
+      usedBackupModel: false,
+      failureCategory: 'timeout',
     };
   }
 

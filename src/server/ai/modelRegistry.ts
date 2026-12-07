@@ -1,6 +1,51 @@
 import type { AIModelMeta, AIProvider } from '../../types.js';
-import { getGroqApiKeys } from './groqProvider.js';
 import { hasIndependentBackupConfigured } from './backupProvider.js';
+
+const GROQ_PLACEHOLDER_KEYS = new Set([
+  'MY_GROQ_API_KEY',
+  'MY_SECOND_GROQ_API_KEY',
+  'MY_BACKUP_GROQ_API_KEY',
+  'YOUR_GROQ_API_KEY',
+]);
+
+export function getGroqApiKeys(): string[] {
+  const rawSources = [
+    process.env.GROQ_API_KEY,
+    process.env.GROQ_API_KEY_2,
+    process.env.GROQ_BACKUP_API_KEY,
+    process.env.GROQ_API_KEY_BACKUP,
+    process.env.GROQ_API_KEYS,
+  ];
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawSources) {
+    if (!raw || typeof raw !== 'string') continue;
+    const parts = raw
+      .split(/[,;\s]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (part.length > 10 && !GROQ_PLACEHOLDER_KEYS.has(part) && !seen.has(part)) {
+        seen.add(part);
+        keys.push(part);
+      }
+    }
+  }
+  const misplacedModelEnvValues = [
+    process.env.GROQ_PRIMARY_MODEL,
+    process.env.GROQ_SECONDARY_MODEL,
+    process.env.GROQ_BACKUP_MODEL,
+  ];
+  for (const raw of misplacedModelEnvValues) {
+    if (!raw || typeof raw !== 'string') continue;
+    const trimmed = raw.trim().replace(/^["'](.*)["']$/, '$1').trim();
+    if (/^gsk_[A-Za-z0-9_-]{8,}$/i.test(trimmed) && !GROQ_PLACEHOLDER_KEYS.has(trimmed) && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      keys.push(trimmed);
+    }
+  }
+  return keys;
+}
 
 export const PRIMARY_GROQ_MODEL = 'openai/gpt-oss-120b';
 export const SECONDARY_GROQ_MODEL = 'openai/gpt-oss-20b';

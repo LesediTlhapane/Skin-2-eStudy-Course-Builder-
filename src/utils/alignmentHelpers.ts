@@ -449,18 +449,20 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
     }
   }
 
-  // Flag boilerplate lesson mappings when >3 lessons carry the exact same explicit outcome set
+  // Flag boilerplate lesson mappings when >3 lessons carry the exact same explicit outcome set (when >=2 outcomes exist)
   let boilerplateCount = 0;
-  for (const [, lessonIds] of explicitSignatures.entries()) {
-    if (lessonIds.length > 3) {
-      boilerplateCount += 1;
-      flags.push({
-        id: `flag-boilerplate-mapping-${boilerplateCount}`,
-        severity: 'warning',
-        category: 'boilerplate_mapping',
-        message: `${lessonIds.length} lessons share an identical boilerplate outcome mapping; map each lesson specifically to the outcomes it genuinely teaches.`,
-        targetId: lessonIds[0],
-      });
+  if (allOutcomes.length >= 2) {
+    for (const [, lessonIds] of explicitSignatures.entries()) {
+      if (lessonIds.length > 3) {
+        boilerplateCount += 1;
+        flags.push({
+          id: `flag-boilerplate-mapping-${boilerplateCount}`,
+          severity: 'warning',
+          category: 'boilerplate_mapping',
+          message: `${lessonIds.length} lessons share an identical boilerplate outcome mapping; map each lesson specifically to the outcomes it genuinely teaches.`,
+          targetId: lessonIds[0],
+        });
+      }
     }
   }
 

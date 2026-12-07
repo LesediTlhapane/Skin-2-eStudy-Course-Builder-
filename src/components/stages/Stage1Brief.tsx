@@ -28,6 +28,7 @@ import {
 } from '../../utils/complianceGovernance';
 import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
 import { relinkContentModulesToCurriculum } from '../../utils/stage5Helpers';
+import { expandStubsInBatches } from '../../utils/stubExpansionClient';
 import {
   buildTemplateTopicCoverageChecks,
   exportTemplateAsDocx,
@@ -298,49 +299,50 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
       const stubs = outcome.expansionQueue || [];
       if (stubs.length > 0 && capturedMergedProject) {
         setCopilotNotice(
-          `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}". Expanding ${stubs.length} stub item(s) from template specification inputs...`
+          `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}". Expanding ${stubs.length} stub item(s) in safe batches from template specification inputs...`
         );
         try {
-          const { res: expRes, data: expData } = await apiFetchWithAiBackup<any>(
-            '/api/v2/templates/expand-stubs',
-            {
-              project: capturedMergedProject,
-              expansionQueue: stubs,
-              provider: selectedProvider,
-              model: selectedModel,
-            }
-          );
-          if (expRes.ok && expData?.success && expData?.updatedContent) {
-            onUpdateProject(
-              prev => ({
-                ...prev,
-                content: {
-                  ...prev.content,
-                  ...expData.updatedContent,
-                  modules: expData.updatedContent.modules || prev.content.modules,
-                  approval: { approved: false },
-                },
-              }),
-              {
-                trigger: 'ai_generation',
-                summary: `Auto-expanded ${expData.expandedCount || 0} template stub(s) from ${file.name}`,
+          const expResult = await expandStubsInBatches({
+            project: capturedMergedProject,
+            queue: stubs,
+            provider: selectedProvider,
+            model: selectedModel,
+            autoFixStage4: false,
+            onProgress: info => {
+              if (info.completedBatches < info.totalBatches) {
+                setCopilotNotice(
+                  `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}". Expanding ${info.currentLabel} (${info.completedBatches + 1}/${info.totalBatches})...`
+                );
               }
-            );
-            const remainingCount = Array.isArray(expData.remainingNeedsAuthoring)
-              ? expData.remainingNeedsAuthoring.length
-              : 0;
+            },
+            onBatchApplied: (updater, info) => {
+              onUpdateProject(
+                updater,
+                info.batchIndex === 0
+                  ? {
+                      trigger: 'ai_generation',
+                      summary: `Auto-expanded template stub(s) from ${file.name}`,
+                    }
+                  : undefined
+              );
+            },
+          });
+          if (expResult.totalExpanded > 0) {
+            const remainingCount = expResult.remainingStubs.length;
             setCopilotNotice(
               `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
                 importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
-              } and expanded ${expData.expandedCount || 0} stub item(s)${
-                remainingCount > 0 ? ` (${remainingCount} flagged needsAuthoring)` : ''
+              } and expanded ${expResult.totalExpanded} stub item(s)${
+                remainingCount > 0 ? ` (${remainingCount} still flagged needsAuthoring)` : ''
               }.`
             );
           } else {
             setCopilotNotice(
               `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
                 importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
-              }. ${stubs.length} stub item(s) remain flagged needsAuthoring for Stage 5 authoring.`
+              }. ${stubs.length} stub item(s) remain flagged needsAuthoring for Stage 4/Stage 5 AI expansion.${
+                expResult.errors[0] ? ` (${expResult.errors[0]})` : ''
+              }`
             );
           }
         } catch {

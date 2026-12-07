@@ -1,10 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import type { CourseProject, LearningOutcome } from '../src/types.js';
+import express from 'express';
+import request from 'supertest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CourseProject, LearningOutcome, TemplateImportExpansionStub } from '../src/types.js';
 import {
   cleanOutcomeForGovernance,
   computeFullAlignmentReport,
   detectOutcomeGrammarIssues,
 } from '../src/utils/alignmentHelpers.js';
+import { apiFetchWithAiBackup, formatAiErrorMessage } from '../src/utils/apiClient.js';
 import { applyCopilotProposal } from '../src/utils/copilotApply.js';
 import {
   autoFixStage4Assessments,
@@ -16,7 +19,24 @@ import {
   classifyStage5IssueAction,
   getStage5AuditIssues,
 } from '../src/utils/stage5QuickFixes.js';
-import { buildSampleCourseProject } from './helpers/testFixtures.js';
+import {
+  buildStubExpansionBatches,
+  collectProjectExpansionStubs,
+  expandStubsInBatches,
+  mergeExpandedBatchIntoProject,
+} from '../src/utils/stubExpansionClient.js';
+import { createApiRouter, MemoryRateLimitStore } from '../src/server/apiRouter.js';
+import { aiRouter } from '../src/server/ai/aiRouter.js';
+import {
+  clearGeminiCooldownsForTest,
+  parseGeminiErrorDetails,
+} from '../src/server/ai/geminiProvider.js';
+import { groqProvider } from '../src/server/ai/groqProvider.js';
+import {
+  buildSampleCourseProject,
+  COMPANY_A_ID,
+  createInMemoryTenantEnv,
+} from './helpers/testFixtures.js';
 
 describe('Workflow Fixes & Copilot Proposals', () => {
   describe('Stage 3: cleanOutcomeForGovernance', () => {
@@ -611,6 +631,429 @@ describe('Workflow Fixes & Copilot Proposals', () => {
       expect(updatedKc.correctIndex).toBe(1);
       expect(updatedKc.options).toHaveLength(4);
       expect(updatedKc.explanation).toContain('Section 11(1)(a)-(f)');
+    });
+  });
+
+  describe('Stage 4 Edge Cases, Chunked Stub Expansion & 504 Resilience', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('clears stale pl.needsAuthoring when Stage 5 content is authored, drops Not Applicable modules, repairs mismatched IDs, and deduplicates 5 lessons mapped to all outcomes', () => {
+      const base = buildSampleCourseProject();
+      const modId = base.curriculum.modules[0].id;
+      const longBody = Array.from({ length: 120 }, (_, i) => `word${i}`).join(' ');
+
+      const project: CourseProject = {
+        ...base,
+        curriculum: {
+          ...base.curriculum,
+          modules: [
+            {
+              ...base.curriculum.modules[0],
+              lessons: [
+                {
+                  id: 'les-1',
+                  title: 'Marketing Lawful Grounds',
+                  durationMinutes: 30,
+                  purpose: 'Lawful grounds',
+                  keyTerms: ['POPIA'],
+                  outcomeIds: ['clo-1', 'mlo-1'],
+                  needsAuthoring: true, // Stale flag even though Stage 5 has authored body
+                },
+                {
+                  id: 'les-2',
+                  title: 'Direct Marketing Opt-In',
+                  durationMinutes: 30,
+                  purpose: 'Section 69 rules',
+                  keyTerms: ['Opt-in'],
+                  outcomeIds: ['clo-1', 'mlo-1'],
+                },
+                {
+                  id: 'les-3',
+                  title: 'Disclosure & Attribution',
+                  durationMinutes: 30,
+                  purpose: 'Disclosure',
+                  keyTerms: ['ARB'],
+                  outcomeIds: ['clo-1', 'mlo-1'],
+                },
+                {
+                  id: 'les-4',
+                  title: 'Prompt Injection Safeguards',
+                  durationMinutes: 30,
+                  purpose: 'Security',
+                  keyTerms: ['Prompt'],
+                  outcomeIds: ['clo-1', 'mlo-1'],
+                },
+                {
+                  id: 'les-5',
+                  title: 'Audit Trail Sign-Off',
+                  durationMinutes: 30,
+                  purpose: 'Governance',
+                  keyTerms: ['Audit'],
+                  outcomeIds: ['clo-1', 'mlo-1'],
+                },
+              ],
+            },
+            {
+              id: 'mod-na',
+              order: 2,
+              title: 'Not Applicable',
+              purpose: 'Not Applicable',
+              objectives: [],
+              competencies: [],
+              topics: [],
+              lessons: [],
+            },
+          ],
+        },
+        content: {
+          ...base.content,
+          modules: [
+            {
+              ...base.content.modules[0],
+              moduleId: 'stale-wrong-mod-id',
+              moduleNumber: 1,
+              lessons: [
+                {
+                  ...base.content.modules[0].lessons[0],
+                  id: 'gl-1',
+                  lessonPlanId: undefined, // Missing plan link -> should match by title
+                  title: 'Marketing Lawful Grounds',
+                  explanation: longBody,
+                  needsAuthoring: false,
+                },
+              ],
+            },
+            {
+              ...base.content.modules[0],
+              id: 'cm-na',
+              moduleId: 'mod-na',
+              moduleNumber: 2,
+              title: 'Not Applicable',
+              lessons: [],
+            },
+          ],
+        },
+      };
+
+      const fixed = autoFixStage4Assessments(project, {
+        createStarterIfEmpty: true,
+        rebalanceWeights: true,
+        alignTo100: true,
+      });
+
+      expect(fixed.curriculum.modules).toHaveLength(1);
+      expect(fixed.content.modules).toHaveLength(1);
+      expect(fixed.content.modules[0].moduleId).toBe(modId);
+      expect(fixed.content.modules[0].lessons[0].lessonPlanId).toBe('les-1');
+      expect(fixed.curriculum.modules[0].lessons[0].needsAuthoring).toBe(false);
+
+      const report = computeFullAlignmentReport(fixed);
+      expect(report.flags).toEqual([]);
+      expect(report.scorePercent).toBe(100);
+    });
+
+    it('builds single-lesson / small-group batches, collects curriculum-only stubs, merges per-batch deltas, and reaches 100% alignment', async () => {
+      const base = buildSampleCourseProject();
+      const modId = base.curriculum.modules[0].id;
+
+      const projectWithStubs: CourseProject = {
+        ...base,
+        curriculum: {
+          ...base.curriculum,
+          modules: [
+            {
+              ...base.curriculum.modules[0],
+              lessons: [
+                {
+                  ...base.curriculum.modules[0].lessons[0],
+                  id: 'les-stub-a',
+                  title: 'Section 69 Direct Marketing Controls',
+                  outcomeIds: [],
+                  needsAuthoring: true,
+                },
+                {
+                  ...base.curriculum.modules[0].lessons[0],
+                  id: 'les-stub-b',
+                  title: 'AI Copy Verification Workflow',
+                  outcomeIds: [],
+                  needsAuthoring: true,
+                },
+              ],
+            },
+          ],
+        },
+        content: {
+          ...base.content,
+          modules: [], // Curriculum-only stub state (Stage 5 not generated yet)
+        },
+      };
+
+      const collected = collectProjectExpansionStubs(projectWithStubs);
+      expect(collected).toHaveLength(2);
+      expect(collected.every(s => s.targetType === 'lesson')).toBe(true);
+
+      const queue: TemplateImportExpansionStub[] = [
+        {
+          targetType: 'key_term',
+          moduleId: modId,
+          moduleOrder: 1,
+          targetId: 't1',
+          title: 'POPIA s69',
+          reason: 'Stub',
+          templateFieldContext: 'Direct marketing',
+        },
+        collected[0],
+        collected[1],
+        {
+          targetType: 'scenario',
+          moduleId: modId,
+          moduleOrder: 1,
+          targetId: 'sc1',
+          title: 'Campaign Check',
+          reason: 'Stub',
+          templateFieldContext: 'Direct marketing',
+        },
+      ];
+      const batches = buildStubExpansionBatches(queue);
+      // Lessons must come first, 1 per batch!
+      expect(batches[0]).toHaveLength(1);
+      expect(batches[0][0].targetType).toBe('lesson');
+      expect(batches[1]).toHaveLength(1);
+      expect(batches[1][0].targetType).toBe('lesson');
+      expect(batches[2][0].targetType).toBe('scenario');
+      expect(batches[3][0].targetType).toBe('key_term');
+
+      const longProse = Array.from({ length: 120 }, (_, i) => `authoredToken${i}`).join(' ');
+      let callCount = 0;
+      const appliedSnapshots: CourseProject[] = [];
+      let liveProject = projectWithStubs;
+
+      const mockFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        callCount++;
+        const body = JSON.parse(String(init?.body || '{}'));
+        const stub = body.expansionQueue[0] as TemplateImportExpansionStub;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            expandedCount: 1,
+            remainingNeedsAuthoring: [],
+            clearedLessonPlanIds: [stub.targetId],
+            errors: [],
+            updatedContent: {
+              ...liveProject.content,
+              modules: [
+                {
+                  id: `cm-${modId}`,
+                  moduleId: modId,
+                  moduleNumber: 1,
+                  title: base.curriculum.modules[0].title,
+                  introduction: 'Module intro',
+                  learningObjectives: ['CO1'],
+                  lessons: [
+                    {
+                      id: `gl-${stub.targetId}`,
+                      lessonPlanId: stub.targetId,
+                      title: stub.title,
+                      durationMinutes: 30,
+                      explanation: longProse,
+                      keyTerminology: [],
+                      workedExamples: ['Example walkthrough'],
+                      practicalApplication: 'Practice step',
+                      guidedActivity: 'Guided task',
+                      sourceClaims: [],
+                      editStatus: 'ai_draft',
+                      needsAuthoring: false,
+                    },
+                  ],
+                  workplaceCaseStudies: [],
+                  scenarios: [],
+                  knowledgeChecks: [],
+                  summary: 'Summary',
+                  furtherLearningResources: [],
+                  editStatus: 'ai_draft',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      const res = await expandStubsInBatches({
+        project: projectWithStubs,
+        queue: collected,
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        autoFixStage4: true,
+        fetchImpl: mockFetch,
+        onBatchApplied: updater => {
+          liveProject = updater(liveProject);
+          appliedSnapshots.push(liveProject);
+        },
+      });
+
+      expect(callCount).toBe(2);
+      expect(res.totalExpanded).toBe(2);
+      expect(res.errors).toEqual([]);
+      expect(appliedSnapshots).toHaveLength(2);
+      expect(liveProject.content.modules[0].lessons).toHaveLength(2);
+      expect(liveProject.curriculum.modules[0].lessons.every(l => !l.needsAuthoring)).toBe(true);
+
+      const finalReport = computeFullAlignmentReport(liveProject);
+      expect(finalReport.flags).toEqual([]);
+      expect(finalReport.scorePercent).toBe(100);
+
+      // Ensure mergeExpandedBatchIntoProject preserves untouched sibling lessons
+      const siblingPreserved = mergeExpandedBatchIntoProject(
+        liveProject,
+        {
+          ...liveProject.content,
+          modules: [
+            {
+              ...liveProject.content.modules[0],
+              lessons: [
+                {
+                  ...liveProject.content.modules[0].lessons[0],
+                  explanation: `${longProse} UPDATED`,
+                },
+              ],
+            },
+          ],
+        },
+        [collected[0]],
+        [collected[0].targetId]
+      );
+      expect(siblingPreserved.content.modules[0].lessons).toHaveLength(2);
+      expect(siblingPreserved.content.modules[0].lessons[0].explanation).toContain('UPDATED');
+    });
+
+    it('prevents double 60s hang on opaque gateway 504 responses and propagates expand-stubs total failures cleanly', async () => {
+      // 1. Opaque gateway 504 should NOT fire a backup failover request
+      const gwFetch = vi.fn(async () => new Response('<html>504 Gateway Time-out</html>', { status: 504 }));
+      const out = await apiFetchWithAiBackup(
+        '/api/v2/templates/expand-stubs',
+        { test: true },
+        { fetchImpl: gwFetch, retryDelayMs: 0 }
+      );
+      expect(gwFetch).toHaveBeenCalledTimes(1);
+      expect(out.res.status).toBe(504);
+      expect(out.data.code).toBe('AI_SERVER_TIMEOUT');
+      expect(out.usedBackupModel).toBe(false);
+
+      // 2. /api/v2/templates/expand-stubs returns error status (not fake 200) when 0 stubs expand due to AI failure
+      const env = createInMemoryTenantEnv();
+      const app = express();
+      app.use(express.json({ limit: '2mb' }));
+      app.use(
+        '/api',
+        createApiRouter({
+          rateLimitStore: new MemoryRateLimitStore(),
+          tenantDeps: {
+            authVerifier: env.authVerifier,
+            service: env.service,
+            isConfiguredFn: () => true,
+          },
+        })
+      );
+
+      const project = buildSampleCourseProject();
+      const modId = project.curriculum.modules[0].id;
+      const err: any = new Error('Gateway timeout');
+      err.status = 504;
+      err.code = 'AI_SERVER_TIMEOUT';
+      vi.spyOn(aiRouter, 'execute').mockRejectedValue(err);
+
+      const failRes = await request(app)
+        .post('/api/v2/templates/expand-stubs')
+        .set('Authorization', 'Bearer token-author-a')
+        .set('X-Company-Id', COMPANY_A_ID)
+        .send({
+          project: {
+            ...project,
+            content: { ...project.content, modules: [] },
+          },
+          expansionQueue: [
+            {
+              targetType: 'lesson',
+              moduleId: modId,
+              moduleOrder: 1,
+              targetId: project.curriculum.modules[0].lessons[0].id,
+              title: project.curriculum.modules[0].lessons[0].title,
+              reason: 'Stub',
+              templateFieldContext: 'Context',
+            },
+          ],
+        });
+
+      expect(failRes.status).toBe(504);
+      expect(failRes.body.success).toBe(false);
+      expect(failRes.body.code).toBe('AI_SERVER_TIMEOUT');
+    });
+
+    it('sanitizes Gemini 429 quota JSON payloads and fails over automatically from Gemini to Groq backup', async () => {
+      clearGeminiCooldownsForTest();
+      const rawGoogle429 =
+        '{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit.\\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0. Please retry in 6.2s.","status":"RESOURCE_EXHAUSTED"}}';
+
+      const parsed = parseGeminiErrorDetails(rawGoogle429);
+      expect(parsed.isQuotaBillingExhausted).toBe(true);
+      expect(parsed.cleanMessage).not.toContain('{"error"');
+      expect(parsed.cleanMessage).toContain('Google Gemini API quota exceeded');
+      expect(parsed.retryAfterSeconds).toBe(20);
+
+      // Client formatter must also strip raw JSON blobs if ever returned
+      const formatted = formatAiErrorMessage(
+        { status: 429 } as Response,
+        { code: 'AI_PROVIDER_RATE_LIMIT', error: rawGoogle429, providerRetryAfterSeconds: 6 },
+        false
+      );
+      expect(formatted).not.toContain('{"error"');
+      expect(formatted).toContain('You exceeded your current quota');
+
+      // When Gemini is selected/active and fails with 429, aiRouter must fail over to Groq!
+      const prevEnv = { ...process.env };
+      try {
+        process.env.GEMINI_API_KEY = 'AIza_test_gemini_quota_key_123456';
+        process.env.GROQ_API_KEY = 'gsk_test_groq_backup_key_123456';
+
+        const geminiAdapter = aiRouter.getAdapter('gemini');
+        vi.spyOn(geminiAdapter, 'execute').mockRejectedValueOnce(
+          Object.assign(new Error(parsed.cleanMessage), {
+            status: 429,
+            code: 'BACKUP_PROVIDER_RATE_LIMIT',
+            retryAfterSeconds: 20,
+          })
+        );
+        const groqSpy = vi.spyOn(groqProvider, 'execute').mockResolvedValueOnce({
+          text: JSON.stringify({ recoveredByGroq: true }),
+          provider: 'groq',
+          model: 'openai/gpt-oss-120b',
+          failoverUsed: false,
+          durationMs: 42,
+        });
+
+        const backupsForGemini = aiRouter.getConfiguredIndependentBackupAdapters('gemini');
+        expect(backupsForGemini.map(b => b.provider)).toContain('groq');
+
+        const res = await aiRouter.execute({
+          provider: 'gemini',
+          model: 'gemini-4-hydrogen',
+          prompt: 'Design assessments cleanly.',
+          responseFormat: 'json',
+          maxTokens: 8192,
+        });
+
+        expect(res.provider).toBe('groq');
+        expect(res.failoverUsed).toBe(true);
+        expect(JSON.parse(res.text)).toEqual({ recoveredByGroq: true });
+        expect(groqSpy).toHaveBeenCalledTimes(1);
+        expect(groqSpy.mock.calls[0][0].maxTokens).toBeLessThanOrEqual(3200);
+      } finally {
+        clearGeminiCooldownsForTest();
+        process.env = prevEnv;
+      }
     });
   });
 });

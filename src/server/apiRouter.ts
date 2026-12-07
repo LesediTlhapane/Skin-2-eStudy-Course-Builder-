@@ -1028,7 +1028,21 @@ export function createApiRouter(options?: {
             model,
           })
         );
-        return res.json({ success: true, ...result });
+        const { lastError, ...publicResult } = result;
+        if (expansionQueue.length > 0 && publicResult.expandedCount === 0 && lastError) {
+          return sendAiError(
+            res,
+            lastError,
+            publicResult.errors?.[0] || 'Could not expand imported template stubs.',
+            {
+              expandedCount: 0,
+              remainingNeedsAuthoring: publicResult.remainingNeedsAuthoring,
+              clearedLessonPlanIds: publicResult.clearedLessonPlanIds,
+              errors: publicResult.errors,
+            }
+          );
+        }
+        return res.json({ success: true, ...publicResult });
       } catch (err: any) {
         return sendAiError(res, err, 'Could not expand imported template stubs.');
       }

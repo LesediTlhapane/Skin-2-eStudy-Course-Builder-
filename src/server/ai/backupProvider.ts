@@ -43,6 +43,7 @@ export class BackupProviderError extends Error {
   code: string;
   retryable: boolean;
   provider: AIProvider;
+  retryAfterSeconds?: number;
 
   constructor(params: {
     message: string;
@@ -50,6 +51,7 @@ export class BackupProviderError extends Error {
     code?: string;
     retryable?: boolean;
     provider: AIProvider;
+    retryAfterSeconds?: number;
   }) {
     super(params.message);
     this.name = 'BackupProviderError';
@@ -57,6 +59,7 @@ export class BackupProviderError extends Error {
     this.code = params.code ?? 'BACKUP_PROVIDER_FAILED';
     this.retryable = params.retryable ?? true;
     this.provider = params.provider;
+    this.retryAfterSeconds = params.retryAfterSeconds;
   }
 }
 
