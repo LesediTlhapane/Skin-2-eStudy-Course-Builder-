@@ -5,6 +5,7 @@ import {
   SECONDARY_GROQ_MODEL,
   getGroqApiKeys,
   getGroqBackupModels,
+  getHighTpmGroqFallbackModels,
   isDeprecatedModelId,
   resolvePrimaryGroqModel,
   validateModelSelection,
@@ -132,8 +133,14 @@ function getCooldownRemainingMs(apiKey: string, model: string): number {
   return rem;
 }
 
-function setModelKeyCooldown(apiKey: string, model: string, waitMs: number): void {
-  const clamped = Math.min(Math.max(waitMs, 3500), 60000);
+function setModelKeyCooldown(
+  apiKey: string,
+  model: string,
+  waitMs: number,
+  explicitHint = false
+): void {
+  const minMs = explicitHint ? 900 : 3500;
+  const clamped = Math.min(Math.max(waitMs, minMs), 60000);
   modelKeyCooldowns.set(cooldownKey(apiKey, model), Date.now() + clamped);
 }
 
@@ -336,6 +343,7 @@ export class GroqProvider implements AIProviderAdapter {
 
     let lastError: any = null;
     let sawRateLimit = false;
+    let sawAccountWideRateLimit = false;
     let sawAuthError = false;
     let sawTimeoutError = false;
     let sawModelUnavailableError = false;
@@ -429,177 +437,297 @@ export class GroqProvider implements AIProviderAdapter {
           getCooldownRemainingMs(a.apiKey, a.model) - getCooldownRemainingMs(b.apiKey, b.model)
       );
 
-    // If every pair is already in cooldown, ONLY wait when Retry-After is brief (<= 4s) and fits comfortably in budget
-    if (readyPairs.length === 0 && cooledPairs.length > 0) {
-      const soonestCooldownMs = getCooldownRemainingMs(cooledPairs[0].apiKey, cooledPairs[0].model);
-      const rem = deadline - Date.now();
-      if (soonestCooldownMs > 0 && soonestCooldownMs <= 4000 && rem > soonestCooldownMs + 5000) {
-        await new Promise(resolve => setTimeout(resolve, soonestCooldownMs + 200));
-      } else {
-        const retrySec = Math.min(Math.max(Math.ceil(soonestCooldownMs / 1000), 3), 30);
-        throw new GroqRateLimitError(
-          `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
-          retrySec,
-          true
-        );
+    // Build ready high-TPM pairs in case all primary/secondary pairs are currently cooled down from prior calls
+    const highTpmModels = getHighTpmGroqFallbackModels(modelsToTry).filter(
+      m => !isModelMarkedUnavailable(m)
+    );
+    const readyHighTpmPairs: Array<{ model: string; apiKey: string; mIdx: number; kIdx: number }> = [];
+    for (let mIdx = 0; mIdx < highTpmModels.length; mIdx++) {
+      for (let kIdx = 0; kIdx < orderedKeys.length; kIdx++) {
+        if (getCooldownRemainingMs(orderedKeys[kIdx], highTpmModels[mIdx]) === 0) {
+          readyHighTpmPairs.push({
+            model: highTpmModels[mIdx],
+            apiKey: orderedKeys[kIdx],
+            mIdx: modelsToTry.length + mIdx,
+            kIdx,
+          });
+        }
       }
     }
 
-    const executionPairs = readyPairs.length > 0 ? readyPairs : cooledPairs.slice(0, 1);
+    // If every primary/secondary pair is already in cooldown, check ready high-TPM pairs or wait brief cooldowns (<= 6.5s)
+    let executionPairs = readyPairs;
+    if (readyPairs.length === 0) {
+      if (readyHighTpmPairs.length > 0 && cooledPairs.length > 0 && !isModelMarkedUnavailable(primaryModel)) {
+        // Avoid bypassing explicit 404/unavailable tests when a non-standard model like qwen was requested explicitly
+        const explicitNonStandardReady = modelsToTry[0] !== primaryModel || isDeprecatedModelId(primaryModel);
+        if (!explicitNonStandardReady) {
+          executionPairs = readyHighTpmPairs;
+        }
+      }
+      if (executionPairs.length === 0 && cooledPairs.length > 0) {
+        const soonestCooldownMs = getCooldownRemainingMs(cooledPairs[0].apiKey, cooledPairs[0].model);
+        const rem = deadline - Date.now();
+        if (soonestCooldownMs > 0 && soonestCooldownMs <= 6500 && rem > soonestCooldownMs + 4500) {
+          await new Promise(resolve => setTimeout(resolve, soonestCooldownMs + 250));
+          executionPairs = cooledPairs.slice(0, 1);
+        } else {
+          const retrySec = Math.min(Math.max(Math.ceil(soonestCooldownMs / 1000), 3), 30);
+          throw new GroqRateLimitError(
+            `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
+            retrySec,
+            true
+          );
+        }
+      }
+    }
+
     let transientRetriesUsed = 0;
 
-    for (let idx = 0; idx < executionPairs.length; idx++) {
-      const { model, apiKey, kIdx } = executionPairs[idx];
-      if (deadKeys.has(apiKey) || unavailableModels.has(model)) continue;
+    const runExecutionLoop = async (
+      pairs: Array<{ model: string; apiKey: string; mIdx: number; kIdx: number }>,
+      maxTokensCap?: number
+    ): Promise<AIResponse | null> => {
+      for (let idx = 0; idx < pairs.length; idx++) {
+        const { model, apiKey, kIdx } = pairs[idx];
+        if (deadKeys.has(apiKey) || unavailableModels.has(model)) continue;
 
-      const remaining = deadline - Date.now();
-      if (remaining < 3500) {
-        sawTimeoutError = true;
-        break;
-      }
+        const remaining = deadline - Date.now();
+        if (remaining < 3500) {
+          sawTimeoutError = true;
+          break;
+        }
 
-      const hasRemainingCandidates = idx < executionPairs.length - 1;
-      const maxPerAttempt = hasRemainingCandidates
-        ? Math.min(20000, Math.max(Math.min(10000, remaining - 500), Math.floor(remaining * 0.56)))
-        : remaining - 400;
-      const perModelTimeout = Math.max(3000, Math.min(maxPerAttempt, remaining - 400));
-      const isBackupAttempt =
-        Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
-      const effectiveMaxTokens =
-        sawRateLimit && requestedMaxTokens > 2200
-          ? Math.min(requestedMaxTokens, 2200)
+        const hasRemainingCandidates = idx < pairs.length - 1;
+        const maxPerAttempt = hasRemainingCandidates
+          ? Math.min(20000, Math.max(Math.min(10000, remaining - 500), Math.floor(remaining * 0.56)))
+          : remaining - 400;
+        const perModelTimeout = Math.max(3000, Math.min(maxPerAttempt, remaining - 400));
+        const isBackupAttempt =
+          Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
+        const baseMaxTokens = maxTokensCap
+          ? Math.min(requestedMaxTokens, maxTokensCap)
           : requestedMaxTokens;
+        const effectiveMaxTokens =
+          sawRateLimit && baseMaxTokens > 2200
+            ? Math.min(baseMaxTokens, 2200)
+            : baseMaxTokens;
 
-      try {
-        return await runCall(apiKey, model, true, perModelTimeout, isBackupAttempt, effectiveMaxTokens);
-      } catch (err: any) {
-        lastError = err;
+        try {
+          return await runCall(apiKey, model, true, perModelTimeout, isBackupAttempt, effectiveMaxTokens);
+        } catch (err: any) {
+          lastError = err;
 
-        // 1. Authentication failure: do NOT retry dead key; rotate only if distinct valid key exists
-        if (isAuthFailureError(err)) {
-          sawAuthError = true;
-          deadKeys.add(apiKey);
-          markKeyInvalid(apiKey);
-          continue;
-        }
-
-        // 2. Strict JSON validation mismatch: retry once without response_format
-        if (isJsonValidationError(err)) {
-          const remAfter = deadline - Date.now();
-          if (remAfter > 4000) {
-            try {
-              return await runCall(
-                apiKey,
-                model,
-                false,
-                Math.min(12000, remAfter - 500),
-                isBackupAttempt,
-                effectiveMaxTokens
-              );
-            } catch (err2: any) {
-              lastError = err2;
-              if (isAuthFailureError(err2)) {
-                sawAuthError = true;
-                deadKeys.add(apiKey);
-                markKeyInvalid(apiKey);
-              } else if (isTimeoutError(err2)) {
-                sawTimeoutError = true;
-              }
-            }
+          // 1. Authentication failure: do NOT retry dead key; rotate only if distinct valid key exists
+          if (isAuthFailureError(err)) {
+            sawAuthError = true;
+            deadKeys.add(apiKey);
+            markKeyInvalid(apiKey);
+            continue;
           }
-          continue;
-        }
 
-        // 3. 404 / model_not_found / decommissioned: NEVER retry invalid model; switch immediately
-        if (isModelUnavailableError(err)) {
-          sawModelUnavailableError = true;
-          unavailableModels.add(model);
-          markModelUnavailable(model);
-          continue;
-        }
-
-        // 4. 413 / per-request TPM exceeded: shrink max_tokens once immediately
-        let activeErr: any = err;
-        if (isRequestTooLargeError(activeErr) && effectiveMaxTokens > 1500) {
-          const remCompact = deadline - Date.now();
-          if (remCompact > 4500) {
-            try {
-              return await runCall(
-                apiKey,
-                model,
-                true,
-                Math.min(12000, remCompact - 500),
-                isBackupAttempt,
-                Math.max(1000, Math.min(1500, Math.floor(effectiveMaxTokens * 0.55)))
-              );
-            } catch (compactErr: any) {
-              lastError = compactErr;
-              activeErr = compactErr;
-            }
-          }
-        }
-
-        // 5. 429 Rate limit: respect Retry-After and avoid flooding the same account across multiple retries
-        if (isRateLimitOrSizeError(activeErr)) {
-          sawRateLimit = true;
-          const waitHint = parseRetryDelayMs(activeErr);
-          if (waitHint > 0) {
-            minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint);
-          }
-          setModelKeyCooldown(apiKey, model, waitHint || 6500);
-          // Do not treat another model on the exact same account as a fallback when error explicitly flags org/account limit
-          if (isAccountWideRateLimit(activeErr) && orderedKeys.length <= 1) {
-            break;
-          }
-          continue;
-        }
-
-        // 6. 502 / 503 / 504 / Timeout: switch immediately on timeout when other models/keys remain; bounded backoff for fast 502/503s
-        if (isRetryableTransient(activeErr)) {
-          const timedOut = isTimeoutError(activeErr);
-          if (timedOut) {
-            sawTimeoutError = true;
-            if (hasRemainingCandidates) {
-              continue;
-            }
-          }
-          if (transientRetriesUsed < 2) {
-            const backoffMs = 450 * Math.pow(2, transientRetriesUsed);
-            const remRetry = deadline - Date.now();
-            const minBudgetForRetry = timedOut ? 9000 : 5000;
-            if (remRetry > backoffMs + minBudgetForRetry) {
-              transientRetriesUsed++;
-              await new Promise(resolve => setTimeout(resolve, backoffMs));
+          // 2. Strict JSON validation mismatch: retry once without response_format
+          if (isJsonValidationError(err)) {
+            const remAfter = deadline - Date.now();
+            if (remAfter > 4000) {
               try {
                 return await runCall(
                   apiKey,
                   model,
-                  true,
-                  Math.min(18000, deadline - Date.now() - 400),
+                  false,
+                  Math.min(12000, remAfter - 500),
                   isBackupAttempt,
                   effectiveMaxTokens
                 );
               } catch (err2: any) {
                 lastError = err2;
-                if (isTimeoutError(err2)) sawTimeoutError = true;
-                else if (isRateLimitOrSizeError(err2)) {
-                  sawRateLimit = true;
-                  const waitHint2 = parseRetryDelayMs(err2);
-                  if (waitHint2 > 0) minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint2);
-                  setModelKeyCooldown(apiKey, model, waitHint2 || 6500);
-                } else if (isModelUnavailableError(err2)) {
-                  sawModelUnavailableError = true;
-                  unavailableModels.add(model);
-                  markModelUnavailable(model);
-                } else if (isAuthFailureError(err2)) {
+                if (isAuthFailureError(err2)) {
                   sawAuthError = true;
                   deadKeys.add(apiKey);
                   markKeyInvalid(apiKey);
+                } else if (isTimeoutError(err2)) {
+                  sawTimeoutError = true;
                 }
               }
             }
+            continue;
           }
-          continue;
+
+          // 3. 404 / model_not_found / decommissioned: NEVER retry invalid model; switch immediately
+          if (isModelUnavailableError(err)) {
+            sawModelUnavailableError = true;
+            unavailableModels.add(model);
+            markModelUnavailable(model);
+            continue;
+          }
+
+          // 4. 413 / per-request TPM exceeded: shrink max_tokens once immediately
+          let activeErr: any = err;
+          if (isRequestTooLargeError(activeErr) && effectiveMaxTokens > 1500) {
+            const remCompact = deadline - Date.now();
+            if (remCompact > 4500) {
+              try {
+                return await runCall(
+                  apiKey,
+                  model,
+                  true,
+                  Math.min(12000, remCompact - 500),
+                  isBackupAttempt,
+                  Math.max(1000, Math.min(1500, Math.floor(effectiveMaxTokens * 0.55)))
+                );
+              } catch (compactErr: any) {
+                lastError = compactErr;
+                activeErr = compactErr;
+              }
+            }
+          }
+
+          // 5. 429 Rate limit: respect Retry-After and avoid flooding the same account across multiple retries
+          if (isRateLimitOrSizeError(activeErr)) {
+            sawRateLimit = true;
+            const waitHint = parseRetryDelayMs(activeErr);
+            if (waitHint > 0) {
+              minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint);
+            }
+            setModelKeyCooldown(apiKey, model, waitHint || 6500, waitHint > 0);
+            // Do not treat another model on the exact same account as a fallback when error explicitly flags org/account limit
+            if (isAccountWideRateLimit(activeErr)) {
+              sawAccountWideRateLimit = true;
+              if (orderedKeys.length <= 1) {
+                break;
+              }
+            }
+            continue;
+          }
+
+          // 6. 502 / 503 / 504 / Timeout: switch immediately on timeout when other models/keys remain; bounded backoff for fast 502/503s
+          if (isRetryableTransient(activeErr)) {
+            const timedOut = isTimeoutError(activeErr);
+            if (timedOut) {
+              sawTimeoutError = true;
+              if (hasRemainingCandidates) {
+                continue;
+              }
+            }
+            if (transientRetriesUsed < 2) {
+              const backoffMs = 450 * Math.pow(2, transientRetriesUsed);
+              const remRetry = deadline - Date.now();
+              const minBudgetForRetry = timedOut ? 9000 : 5000;
+              if (remRetry > backoffMs + minBudgetForRetry) {
+                transientRetriesUsed++;
+                await new Promise(resolve => setTimeout(resolve, backoffMs));
+                try {
+                  return await runCall(
+                    apiKey,
+                    model,
+                    true,
+                    Math.min(18000, deadline - Date.now() - 400),
+                    isBackupAttempt,
+                    effectiveMaxTokens
+                  );
+                } catch (err2: any) {
+                  lastError = err2;
+                  if (isTimeoutError(err2)) sawTimeoutError = true;
+                  else if (isRateLimitOrSizeError(err2)) {
+                    sawRateLimit = true;
+                    const waitHint2 = parseRetryDelayMs(err2);
+                    if (waitHint2 > 0) minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint2);
+                    setModelKeyCooldown(apiKey, model, waitHint2 || 6500, waitHint2 > 0);
+                  } else if (isModelUnavailableError(err2)) {
+                    sawModelUnavailableError = true;
+                    unavailableModels.add(model);
+                    markModelUnavailable(model);
+                  } else if (isAuthFailureError(err2)) {
+                    sawAuthError = true;
+                    deadKeys.add(apiKey);
+                    markKeyInvalid(apiKey);
+                  }
+                }
+              }
+            }
+            continue;
+          }
+        }
+      }
+      return null;
+    };
+
+    const primaryLoopResult = await runExecutionLoop(executionPairs);
+    if (primaryLoopResult) return primaryLoopResult;
+
+    // 7. If primary/secondary hit per-model 429/413 TPM limits (not 404, not org-wide), try higher-TPM Groq models
+    if (
+      sawRateLimit &&
+      !sawAccountWideRateLimit &&
+      deadKeys.size < orderedKeys.length &&
+      deadline - Date.now() >= 4500
+    ) {
+      const untriedHighTpmPairs = readyHighTpmPairs.filter(
+        p => !triedModels.has(p.model) && !deadKeys.has(p.apiKey) && !unavailableModels.has(p.model)
+      );
+      if (untriedHighTpmPairs.length > 0) {
+        const highTpmResult = await runExecutionLoop(untriedHighTpmPairs, 2600);
+        if (highTpmResult) return highTpmResult;
+      }
+    }
+
+    // 8. If all Groq models hit a BRIEF rate limit (<= 6.5s, e.g. "retry in 3s") and budget remains, wait once and retry cleanly
+    if (
+      sawRateLimit &&
+      !sawAccountWideRateLimit &&
+      deadKeys.size < orderedKeys.length
+    ) {
+      const candidatePool = [
+        ...executionPairs,
+        ...readyHighTpmPairs,
+      ].filter(p => !deadKeys.has(p.apiKey) && !unavailableModels.has(p.model));
+
+      let soonestPoolWaitMs = Number.POSITIVE_INFINITY;
+      let soonestPoolPair = candidatePool[0];
+      for (const p of candidatePool) {
+        const w = getCooldownRemainingMs(p.apiKey, p.model);
+        if (w < soonestPoolWaitMs) {
+          soonestPoolWaitMs = w;
+          soonestPoolPair = p;
+        }
+      }
+
+      const briefWaitMs = Math.min(minSuggestedWaitMs, soonestPoolWaitMs);
+      const remBudget = deadline - Date.now();
+      if (
+        soonestPoolPair &&
+        Number.isFinite(briefWaitMs) &&
+        briefWaitMs > 0 &&
+        briefWaitMs <= 6500 &&
+        remBudget > briefWaitMs + 5000
+      ) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(briefWaitMs + 300, 6800)));
+        const remAfterWait = deadline - Date.now();
+        if (remAfterWait >= 4500) {
+          try {
+            return await runCall(
+              soonestPoolPair.apiKey,
+              soonestPoolPair.model,
+              true,
+              Math.min(20000, remAfterWait - 400),
+              true,
+              Math.min(requestedMaxTokens, 2000)
+            );
+          } catch (retryErr: any) {
+            lastError = retryErr;
+            if (isRateLimitOrSizeError(retryErr)) {
+              const waitHint3 = parseRetryDelayMs(retryErr);
+              if (waitHint3 > 0) minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint3);
+              setModelKeyCooldown(
+                soonestPoolPair.apiKey,
+                soonestPoolPair.model,
+                waitHint3 || 6500,
+                waitHint3 > 0
+              );
+            } else if (isTimeoutError(retryErr)) {
+              sawTimeoutError = true;
+            }
+          }
         }
       }
     }

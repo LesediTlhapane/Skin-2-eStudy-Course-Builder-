@@ -519,7 +519,9 @@ export async function expandStubsInBatches(params: {
       ? Math.max(0, params.interBatchDelayMs)
       : params.fetchImpl
       ? 0
-      : 300;
+      : params.provider === 'gemini'
+      ? 350
+      : 1200;
 
   for (let i = 0; i < batches.length; i++) {
     if (i > 0 && delayMs > 0) {
@@ -543,8 +545,8 @@ export async function expandStubsInBatches(params: {
       : undefined;
 
     try {
-      const { res, data, usedBackupModel: batchUsedBackup, failureCategory } =
-        await apiFetchWithAiBackup<any>(
+      const runBatchAttempt = () =>
+        apiFetchWithAiBackup<any>(
           '/api/v2/templates/expand-stubs',
           {
             project: compactProjectForApi(workingProject, {
@@ -555,8 +557,32 @@ export async function expandStubsInBatches(params: {
             provider: params.provider,
             model: params.model,
           },
-          params.fetchImpl ? { fetchImpl: params.fetchImpl } : undefined
+          params.fetchImpl ? { fetchImpl: params.fetchImpl, retryDelayMs: 0 } : undefined
         );
+
+      let { res, data, usedBackupModel: batchUsedBackup, failureCategory } =
+        await runBatchAttempt();
+
+      if (
+        (!res.ok || !data?.success) &&
+        res?.status === 429 &&
+        failureCategory === 'provider_capacity'
+      ) {
+        const retrySec = Number(data?.providerRetryAfterSeconds || 4);
+        if (Number.isFinite(retrySec) && retrySec > 0 && retrySec <= 15) {
+          params.onProgress?.({
+            completedBatches: i,
+            totalBatches: batches.length,
+            expandedSoFar: totalExpanded,
+            remainingInQueue,
+            currentLabel: `Rate limit reached — waiting ~${Math.ceil(retrySec)}s before resuming ${formatBatchLabel(batch)}`,
+          });
+          const waitMs = params.fetchImpl ? 25 : Math.min(Math.max(retrySec * 1000 + 600, 2000), 16000);
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          ({ res, data, usedBackupModel: batchUsedBackup, failureCategory } =
+            await runBatchAttempt());
+        }
+      }
 
       if (batchUsedBackup) {
         usedBackupModel = true;

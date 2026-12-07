@@ -285,6 +285,11 @@ export function validateModelSelection(provider: AIProvider, requestedModel?: st
   return candidate;
 }
 
+export const HIGH_TPM_GROQ_FALLBACK_MODELS = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.3-70b-versatile',
+] as const;
+
 export function getGroqBackupModels(excludeModel?: string): string[] {
   const secondary = resolveSecondaryGroqModel();
   const excluded = excludeModel?.trim();
@@ -292,6 +297,13 @@ export function getGroqBackupModels(excludeModel?: string): string[] {
     new Set([secondary, SECONDARY_GROQ_MODEL, PRIMARY_GROQ_MODEL])
   ).filter(id => !isDeprecatedModelId(id) && (!excluded || id !== excluded));
   return ordered;
+}
+
+export function getHighTpmGroqFallbackModels(excludeModels: Iterable<string> = []): string[] {
+  const excluded = new Set(Array.from(excludeModels).map(m => m.trim()).filter(Boolean));
+  return HIGH_TPM_GROQ_FALLBACK_MODELS.filter(
+    id => !isDeprecatedModelId(id) && !excluded.has(id)
+  );
 }
 
 export function getRegisteredModels(provider?: AIProvider): AIModelMeta[] {

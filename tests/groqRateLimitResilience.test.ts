@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { classifyAiFailure } from '../src/utils/apiClient.js';
+import { expandStubsInBatches } from '../src/utils/stubExpansionClient.js';
 import { createApiRouter, MemoryRateLimitStore } from '../src/server/apiRouter.js';
 import { aiRouter } from '../src/server/ai/aiRouter.js';
 import {
@@ -203,5 +204,141 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
     expect(captured).toHaveLength(2);
     expect(captured[0].maxTokens).toBeLessThanOrEqual(2000);
     expect(captured[1].maxTokens).toBeLessThanOrEqual(3200);
+  });
+
+  it('escalates to high-TPM Groq fallback model (llama-4-scout) when both 120b and 20b hit 429 TPM rate limits', async () => {
+    const { groqProvider } = await import('../src/server/ai/groqProvider.js');
+
+    const triedModels: string[] = [];
+    mockCreate.mockImplementation(async (args: any) => {
+      triedModels.push(args.model);
+      if (args.model === 'openai/gpt-oss-120b' || args.model === 'openai/gpt-oss-20b') {
+        const err: any = new Error(`429 Rate limit reached for ${args.model}. Please try again in 12s.`);
+        err.status = 429;
+        throw err;
+      }
+      return {
+        choices: [{ message: { content: JSON.stringify({ recoveredWithHighTpm: true, model: args.model }) } }],
+        usage: { prompt_tokens: 450, completion_tokens: 180 },
+      };
+    });
+
+    const res = await groqProvider.execute({
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      prompt: 'Generate lesson content',
+      responseFormat: 'json',
+      maxTokens: 6000,
+      timeoutMs: 20000,
+    });
+
+    expect(triedModels).toEqual([
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'meta-llama/llama-4-scout-17b-16e-instruct',
+    ]);
+    expect(res.model).toBe('meta-llama/llama-4-scout-17b-16e-instruct');
+    expect(res.failoverUsed).toBe(true);
+    expect(JSON.parse(res.text).recoveredWithHighTpm).toBe(true);
+  });
+
+  it('automatically waits out brief (<= 6.5s) rate-limit windows across models and succeeds on retry', async () => {
+    const { groqProvider } = await import('../src/server/ai/groqProvider.js');
+
+    let attempts = 0;
+    mockCreate.mockImplementation(async (args: any) => {
+      attempts++;
+      if (attempts <= 4) {
+        const err: any = new Error(`429 Rate limit reached for ${args.model}. Please try again in 950ms.`);
+        err.status = 429;
+        throw err;
+      }
+      return {
+        choices: [{ message: { content: JSON.stringify({ recoveredAfterBriefWait: true }) } }],
+      };
+    });
+
+    const res = await groqProvider.execute({
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      prompt: 'Generate assessment strategy',
+      responseFormat: 'json',
+      timeoutMs: 18000,
+    });
+
+    expect(attempts).toBe(5);
+    expect(JSON.parse(res.text)).toEqual({ recoveredAfterBriefWait: true });
+  });
+
+  it('expandStubsInBatches retries a batch automatically after brief 429 providerRetryAfterSeconds instead of aborting', async () => {
+    const project = buildSampleCourseProject();
+    const mod = project.curriculum.modules[0];
+    const lesson = mod.lessons[0];
+    let batchCalls = 0;
+
+    const mockFetch = vi.fn(async () => {
+      batchCalls++;
+      if (batchCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            code: 'AI_PROVIDER_RATE_LIMIT',
+            providerRetryAfterSeconds: 3,
+            backupAlreadyAttempted: true,
+            error: 'Groq Cloud rate limit reached across primary and secondary models. Please retry in 3s.',
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          expandedCount: 1,
+          clearedLessonPlanIds: [lesson.id],
+          updatedContent: {
+            modules: [
+              {
+                moduleId: mod.id,
+                moduleNumber: 1,
+                title: mod.title,
+                lessons: [
+                  {
+                    ...project.content.modules[0].lessons[0],
+                    lessonPlanId: lesson.id,
+                    needsAuthoring: false,
+                  },
+                ],
+                workplaceCaseStudies: [],
+                scenarios: [],
+                knowledgeChecks: [],
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const result = await expandStubsInBatches({
+      project,
+      queue: [
+        {
+          targetType: 'lesson',
+          moduleId: mod.id,
+          moduleOrder: 1,
+          targetId: lesson.id,
+          title: lesson.title,
+          reason: 'Stub',
+          templateFieldContext: 'Context',
+        },
+      ],
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      fetchImpl: mockFetch,
+    });
+
+    expect(batchCalls).toBe(2);
+    expect(result.totalExpanded).toBe(1);
+    expect(result.errors).toEqual([]);
   });
 });

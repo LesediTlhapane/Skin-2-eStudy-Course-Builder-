@@ -378,32 +378,56 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           `M${m.moduleNumber}: "${m.title}" — Lessons: [${(m.lessons || []).map(l => l.title).join(', ')}]; Case Studies: [${(m.workplaceCaseStudies || []).map(c => c.title).join(', ')}]`
       );
 
+    const callStage5WithShortRateLimitRetry = async (
+      endpoint: string,
+      payload: Record<string, any>,
+      onBackupFailover: () => void,
+      busyLabel: string
+    ) => {
+      let attempt = await apiFetchWithAiBackup<any>(endpoint, payload, {
+        onBackupFailover,
+      });
+      if (attempt.res.status === 429) {
+        const waitSec = Number(attempt.data?.providerRetryAfterSeconds || 0);
+        if (Number.isFinite(waitSec) && waitSec > 0 && waitSec <= 10) {
+          setGeneratingStatus(
+            `${busyLabel} (waiting ~${Math.ceil(waitSec)}s for AI rate-limit window...)`
+          );
+          await sleep(Math.min(waitSec * 1000 + 700, 11000));
+          attempt = await apiFetchWithAiBackup<any>(endpoint, payload, {
+            onBackupFailover,
+          });
+        }
+      }
+      return attempt;
+    };
+
     let workingModule: GeneratedModuleContent;
 
     if (!existing) {
       setGeneratingStatus(
         `Module ${modPlan.order}/${plannedModules.length}: Authoring case studies, multi-sector scenarios & knowledge checks...`
       );
-      const { res: scaffoldRes, data: scaffoldData, usedBackupModel } = await apiFetchWithAiBackup<any>(
-        '/api/v2/content/generate-module-scaffold',
-        {
-          brief: compactBrief,
-          modulePlan: modPlan,
-          allModules: compactAllModules,
-          outcomes: compactOutcomes,
-          assessments: compactAssessments,
-          sources: compactSources,
-          previousModuleSummaries,
-          provider: selectedProvider,
-          model: selectedModel,
-        },
-        {
-          onBackupFailover: () =>
+      const { res: scaffoldRes, data: scaffoldData, usedBackupModel } =
+        await callStage5WithShortRateLimitRetry(
+          '/api/v2/content/generate-module-scaffold',
+          {
+            brief: compactBrief,
+            modulePlan: modPlan,
+            allModules: compactAllModules,
+            outcomes: compactOutcomes,
+            assessments: compactAssessments,
+            sources: compactSources,
+            previousModuleSummaries,
+            provider: selectedProvider,
+            model: selectedModel,
+          },
+          () =>
             setGeneratingStatus(
               `Module ${modPlan.order}/${plannedModules.length}: Switching to backup AI model for overview...`
             ),
-        }
-      );
+          `Module ${modPlan.order}/${plannedModules.length}`
+        );
       if (usedBackupModel) usedAnyBackup = true;
       if (!scaffoldRes.ok || !scaffoldData.success) {
         throw new Error(
@@ -446,13 +470,13 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       );
 
       // Adaptive pacing pause between Groq requests to avoid bursting free-tier TPM/RPM
-      await sleep(selectedProvider === 'gemini' ? 350 : usedAnyBackup ? 1500 : 950);
+      await sleep(selectedProvider === 'gemini' ? 350 : usedAnyBackup ? 1800 : 1200);
       setGeneratingStatus(
         `Module ${modPlan.order}/${plannedModules.length} · Writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
       );
 
       const { res: lessonRes, data: lessonData, usedBackupModel: usedLessonBackup } =
-        await apiFetchWithAiBackup<any>(
+        await callStage5WithShortRateLimitRetry(
           '/api/v2/content/generate-lesson',
           {
             brief: compactBrief,
@@ -466,12 +490,11 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
             provider: selectedProvider,
             model: selectedModel,
           },
-          {
-            onBackupFailover: () =>
-              setGeneratingStatus(
-                `Module ${modPlan.order}/${plannedModules.length} · Backup AI model writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
-              ),
-          }
+          () =>
+            setGeneratingStatus(
+              `Module ${modPlan.order}/${plannedModules.length} · Backup AI model writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
+            ),
+          `Module ${modPlan.order}/${plannedModules.length} · Lesson ${lIdx + 1}/${plannedLessons.length}`
         );
       if (usedLessonBackup) usedAnyBackup = true;
       if (!lessonRes.ok || !lessonData.success) {
