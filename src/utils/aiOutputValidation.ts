@@ -19,7 +19,10 @@ import type {
   ModuleKnowledgeCheckItem,
   SourceVerificationStatus,
 } from '../types.js';
-import { detectVagueOutcomeWarning } from './alignmentHelpers.js';
+import {
+  detectVagueOutcomeWarning,
+  sanitizeOutcomeStatement,
+} from './alignmentHelpers.js';
 import { generateUniqueId } from './id.js';
 
 const VALID_BLOOM_LEVELS: BloomLevel[] = [
@@ -86,6 +89,12 @@ function normalizeClaimStatus(val: unknown): SourceVerificationStatus {
   return 'NEEDS REVIEW';
 }
 
+function isNotApplicableText(val: unknown): boolean {
+  const s = cleanStr(val);
+  if (!s) return false;
+  return /^(?:not\s+applicable|n\/a|none\s+applicable)(?:[\s.:;—–-].*)?$/i.test(s);
+}
+
 /**
  * Ensures Stage 2 AI curriculum proposals have clean sequential module numbering,
  * positive lesson durations, valid topics/lessons arrays, and safe coverageChecks/conflicts.
@@ -103,7 +112,13 @@ export function normalizeCurriculumProposal(
   ]);
 
   const modules: CurriculumModulePlan[] = rawModules
-    .filter((m: any) => m && typeof m === 'object')
+    .filter((m: any) => {
+      if (!m || typeof m !== 'object') return false;
+      if (isNotApplicableText(m.title) || isNotApplicableText(m.purpose)) return false;
+      const comps = cleanStringArray(m.competencies);
+      if (comps.length > 0 && comps.every(isNotApplicableText)) return false;
+      return true;
+    })
     .map((m: any, idx: number) => {
       const modId = cleanStr(m.id) || generateUniqueId(`mod-${idx + 1}`);
       const qctoRaw = cleanStr(m.qctoModuleType, 'Standard Module');
@@ -213,8 +228,16 @@ export function normalizeLearningOutcomesPlan(
   raw: any,
   curriculum: CurriculumArchitecture
 ): LearningOutcomesPlan {
-  const validModuleIds = new Set((curriculum.modules || []).map(m => m.id));
-  const fallbackModuleId = curriculum.modules?.[0]?.id;
+  const activeModules = (curriculum.modules || []).filter(
+    m => !isNotApplicableText(m.title) && !isNotApplicableText(m.purpose)
+  );
+  const removedNaModuleIds = new Set(
+    (curriculum.modules || [])
+      .filter(m => isNotApplicableText(m.title) || isNotApplicableText(m.purpose))
+      .map(m => m.id)
+  );
+  const validModuleIds = new Set(activeModules.map(m => m.id));
+  const fallbackModuleId = activeModules[0]?.id;
   const seenCodes = new Set<string>();
 
   const dedupeCode = (rawCode: string, prefix: string, idx: number): string => {
@@ -229,11 +252,25 @@ export function normalizeLearningOutcomesPlan(
 
   const normalizeOutcomeList = (list: any[], scope: 'course' | 'module'): LearningOutcome[] =>
     (Array.isArray(list) ? list : [])
-      .filter(o => o && cleanStr(o.statement))
+      .filter(o => {
+        if (!o) return false;
+        const rawStmt = cleanStr(o.statement);
+        if (!rawStmt) return false;
+        if (isNotApplicableText(rawStmt) || /\b(?:not\s+applicable|n\/a)\b/i.test(rawStmt)) {
+          return false;
+        }
+        if (scope === 'module' && removedNaModuleIds.has(cleanStr(o.moduleId))) {
+          return false;
+        }
+        return true;
+      })
       .map((o, idx) => {
-        const statement = cleanStr(o.statement);
+        const statement = sanitizeOutcomeStatement(cleanStr(o.statement));
         const code = dedupeCode(o.code, scope === 'course' ? 'CLO' : 'MLO', idx);
         const rawVerb = cleanStr(o.actionVerb) || statement.split(/\s+/)[0] || 'Demonstrate';
+        const cleanVerb = rawVerb.replace(/[^a-zA-Z-]/g, '') || 'Demonstrate';
+        const normalizedVerb =
+          cleanVerb.charAt(0).toUpperCase() + cleanVerb.slice(1).toLowerCase();
         const modId =
           scope === 'module'
             ? validModuleIds.has(cleanStr(o.moduleId))
@@ -245,12 +282,14 @@ export function normalizeLearningOutcomesPlan(
           scope,
           ...(modId ? { moduleId: modId } : {}),
           code,
-          actionVerb: rawVerb.replace(/[^a-zA-Z-]/g, '') || 'Demonstrate',
+          actionVerb: normalizedVerb,
           bloomLevel: normalizeBloomLevel(o.bloomLevel),
           statement,
-          workplacePerformance: cleanStr(
-            o.workplacePerformance,
-            'Demonstrates accurate performance against workplace criteria.'
+          workplacePerformance: sanitizeOutcomeStatement(
+            cleanStr(
+              o.workplacePerformance,
+              'Demonstrates accurate performance against workplace criteria.'
+            )
           ),
           ...(cleanStr(o.nqfAlignmentNote) ? { nqfAlignmentNote: cleanStr(o.nqfAlignmentNote) } : {}),
           vagueWarning: detectVagueOutcomeWarning(statement),
@@ -615,24 +654,19 @@ export function normalizeKnowledgeCheckItem(
   fallbackId: string,
   fallbackOutcomeCode = 'MLO-1'
 ): ModuleKnowledgeCheckItem {
-  const { options, correctIndices } = normalizeOptionListAndKey(
-    raw?.options,
-    raw?.correctIndex !== undefined ? [raw.correctIndex] : raw?.correctIndices,
-    false
-  );
-  const safeOptions =
-    options.length >= 2
-      ? options
-      : ['Primary recommended workplace practice', 'Incorrect alternative'];
+  const rawOptions: string[] = Array.isArray(raw?.options)
+    ? raw.options.map((o: any) => cleanStr(o)).filter(Boolean)
+    : [];
+  const dedupedOptions = Array.from(new Set<string>(rawOptions));
+  const rawIdx = Number(raw?.correctIndex !== undefined ? raw.correctIndex : raw?.correctIndices?.[0]);
+  const safeCorrectIndex =
+    Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < dedupedOptions.length ? rawIdx : 0;
   return {
     id: cleanStr(raw?.id, fallbackId),
-    question: cleanStr(raw?.question, 'Which action aligns with the core concept taught in this module?'),
-    options: safeOptions,
-    correctIndex: correctIndices[0] ?? 0,
-    explanation: cleanStr(
-      raw?.explanation,
-      'Review the worked example and principle summary for why the correct response applies.'
-    ),
+    question: cleanStr(raw?.question),
+    options: dedupedOptions,
+    correctIndex: safeCorrectIndex,
+    explanation: cleanStr(raw?.explanation),
     outcomeCode: cleanStr(raw?.outcomeCode, fallbackOutcomeCode),
   };
 }
@@ -644,18 +678,31 @@ export function normalizeScenarioContent(
   const ct = cleanStr(raw?.contextType, 'Workplace');
   const contextType: GeneratedScenarioContent['contextType'] =
     ct === 'Branching / Decision' || ct === 'AI Application' ? ct : 'Workplace';
+  const situation = cleanStr(raw?.situation);
+  const decisionPrompt = cleanStr(raw?.decisionPrompt);
+  const modelDebrief = cleanStr(raw?.modelDebrief);
+  const commonMistakes = cleanStringArray(raw?.commonMistakes);
+  const needsAuthoring =
+    Boolean(raw?.needsAuthoring) || !situation || !decisionPrompt || !modelDebrief;
   return {
     id: cleanStr(raw?.id, fallbackId),
-    title: cleanStr(raw?.title, 'Workplace Decision Scenario'),
+    title: cleanStr(raw?.title),
     contextType,
-    situation: cleanStr(raw?.situation),
+    ...(cleanStr(raw?.role) ? { role: cleanStr(raw?.role) } : {}),
+    ...(cleanStr(raw?.objective) ? { objective: cleanStr(raw?.objective) } : {}),
+    ...(cleanStr(raw?.constraints) ? { constraints: cleanStr(raw?.constraints) } : {}),
+    situation,
     challenge: cleanStr(raw?.challenge),
-    decisionPrompt: cleanStr(raw?.decisionPrompt),
-    modelDebrief: cleanStr(
-      raw?.modelDebrief,
-      'Facilitator guidance: evaluate risk, evidence, and role responsibilities before deciding.'
-    ),
+    decisionPrompt,
+    ...(Array.isArray(raw?.decisionOptions) && cleanStringArray(raw.decisionOptions).length > 0
+      ? { decisionOptions: cleanStringArray(raw.decisionOptions) }
+      : {}),
+    ...(cleanStr(raw?.recommendedAction) ? { recommendedAction: cleanStr(raw?.recommendedAction) } : {}),
+    modelDebrief,
+    ...(commonMistakes.length > 0 ? { commonMistakes } : {}),
     keyTakeaway: cleanStr(raw?.keyTakeaway),
+    ...(needsAuthoring ? { needsAuthoring: true } : { needsAuthoring: false }),
+    ...(cleanStr(raw?.needsAuthoringReason) ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) } : {}),
   };
 }
 
@@ -663,15 +710,25 @@ export function normalizeCaseStudyContent(
   raw: any,
   fallbackId: string
 ): GeneratedCaseStudyContent {
+  const background = cleanStr(raw?.background);
+  const stakeholders = cleanStringArray(raw?.stakeholders);
+  const dataPoints = cleanStringArray(raw?.dataPoints);
+  const analysisQuestions = cleanStringArray(raw?.analysisQuestions);
+  const facilitatorNotes = cleanStr(raw?.facilitatorNotes);
+  const needsAuthoring =
+    Boolean(raw?.needsAuthoring) ||
+    !background ||
+    background.split(/\s+/).filter(Boolean).length < 20;
   return {
     id: cleanStr(raw?.id, fallbackId),
-    title: cleanStr(raw?.title, 'Workplace Case Study'),
-    background: cleanStr(raw?.background),
-    analysisQuestions: cleanStringArray(raw?.analysisQuestions),
-    facilitatorNotes: cleanStr(
-      raw?.facilitatorNotes,
-      'Facilitator guide: probe learner assumptions and verify alignment with workplace standards.'
-    ),
+    title: cleanStr(raw?.title),
+    background,
+    ...(stakeholders.length > 0 ? { stakeholders } : {}),
+    ...(dataPoints.length > 0 ? { dataPoints } : {}),
+    analysisQuestions,
+    facilitatorNotes,
+    ...(needsAuthoring ? { needsAuthoring: true } : { needsAuthoring: false }),
+    ...(cleanStr(raw?.needsAuthoringReason) ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) } : {}),
   };
 }
 
@@ -719,6 +776,14 @@ export function normalizeLessonContentOutput(
     practicalApplication: cleanStr(raw?.practicalApplication),
     guidedActivity: cleanStr(raw?.guidedActivity),
     sourceClaims,
+    ...(cleanStr(raw?.sourceSpecContext) ? { sourceSpecContext: cleanStr(raw?.sourceSpecContext) } : {}),
+    needsAuthoring:
+      typeof raw?.needsAuthoring === 'boolean'
+        ? raw.needsAuthoring
+        : cleanStr(raw?.explanation).split(/\s+/).filter(Boolean).length < 350,
+    ...(cleanStr(raw?.needsAuthoringReason)
+      ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) }
+      : {}),
     editStatus: 'ai_draft',
   };
 }
@@ -770,3 +835,477 @@ export function normalizeModuleScaffoldOutput(
     lastGeneratedAt: new Date().toISOString(),
   };
 }
+
+/* ============================================================================
+ * STAGE 5 PER-SECTION QUALITY CONTRACTS
+ * ============================================================================ */
+
+export interface QualityContractResult {
+  passed: boolean;
+  violations: string[];
+}
+
+export interface AssessmentStrategyContractResult extends QualityContractResult {
+  scenarioMcqCount: number;
+  practicalTaskCount: number;
+  hasCapstoneSynthesis: boolean;
+}
+
+function countWordsSimple(text: unknown): number {
+  const s = cleanStr(text);
+  if (!s) return 0;
+  return s.split(/\s+/).filter(Boolean).length;
+}
+
+function buildTokenShinglesForContract(text: string, size = 4): Set<string> {
+  const tokens = cleanStr(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return new Set();
+  if (tokens.length <= size) return new Set([tokens.join(' ')]);
+  const shingles = new Set<string>();
+  for (let i = 0; i <= tokens.length - size; i++) {
+    shingles.add(tokens.slice(i, i + size).join(' '));
+  }
+  return shingles;
+}
+
+function jaccardSimilarity(a: string, b: string): number {
+  const sa = buildTokenShinglesForContract(a, 4);
+  const sb = buildTokenShinglesForContract(b, 4);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let intersection = 0;
+  for (const s of sa) {
+    if (sb.has(s)) intersection++;
+  }
+  const minSize = Math.min(sa.size, sb.size);
+  return minSize > 0 ? intersection / minSize : 0;
+}
+
+export function detectAiToolsRelevantToLesson(
+  lessonText: string,
+  brief?: Partial<CourseBrief>
+): boolean {
+  if (brief?.aiIntegrationMode === 'none') return false;
+  if (brief?.aiIntegrationMode === 'core') return true;
+  const corpus = `${brief?.title || ''} ${brief?.industryDomain || ''} ${lessonText}`.toLowerCase();
+  return /\b(ai|artificial intelligence|llm|generative|chatgpt|claude|gemini|copilot|prompt|language model|machine learning)\b/i.test(
+    corpus
+  );
+}
+
+export function countCompletePromptWalkthroughs(text: string): number {
+  if (!text) return 0;
+  const matches = new Set<string>();
+
+  // 1. Labelled prompt blocks (supports newline-started OR inline e.g. "Walkthrough — Prompt: ... Output: ..." or ". Revised Prompt: ...")
+  const labelledPattern =
+    /(?:^|\n|[—–.;]\s+)\s*(?:[-*#>]|\d+\.)?\s*\*{0,2}(?:example\s+|sample\s+|copy[-\s]?paste\s+|parameterised\s+|parameterized\s+|reusable\s+|revised\s+|improved\s+|verification\s+)?prompt(?:\s+(?:template|\d+|[A-C]))?\s*:\*{0,2}\s*([\s\S]+?)(?=(?:\n\s*(?:[#*]{2,}|(?:example\s+|sample\s+|flawed\s+ai\s+|expected\s+)?output\s*:|correction\b|(?:revised|improved|example|sample)\s+prompt\s*:))|(?:\s+(?:Flawed\s+AI\s+Output|Expected\s+Output|Example\s+Output|Output|Correction\s*&?\s*Human\s+Review|Revised\s+Prompt|Improved\s+Prompt)\s*:)|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = labelledPattern.exec(text)) !== null) {
+    const body = cleanStr(m[1]);
+    if (countWordsSimple(body) >= 12) {
+      matches.add(body.slice(0, 80).toLowerCase());
+    }
+  }
+
+  // 2. Fenced code/prompt blocks containing parameter variables or imperative instruction
+  const fencedPattern = /```(?:[a-zA-Z]*)\n([\s\S]*?)```/g;
+  while ((m = fencedPattern.exec(text)) !== null) {
+    const body = cleanStr(m[1]);
+    const hasParamOrDirective =
+      /(\[[^\]]+\]|\{[^}]+\}|\b(role|context|task|format|constraints|audience|tone|act as|draft|analyse|analyze|review)\b)/i.test(
+        body
+      );
+    if (hasParamOrDirective && countWordsSimple(body) >= 12) {
+      matches.add(body.slice(0, 80).toLowerCase());
+    }
+  }
+
+  return matches.size;
+}
+
+export function hasAiFailureCase(text: string): boolean {
+  if (!text) return false;
+  const hasFailureSignal =
+    /\b(hallucinat(?:e|ed|es|ion|ing)|fabricated\s+(?:citation|statistic|quote|source|case|law)|flawed\s+(?:ai|output|prompt|draft)|ai\s+failure|failure\s+mode|model\s+(?:error|mistake|overclaim)|incorrect\s+ai|unverified\s+ai|prompt\s+injection|data\s+leakage|pii\s+exposure|poor\s+prompt\s+vs|before\s*(?:vs\.?|\/)\s*after)\b/i.test(
+      text
+    );
+  const hasRemediationSignal =
+    /\b(verif(?:y|ied|ication)|correct(?:ed|ion)?|fix(?:ed)?|red[-\s]?flag|human\s+(?:review|sign[-\s]?off|oversight)|audit|check(?:ed|list)?|sanitis(?:e|ed)|redact)\b/i.test(
+      text
+    );
+  return hasFailureSignal && hasRemediationSignal;
+}
+
+export function validateLessonQualityContract(
+  lesson: GeneratedLessonContent,
+  brief?: Partial<CourseBrief>
+): QualityContractResult {
+  const violations: string[] = [];
+  const explanation = cleanStr(lesson.explanation);
+  const explanationWords = countWordsSimple(explanation);
+
+  if (explanationWords < 380) {
+    violations.push(
+      `Lesson explanation is too short (${explanationWords} words; require >= 380 words of structured instructional prose).`
+    );
+  }
+
+  const subheadingCount = (explanation.match(/^###\s+.+/gm) || []).length;
+  if (subheadingCount < 2) {
+    violations.push(
+      'Lesson explanation lacks structured Markdown ### subheadings (require at least 2 ### sections).'
+    );
+  }
+
+  const examples = cleanStringArray(lesson.workedExamples);
+  if (examples.length < 2) {
+    violations.push(
+      `Lesson requires >= 2 substantive workedExamples (found ${examples.length}).`
+    );
+  } else {
+    examples.forEach((ex, i) => {
+      if (countWordsSimple(ex) < 20) {
+        violations.push(
+          `workedExamples[${i}] is too brief (${countWordsSimple(ex)} words; require >= 20 words showing concrete inputs and outputs).`
+        );
+      }
+    });
+  }
+
+  const guided = cleanStr(lesson.guidedActivity);
+  if (countWordsSimple(guided) < 20) {
+    violations.push(
+      `guidedActivity is too brief (${countWordsSimple(guided)} words; require >= 20 words with explicit deliverable and self-check criteria).`
+    );
+  } else if (
+    !/\b(deliverable|checklist|rubric|criteria|self[-\s]?check|submit|draft|produce|document|template|memo|scorecard)\b/i.test(
+      guided
+    )
+  ) {
+    violations.push(
+      'guidedActivity must specify a concrete learner deliverable and self-check or evaluation criteria.'
+    );
+  }
+
+  const practical = cleanStr(lesson.practicalApplication);
+  if (countWordsSimple(practical) < 15) {
+    violations.push(
+      `practicalApplication is too brief (${countWordsSimple(practical)} words; require >= 15 words of workplace transfer steps).`
+    );
+  }
+
+  if (guided && practical && jaccardSimilarity(guided, practical) > 0.55) {
+    violations.push(
+      'practicalApplication duplicates guidedActivity (>55% overlap); each must present a distinct task.'
+    );
+  }
+
+  if (examples.length > 0 && guided) {
+    if (examples.some(ex => jaccardSimilarity(ex, guided) > 0.55)) {
+      violations.push(
+        'guidedActivity repeats workedExamples text (>55% overlap); keep demonstrations and exercises distinct.'
+      );
+    }
+  }
+
+  if (examples.length > 0 && practical) {
+    if (examples.some(ex => jaccardSimilarity(ex, practical) > 0.55)) {
+      violations.push(
+        'practicalApplication repeats workedExamples text (>55% overlap).'
+      );
+    }
+  }
+
+  const terms = Array.isArray(lesson.keyTerminology)
+    ? lesson.keyTerminology.filter(k => cleanStr(k?.term) && cleanStr(k?.definition))
+    : [];
+  if (terms.length < 2) {
+    violations.push(
+      `keyTerminology requires >= 2 well-defined domain terms (found ${terms.length}).`
+    );
+  } else {
+    terms.forEach(kt => {
+      if (countWordsSimple(kt.definition) < 6) {
+        violations.push(`Key term "${kt.term}" definition is too terse (<6 words).`);
+      }
+    });
+  }
+
+  const fullLessonCorpus = [
+    lesson.title,
+    explanation,
+    ...examples,
+    guided,
+    practical,
+    lesson.sourceSpecContext || '',
+  ].join('\n');
+
+  if (detectAiToolsRelevantToLesson(fullLessonCorpus, brief)) {
+    const promptCount = countCompletePromptWalkthroughs(
+      [explanation, ...examples, guided, practical].join('\n')
+    );
+    if (promptCount < 3) {
+      violations.push(
+        `AI-tool lesson requires >= 3 complete parameterised copy-pasteable prompt walk-throughs (found ${promptCount}). Format each clearly with "Prompt:" or a fenced block and [variable] placeholders.`
+      );
+    }
+    if (!hasAiFailureCase([explanation, ...examples, guided, practical].join('\n'))) {
+      violations.push(
+        'AI-tool lesson requires >= 1 concrete flawed AI failure case (e.g., hallucination, fabricated citation, bias, or data leakage) paired with verification/correction steps.'
+      );
+    }
+  }
+
+  return {
+    passed: violations.length === 0,
+    violations,
+  };
+}
+
+export function validateScenarioQualityContract(
+  sc: GeneratedScenarioContent
+): QualityContractResult {
+  const violations: string[] = [];
+  if (!cleanStr(sc.role)) violations.push('Scenario missing non-empty "role".');
+  if (!cleanStr(sc.objective)) violations.push('Scenario missing non-empty "objective".');
+  if (!cleanStr(sc.constraints)) violations.push('Scenario missing non-empty "constraints".');
+  if (countWordsSimple(sc.situation) < 15) {
+    violations.push('Scenario "situation" must be a concrete workplace narrative (>= 15 words).');
+  }
+  if (countWordsSimple(sc.decisionPrompt) < 6) {
+    violations.push('Scenario "decisionPrompt" must ask a specific decision question (>= 6 words).');
+  }
+  const options = cleanStringArray(sc.decisionOptions);
+  if (options.length < 4) {
+    violations.push(`Scenario "decisionOptions" requires >= 4 distinct options (found ${options.length}).`);
+  } else if (options.some(o => /\b(all|none)\s+of\s+the\s+above\b/i.test(o))) {
+    violations.push('Scenario "decisionOptions" must not include "All/None of the above".');
+  }
+  if (!cleanStr(sc.recommendedAction)) {
+    violations.push('Scenario missing "recommendedAction".');
+  }
+  const mistakes = cleanStringArray(sc.commonMistakes);
+  if (mistakes.length < 2) {
+    violations.push(`Scenario "commonMistakes" requires 2–3 distinct mistakes (found ${mistakes.length}).`);
+  }
+  if (countWordsSimple(sc.modelDebrief) < 15) {
+    violations.push('Scenario "modelDebrief" must explain reasoning thoroughly (>= 15 words).');
+  }
+  return {
+    passed: violations.length === 0,
+    violations,
+  };
+}
+
+export function validateModuleScenariosVariety(
+  scenarios: GeneratedScenarioContent[]
+): QualityContractResult {
+  const violations: string[] = [];
+  if (!Array.isArray(scenarios) || scenarios.length < 3) {
+    violations.push(`Module requires >= 3 workplace scenarios (found ${scenarios?.length || 0}).`);
+    return { passed: false, violations };
+  }
+  const roleSet = new Set(
+    scenarios
+      .map(s => cleanStr(s.role).toLowerCase())
+      .filter(Boolean)
+  );
+  if (roleSet.size < Math.min(scenarios.length, 2)) {
+    violations.push('Scenarios repeat the same role across all scenarios; vary roles and South African workplace sectors.');
+  }
+  const titleSet = new Set(
+    scenarios.map(s => cleanStr(s.title).toLowerCase()).filter(Boolean)
+  );
+  if (titleSet.size < scenarios.length) {
+    violations.push('Duplicate scenario titles detected within the module.');
+  }
+  return { passed: violations.length === 0, violations };
+}
+
+export function validateCaseStudyQualityContract(
+  cs: GeneratedCaseStudyContent
+): QualityContractResult {
+  const violations: string[] = [];
+  if (countWordsSimple(cs.background) < 40) {
+    violations.push(
+      `Case study "${cs.title || cs.id}" background narrative is too short (${countWordsSimple(cs.background)} words; require >= 40 words).`
+    );
+  }
+  const stakeholders = cleanStringArray(cs.stakeholders);
+  if (stakeholders.length < 2) {
+    violations.push(
+      `Case study "${cs.title || cs.id}" requires >= 2 named stakeholders (found ${stakeholders.length}).`
+    );
+  }
+  const dataPoints = cleanStringArray(cs.dataPoints);
+  if (dataPoints.length < 2) {
+    violations.push(
+      `Case study "${cs.title || cs.id}" requires >= 2 dataPoints (source-cited or labelled hypothetical; found ${dataPoints.length}).`
+    );
+  }
+  const questions = cleanStringArray(cs.analysisQuestions);
+  if (questions.length < 3) {
+    violations.push(
+      `Case study "${cs.title || cs.id}" requires >= 3 analysisQuestions (found ${questions.length}).`
+    );
+  }
+  if (countWordsSimple(cs.facilitatorNotes) < 20) {
+    violations.push(
+      `Case study "${cs.title || cs.id}" facilitatorNotes requires >= 20 words of model debrief guidance.`
+    );
+  }
+  return {
+    passed: violations.length === 0,
+    violations,
+  };
+}
+
+export function validateAssessmentStrategyContract(
+  plan: {
+    passRequirementPercent: number;
+    knowledgeWeightPercent: number;
+    practicalWeightPercent: number;
+    strategySummary: string;
+    items: AssessmentItem[];
+  },
+  brief?: Partial<CourseBrief>
+): AssessmentStrategyContractResult {
+  const violations: string[] = [];
+  const items = Array.isArray(plan?.items) ? plan.items : [];
+
+  const kDeclared = Number(plan?.knowledgeWeightPercent) || 0;
+  const pDeclared = Number(plan?.practicalWeightPercent) || 0;
+  if (kDeclared + pDeclared !== 100) {
+    violations.push(
+      `Declared Knowledge (${kDeclared}%) + Practical (${pDeclared}%) weights must equal 100%.`
+    );
+  }
+
+  const totalWeight = items.reduce((sum, it) => sum + (Number(it.weightingPercent) || 0), 0);
+  const actualK = items
+    .filter(it => it.assessmentDomain === 'knowledge')
+    .reduce((sum, it) => sum + (Number(it.weightingPercent) || 0), 0);
+  const actualP = items
+    .filter(it => it.assessmentDomain === 'practical')
+    .reduce((sum, it) => sum + (Number(it.weightingPercent) || 0), 0);
+  if (Math.round(totalWeight) !== 100) {
+    violations.push(`Total assessment item weights equal ${totalWeight}% instead of 100%.`);
+  }
+  if (kDeclared + pDeclared === 100 && (Math.round(actualK) !== kDeclared || Math.round(actualP) !== pDeclared)) {
+    violations.push(
+      `Knowledge (${actualK}%) and Practical (${actualP}%) item totals do not match declared split (${kDeclared}% / ${pDeclared}%).`
+    );
+  }
+
+  // Scenario-based MCQs (>= 10)
+  const mcqItems = items.filter(it => it.type === 'mcq' || it.type === 'multi_response');
+  if (mcqItems.length < 10) {
+    violations.push(
+      `Stage 4 Assessment Plan requires >= 10 scenario-based MCQs (found ${mcqItems.length}).`
+    );
+  }
+  for (const mcq of mcqItems) {
+    const opts = cleanStringArray(mcq.options);
+    const keys = Array.isArray(mcq.correctIndices) ? mcq.correctIndices : [];
+    const badKey = keys.length === 0 || keys.some(k => !Number.isInteger(k) || k < 0 || k >= opts.length);
+    if (opts.length < 4 || badKey || !cleanStr(mcq.explanation) || countWordsSimple(mcq.promptOrQuestion) < 10) {
+      violations.push(
+        `MCQ "${mcq.title || mcq.id}" must present a scenario-framed question (>= 10 words), 4 distinct plausible options, a valid answer key, and an explanation.`
+      );
+      break;
+    }
+  }
+
+  // Practical tasks (>= 2) with 4-criterion 100%-weighted rubrics
+  const practicalItems = items.filter(
+    it =>
+      it.assessmentDomain === 'practical' ||
+      PRACTICAL_DOMAIN_TYPES.has(it.type)
+  );
+  if (practicalItems.length < 2) {
+    violations.push(
+      `Stage 4 Assessment Plan requires >= 2 practical workplace tasks (found ${practicalItems.length}).`
+    );
+  }
+
+  for (const pItem of practicalItems) {
+    const rubric = Array.isArray(pItem.rubric) ? pItem.rubric : [];
+    const rubricWeight = rubric.reduce((sum, r) => sum + (Number(r.weightPercent) || 0), 0);
+    if (rubric.length < 4 || Math.round(rubricWeight) !== 100) {
+      violations.push(
+        `Practical assessment "${pItem.title || pItem.id}" requires a >= 4-criterion rubric whose weights sum strictly to 100% (found ${rubric.length} criteria, ${rubricWeight}% total).`
+      );
+    }
+  }
+
+  const aiEnabled = (brief?.aiIntegrationMode || 'partial') !== 'none';
+  if (aiEnabled) {
+    const aiEvidenceTasks = practicalItems.filter(it => {
+      const corpus = [
+        it.title,
+        it.objective,
+        it.instructions,
+        it.promptOrQuestion,
+        it.modelAnswer,
+        it.markingGuide,
+        ...(it.rubric || []).map(r => `${r.criterion} ${r.competentStandard}`),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const mentionsPrompt = /\b(?:prompt|parameteris(?:e|ed)|parameteriz(?:e|ed))\b/i.test(corpus);
+      const mentionsRawOutput = /\b(?:raw\s+ai\s+output|unmodified\s+ai|ai\s+draft|generated\s+output)\b/i.test(
+        corpus
+      );
+      const mentionsHumanEdits =
+        /\b(?:human\s+(?:edit|edits|review|sign[-\s]?off|verif)|verification\s+log|tracked\s+changes|revised\s+draft)\b/i.test(
+          corpus
+        );
+      return mentionsPrompt && mentionsRawOutput && mentionsHumanEdits;
+    });
+    if (aiEvidenceTasks.length < 2) {
+      violations.push(
+        `AI-enabled course requires >= 2 practical AI-tool tasks requiring learners to submit (a) parameterised prompt, (b) raw AI output, and (c) human edits / verification log (found ${aiEvidenceTasks.length}).`
+      );
+    }
+  }
+
+  // Capstone synthesis (summative cross-module synthesis)
+  const capstones = practicalItems.filter(it => {
+    const isCapstoneLabel = /\b(?:capstone|synthesis|integrative)\b/i.test(
+      `${it.title} ${it.objective} ${it.instructions}`
+    );
+    const spansMultipleOutcomes = Array.isArray(it.outcomeIds) && it.outcomeIds.length >= 2;
+    return it.classification === 'summative' && (isCapstoneLabel || spansMultipleOutcomes);
+  });
+  if (capstones.length === 0) {
+    violations.push(
+      'Stage 4 Assessment Plan requires at least 1 summative cross-module Capstone Synthesis task spanning multiple learning outcomes.'
+    );
+  }
+
+  // Formative vs summative consistency
+  const misclassifiedCapstone = practicalItems.find(
+    it =>
+      /\b(?:capstone|final\s+synthesis)\b/i.test(it.title || '') &&
+      it.classification !== 'summative'
+  );
+  if (misclassifiedCapstone) {
+    violations.push(
+      `Capstone assessment "${misclassifiedCapstone.title}" must be classified as "summative", not "formative".`
+    );
+  }
+
+  return {
+    passed: violations.length === 0,
+    violations,
+    scenarioMcqCount: mcqItems.length,
+    practicalTaskCount: practicalItems.length,
+    hasCapstoneSynthesis: capstones.length > 0,
+  };
+}
+
+

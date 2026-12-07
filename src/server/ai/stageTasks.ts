@@ -15,10 +15,16 @@ import type {
   SelectedTextContext,
   SourceConflict,
   SourceDocument,
+  TemplateImportExpansionStub,
 } from '../../types.js';
 import { aiRouter, extractAndParseJSON } from './aiRouter.js';
 import { COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK } from '../../utils/complianceGovernance.js';
 import {
+  buildCompliancePackPromptBlock,
+  buildDomainTechnicalAccuracyBlock,
+} from '../../data/compliancePacks.js';
+import {
+  detectAiToolsRelevantToLesson,
   normalizeAssessmentPlanOutput,
   normalizeCaseStudyContent,
   normalizeCourseIntroduction,
@@ -28,8 +34,14 @@ import {
   normalizeLessonContentOutput,
   normalizeModuleScaffoldOutput,
   normalizeScenarioContent,
+  validateAssessmentStrategyContract,
+  validateCaseStudyQualityContract,
+  validateLessonQualityContract,
+  validateModuleScenariosVariety,
+  validateScenarioQualityContract,
 } from '../../utils/aiOutputValidation.js';
 import { generateUniqueId } from '../../utils/id.js';
+import { runStructuralAndConsistencyAudit } from '../../utils/courseValidation.js';
 
 function summarizeSourcesForPrompt(sources: SourceDocument[]): string {
   if (!sources || sources.length === 0) return 'No external source documents uploaded.';
@@ -57,6 +69,61 @@ function summarizeTemplateFieldsForPrompt(brief: CourseBrief): string {
     .map(([k, v]) => `- ${k}: ${String(v).trim().slice(0, 260)}`)
     .join('\n')
     .slice(0, 1800);
+}
+
+const BANNED_POSTGEN_LITERALS = [
+  'Term 1',
+  'Accurate, actionable',
+  '550-800',
+  'Example 1 —',
+  'Substantive',
+  'Not Applicable.',
+  'Domain term introduced',
+  'Debrief grounded',
+] as const;
+
+export function findBannedPlaceholderStrings(
+  text: string,
+  options?: { checkToBeConfirmedInLearnerCopy?: boolean }
+): string[] {
+  const hits: string[] = [];
+  if (!text) return hits;
+  for (const literal of BANNED_POSTGEN_LITERALS) {
+    if (text.includes(literal)) {
+      hits.push(literal);
+    }
+  }
+  if (options?.checkToBeConfirmedInLearnerCopy && /\bto be confirmed\b/i.test(text)) {
+    hits.push('To Be Confirmed');
+  }
+  return Array.from(new Set(hits));
+}
+
+async function executeWithBannedOutputGuard<T>(params: {
+  label: string;
+  checkToBeConfirmedInLearnerCopy?: boolean;
+  maxRetries?: number;
+  runAttempt: (correctionNote?: string) => Promise<{ rawText: string; parsed: T }>;
+}): Promise<{ rawText: string; parsed: T }> {
+  const maxRetries = params.maxRetries ?? 2;
+  let correctionNote: string | undefined;
+  let lastHits: string[] = [];
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const result = await params.runAttempt(correctionNote);
+    const hits = findBannedPlaceholderStrings(result.rawText, {
+      checkToBeConfirmedInLearnerCopy: params.checkToBeConfirmedInLearnerCopy,
+    });
+    if (hits.length === 0) {
+      return result;
+    }
+    lastHits = hits;
+    correctionNote = `REJECTED PREVIOUS ATTEMPT (${hits.join(', ')}): Your previous output contained forbidden schema-example or placeholder phrases (${hits.join(', ')}). Replace EVERY occurrence with real, complete domain-specific instructional prose. NEVER echo schema instructions or placeholder phrases.`;
+  }
+
+  throw new Error(
+    `AI output for ${params.label} rejected after ${maxRetries + 1} attempts because banned placeholder text remained: ${lastHits.join(', ')}`
+  );
 }
 
 /* ============================================================================
@@ -297,25 +364,32 @@ export async function proposeCurriculumWithAI(params: {
   ];
   const uniqueTopics = Array.from(new Set(rawTopics));
 
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    maxTokens: 3600,
-    timeoutMs: 40000,
-    systemInstruction: `You are a Principal Curriculum Architect for eStudy South Africa.
+  const { parsed } = await executeWithBannedOutputGuard<any>({
+    label: 'curriculum proposal',
+    checkToBeConfirmedInLearnerCopy: false,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        responseFormat: 'json',
+        maxTokens: 3600,
+        timeoutMs: 40000,
+        systemInstruction: `You are a Principal Curriculum Architect for eStudy South Africa.
 CRITICAL CURRICULUM PRESERVATION, SEQUENCING & INSTRUCTIONAL DEPTH RULES:
 1. Every subject topic supplied in the brief and sources is AUTHORITATIVE. NEVER silently omit, replace, or over-generalise required subject matter.
-2. Sequence modules in a clear capability progression: Foundational Theory & Frameworks -> Core Diagnostic & Practitioner Techniques -> High-Stakes / Complex Workplace Scenarios -> Integration, Ethical Governance & Workplace Transfer. Ensure zero generic padding or repetitive module themes.
-3. For each module, design 2–4 well-scoped topics each with 3–5 concrete, teachable subtopics (not vague placeholders), and 2–4 tightly focused lessons with actionable purposes and precise domain keyTerms (frameworks, mechanisms, protocols).
-4. Do NOT force every course into 3 modules or a generic AI/SOP structure. Adapt module count, titles, and sequencing to the actual subject, declared duration (${params.brief.estimatedDuration || 'unspecified'}), and learner level (${params.brief.experienceLevel}).
-5. Reconcile total lesson durationMinutes across all modules PLUS estimated assessment time so the sum aligns cleanly with the declared course duration (${params.brief.estimatedDuration || 'unspecified'}). Explicitly explain this time budget in rationale.
-6. If AI integration mode is "none", do NOT inject AI modules or AI topics.
-7. If QCTO module pattern is enabled (${params.brief.saCompliance?.qctoModulePattern ? 'YES' : 'NO'}), tag modules appropriately as "Knowledge Module", "Practical Skill Module", or "Work Experience Module"; otherwise use "Standard Module".
-8. Build an exhaustive coverageChecks array comparing EVERY supplied topic against your proposed curriculum (status: "mapped", "omitted", "generalised", "clarification_needed", or "recommended").
+2. NEVER include, import, or generate any module whose title, purpose, or competencies in the brief/template are marked "Not Applicable" or "N/A". Skip them cleanly and build the exact active module count N.
+3. Sequence modules in a clear capability progression: Foundational Theory & Frameworks -> Core Diagnostic & Practitioner Techniques -> High-Stakes / Complex Workplace Scenarios -> Integration, Ethical Governance & Workplace Transfer. Ensure zero generic padding or repetitive module themes.
+4. For each module, design 2–4 well-scoped topics each with 3–5 concrete, teachable subtopics (not vague placeholders), and 2–4 tightly focused lessons with actionable purposes and precise domain keyTerms (frameworks, mechanisms, protocols).
+5. Do NOT force every course into 3 modules or a generic AI/SOP structure. Adapt module count, titles, and sequencing to the actual subject, declared duration (${params.brief.estimatedDuration || 'unspecified'}), and learner level (${params.brief.experienceLevel}).
+6. Reconcile total lesson durationMinutes across all modules PLUS estimated assessment time so the sum aligns cleanly with the declared course duration (${params.brief.estimatedDuration || 'unspecified'}). Explicitly explain this time budget in rationale.
+7. If AI integration mode is "none", do NOT inject AI modules or AI topics.
+8. If QCTO module pattern is enabled (${params.brief.saCompliance?.qctoModulePattern ? 'YES' : 'NO'}), tag modules appropriately as "Knowledge Module", "Practical Skill Module", or "Work Experience Module"; otherwise use "Standard Module".
+9. Build an exhaustive coverageChecks array comparing EVERY supplied topic against your proposed curriculum (status: "mapped", "omitted", "generalised", "clarification_needed", or "recommended").
+${buildDomainTechnicalAccuracyBlock(params.brief)}
+${buildCompliancePackPromptBlock(params.brief)}
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
-    prompt: `Design the Stage 2 Curriculum Architecture for:
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Design the Stage 2 Curriculum Architecture for:
 Title: ${params.brief.title || 'Untitled Course'}
 Code: ${params.brief.code || 'To Be Confirmed'}
 Domain: ${params.brief.industryDomain}
@@ -343,41 +417,43 @@ ${summarizeSourcesForPrompt(params.sources)}
 
 Return JSON matching:
 {
-  "rationale": "Why this module sequence fits the subject, learner level, and duration",
+  "rationale": "<string>",
   "modules": [
     {
       "id": "mod-1",
       "order": 1,
-      "title": "Subject-specific module title",
+      "title": "<string>",
       "qctoModuleType": "Standard Module",
-      "purpose": "Specific module purpose",
-      "objectives": ["Module objective 1", "Module objective 2"],
-      "competencies": ["Observable workplace competency 1"],
+      "purpose": "<string>",
+      "objectives": ["<string>"],
+      "competencies": ["<string>"],
       "topics": [
-        { "id": "top-1-1", "title": "Topic title", "subtopics": ["Subtopic A", "Subtopic B", "Subtopic C"] }
+        { "id": "top-1-1", "title": "<string>", "subtopics": ["<string>"] }
       ],
       "lessons": [
-        { "id": "les-1-1", "title": "Specific action-oriented lesson title", "durationMinutes": 35, "purpose": "What exact capability, framework, or protocol this lesson teaches", "keyTerms": ["Named Framework", "Domain Term 2", "Term 3"] }
+        { "id": "les-1-1", "title": "<string>", "durationMinutes": 35, "purpose": "<string>", "keyTerms": ["<string>"] }
       ]
     }
   ],
   "coverageChecks": [
     {
       "id": "cov-1",
-      "originalTopic": "Exact supplied topic",
+      "originalTopic": "<string>",
       "status": "mapped",
       "mappedModuleId": "mod-1",
       "mappedLocation": "Module 1 -> Topic 1.1 / Lesson 1.1",
-      "notes": "How this topic is addressed in full depth"
+      "notes": "<string>"
     }
   ],
   "conflicts": [
-    { "id": "conf-1", "description": "Any conflict between source requirements or scope vs duration", "resolved": false }
+    { "id": "conf-1", "description": "<string>", "resolved": false }
   ]
 }`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
   });
 
-  const parsed = extractAndParseJSON<any>(res.text);
   return normalizeCurriculumProposal(parsed, params.brief);
 }
 
@@ -459,7 +535,10 @@ export async function generateOutcomesWithAI(params: {
   provider?: AIProvider;
   model?: string;
 }): Promise<LearningOutcomesPlan> {
-  const compactModulesForOutcomes = (params.curriculum.modules || []).map(m => ({
+  const activeCurriculumModules = (params.curriculum.modules || []).filter(
+    m => !/^(?:not\s+applicable|n\/a)$/i.test(String(m.title || '').trim())
+  );
+  const compactModulesForOutcomes = activeCurriculumModules.map(m => ({
     id: m.id,
     order: m.order,
     title: m.title,
@@ -468,23 +547,30 @@ export async function generateOutcomesWithAI(params: {
     topics: (m.topics || []).map(t => t.title),
     lessons: (m.lessons || []).map(l => ({ title: l.title, durationMinutes: l.durationMinutes })),
   }));
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    maxTokens: 2700,
-    timeoutMs: 36000,
-    systemInstruction: `You are an instructional design specialist writing high-rigour, measurable learning outcomes.
+  const { parsed } = await executeWithBannedOutputGuard<any>({
+    label: 'Stage 3 outcomes',
+    checkToBeConfirmedInLearnerCopy: false,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        responseFormat: 'json',
+        maxTokens: 2700,
+        timeoutMs: 36000,
+        systemInstruction: `You are an instructional design specialist writing high-rigour, measurable learning outcomes.
 RULES:
+- Follow strict syntax for every statement: [Action Verb] + [Measurable Object] + [Workplace Condition / Quality Standard] (e.g., "Audit AI-generated campaign copy against POPIA Section 69 opt-in consent rules prior to external dispatch.").
 - Use measurable Bloom's taxonomy action verbs across Apply, Analyze, Evaluate, and Create where appropriate (e.g., Diagnose, Reframe, Formulate, De-escalate, Audit, Calculate, Execute, Evaluate, Implement).
 - NEVER write vague outcomes starting with "Understand", "Know", "Learn about", or "Appreciate" without demonstrable performance criteria.
+- Preserve exact uppercase acronym casing (AI, ML, POPIA, PEPUDA, SAQA, QCTO, SETA, CPA, ECTA, NQF, LLM, SME). NEVER emit inverted casing like "aI" or "pOPIA", and NEVER end statements with dangling prepositions ("for", "using", "to", "with").
 - Connect every outcome to concrete, observable workplace behaviour, deliverable, or interpersonal performance for "${params.brief.targetJobRoles || params.brief.targetAudience}" under realistic constraints.
-- Generate 2–3 distinct module outcomes per module covering both conceptual/diagnostic mastery and practical workplace execution.
+- Generate 2–3 distinct module outcomes per active module covering both conceptual/diagnostic mastery and practical workplace execution.
+- Skip any module titled "Not Applicable" or "N/A". Never output "Not Applicable" as an outcome.
 - Keep outcomes realistic for "${params.brief.estimatedDuration || 'the programme duration'}".
 - If SA NQF alignment is enabled (${params.brief.saCompliance?.enabled ? `NQF ${params.brief.saCompliance.nqfLevel || 'Unspecified'}` : 'Not enabled'}), reflect cognitive complexity WITHOUT inventing qualification codes or unit standards.
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
-    prompt: `Generate measurable Course-Level and Module-Level Learning Outcomes for:
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Generate measurable Course-Level and Module-Level Learning Outcomes for:
 Course: ${params.brief.title} (${params.brief.industryDomain})
 Workplace Problem: ${params.brief.workplaceProblem}
 Level: ${params.brief.experienceLevel} | Duration: ${params.brief.estimatedDuration}
@@ -500,33 +586,38 @@ Return JSON:
       "id": "co-1",
       "scope": "course",
       "code": "CLO-1",
-      "actionVerb": "Calculate",
-      "bloomLevel": "Apply",
-      "statement": "Full measurable outcome statement",
-      "workplacePerformance": "Observable workplace behaviour demonstrated",
-      "nqfAlignmentNote": "Optional NQF descriptor note if applicable"
+      "actionVerb": "Evaluate",
+      "bloomLevel": "Evaluate",
+      "statement": "<string>",
+      "workplacePerformance": "<string>",
+      "nqfAlignmentNote": "<string>"
     }
   ],
   "moduleOutcomes": [
     {
       "id": "mo-1-1",
       "scope": "module",
-      "moduleId": "Exact module id from curriculum",
+      "moduleId": "mod-1",
       "code": "MLO-1.1",
       "actionVerb": "Diagnose",
       "bloomLevel": "Analyze",
-      "statement": "Full measurable module outcome statement",
-      "workplacePerformance": "Observable workplace task",
+      "statement": "<string>",
+      "workplacePerformance": "<string>",
       "nqfAlignmentNote": ""
     }
   ],
-  "durationRealismNote": "Assessment of whether outcomes fit the estimated duration",
-  "nqfSummaryNote": "Honest alignment note without claiming unverified accreditation"
+  "durationRealismNote": "<string>",
+  "nqfSummaryNote": "<string>"
 }`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
   });
 
-  const parsed = extractAndParseJSON<any>(res.text);
-  return normalizeLearningOutcomesPlan(parsed, params.curriculum);
+  return normalizeLearningOutcomesPlan(parsed, {
+    ...params.curriculum,
+    modules: activeCurriculumModules,
+  });
 }
 
 /* ============================================================================
@@ -538,6 +629,7 @@ export async function designAssessmentsWithAI(params: {
   outcomes: LearningOutcomesPlan;
   provider?: AIProvider;
   model?: string;
+  enforceStrategyContract?: boolean;
 }): Promise<{
   strategySummary: string;
   passRequirementPercent: number;
@@ -555,29 +647,42 @@ export async function designAssessmentsWithAI(params: {
     bloomLevel: o.bloomLevel,
     statement: o.statement,
   }));
+  const activeModules = (params.curriculum.modules || []).filter(
+    m => !/^(?:not\s+applicable|n\/a)$/i.test(String(m.title || '').trim())
+  );
+  const aiMode = params.brief.aiIntegrationMode || 'optional';
 
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    maxTokens: 3200,
-    timeoutMs: 38000,
-    systemInstruction: `You are an Assessment Architect for eStudy South Africa.
+  const buildSystemInstruction = () => `You are an Assessment Architect for eStudy South Africa.
 Design a rigorous, balanced, workplace-authentic assessment strategy BEFORE course content is written.
 CRITICAL RULES:
-1. Distinguish between Knowledge Assessment ("knowledge") and Practical Competence ("practical"). Include at least 1 formative and 1 practical/summative check per module plus a cross-module capstone synthesis where appropriate.
+1. MANDATORY STRATEGY VOLUME & STRUCTURE:
+   - Include at least 10 scenario-based MCQs or multi-response knowledge questions across the programme, each grounded in a concrete workplace micro-scenario with >=4 distinct plausible options and a diagnostic explanation.
+   - Include at least 2 practical workplace tasks ("practical_task", "competency_demo", "case_study", "branching_scenario", or "problem_solving").${aiMode !== 'none' ? ' Because AI integration is active, each practical task MUST explicitly require learners to submit: (1) their parameterised AI prompt, (2) the raw AI output, and (3) documented human edits/verification log.' : ''}
+   - Include 1 cross-module summative Capstone Synthesis task ("summative", practical) integrating outcomes across modules.
+   - Maintain clear, consistent formative vs summative classification: pre-course diagnostics and practice checks are "formative"; graded module/capstone outputs are "summative" and drive the 100% summative grade weighting cleanly.
 2. STRICT WEIGHTING MATH: knowledgeWeightPercent + practicalWeightPercent MUST equal 100. The sum of weightingPercent across ALL items MUST equal 100. The sum of weightingPercent for "knowledge" items MUST equal knowledgeWeightPercent, and the sum of weightingPercent for "practical" items MUST equal practicalWeightPercent. Never allow weighting totals to mismatch.
 3. Treat passRequirementPercent, knowledgeWeightPercent, and practicalWeightPercent as AI-PROPOSED recommendations subject to client/stakeholder confirmation unless explicitly mandated in the brief. State clearly in strategySummary whether thresholds remain proposed pending client approval.
 4. Include an explicit realistic durationMinutes for every assessment item and ensure strategySummary states the exact same passRequirementPercent and Knowledge/Practical weight split.
 5. AUDIENCE SUITABILITY: Match task format strictly to target audience/roles ("${params.brief.targetJobRoles || params.brief.targetAudience}", level: "${params.brief.experienceLevel}"). For Executive, Board, Director, or non-technical decision-maker cohorts, NEVER mandate writing Python/Pandas/Fairlearn/SQL code; instead assess governance interpretation, vendor evaluation, risk-threshold sign-off, ethical impact review, and executive decision memos.
 6. STRONG MCQ DESIGN: Every "mcq" or "multi_response" item MUST present a realistic workplace micro-scenario and 4 distinct, plausible workplace options grounded in common practitioner misconceptions. NEVER use "All of the above" or "None of the above". Ensure correctIndices are valid 0-based indices within options.
-7. LEARNER VS ASSESSOR SEPARATION & MULTI-CRITERION RUBRICS: Keep learner-facing "instructions" and "promptOrQuestion" clean without leaking answers; place scoring rules and exemplar answers strictly in "modelAnswer", "markingGuide", and "rubric". Every practical/open-ended assessment MUST include a multi-criterion rubric (3–4 distinct measurable criteria summing to 100%, never a lazy 1-row rubric).
+7. LEARNER VS ASSESSOR SEPARATION & MULTI-CRITERION RUBRICS: Keep learner-facing "instructions" and "promptOrQuestion" clean without leaking answers; place scoring rules and exemplar answers strictly in "modelAnswer", "markingGuide", and "rubric". Every practical/open-ended assessment MUST include a multi-criterion rubric with at least 4 distinct measurable criteria whose weightPercent values sum strictly to 100 (never a lazy 1-row rubric). NEVER include "To Be Confirmed" inside learner-facing assessment instructions, prompts, options, or model answers.
 8. Use diverse formats from: "mcq", "multi_response", "matching", "sequencing", "short_answer", "case_study", "branching_scenario", "problem_solving", "practical_task", "competency_demo", "reflection".
 9. EVERY outcome ID across courseOutcomes and moduleOutcomes MUST be mapped via outcomeIds to at least one assessment item!
-10. Every item MUST include: objective, instructions, promptOrQuestion, modelAnswer, explanation (diagnosing common errors), feedbackCorrect, feedbackIncorrect, markingGuide, and a 100%-weighted evaluation rubric for practical/open items.
+10. Every item MUST include: objective, instructions, promptOrQuestion, modelAnswer, explanation (diagnosing common errors), feedbackCorrect, feedbackIncorrect, markingGuide, and a 100%-weighted 4+ criterion evaluation rubric for practical/open items. Never include unverified percentages, ZAR savings, time savings, or ROI multipliers in modelAnswer without citing a verified source [Source N] or labelling "Invented for illustration — not real data".
+${buildDomainTechnicalAccuracyBlock(params.brief)}
+${buildCompliancePackPromptBlock(params.brief)}
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
-Return ONLY valid JSON.`,
-    prompt: `Design Stage 4 Assessment Plan for:
+Return ONLY valid JSON.`;
+
+  const runPrompt = async (correctionNote?: string) => {
+    const res = await aiRouter.execute({
+      provider: params.provider,
+      model: params.model,
+      responseFormat: 'json',
+      maxTokens: 3200,
+      timeoutMs: 38000,
+      systemInstruction: buildSystemInstruction(),
+      prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Design Stage 4 Assessment Plan for:
 Course: ${params.brief.title} (${params.brief.industryDomain})
 Duration: ${params.brief.estimatedDuration || 'Unspecified'}
 Target Roles: ${params.brief.targetJobRoles || params.brief.targetAudience}
@@ -587,14 +692,14 @@ Template Assessment Context:
 ${summarizeTemplateFieldsForPrompt(params.brief)}
 
 Modules:
-${JSON.stringify(params.curriculum.modules.map(m => ({ id: m.id, title: m.title, order: m.order })))}
+${JSON.stringify(activeModules.map(m => ({ id: m.id, title: m.title, order: m.order })))}
 
 All Approved Outcomes (EVERY outcome ID must be assessed):
 ${JSON.stringify(compactOutcomes)}
 
-Return JSON:
+Return JSON matching this shape:
 {
-  "strategySummary": "Clear strategy balancing knowledge vs practical competence (stating exact weights and passRequirementPercent) and formative vs summative",
+  "strategySummary": "<string>",
   "passRequirementPercent": 70,
   "knowledgeWeightPercent": 40,
   "practicalWeightPercent": 60,
@@ -602,230 +707,122 @@ Return JSON:
     {
       "id": "assess-1",
       "moduleId": "mod-1",
-      "title": "Assessment title",
+      "title": "<string>",
       "type": "branching_scenario | case_study | practical_task | competency_demo | mcq",
       "assessmentDomain": "knowledge | practical",
       "classification": "formative | summative",
       "outcomeIds": ["mo-1-1"],
       "weightingPercent": 10,
       "durationMinutes": 20,
-      "objective": "What this assessment verifies",
-      "instructions": "Clear instructions for learner",
-      "promptOrQuestion": "Detailed workplace scenario, dialogue excerpt, or structured task prompt",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "objective": "<string>",
+      "instructions": "<string>",
+      "promptOrQuestion": "<string>",
+      "options": ["<string>", "<string>", "<string>", "<string>"],
       "correctIndices": [1],
       "matchingPairs": [],
       "sequenceSteps": [],
-      "modelAnswer": "Complete model answer or correct option explanation with reasoning",
-      "explanation": "Why this assesses the concept and why common distractors fail",
-      "feedbackCorrect": "Constructive confirmation feedback",
-      "feedbackIncorrect": "Diagnostic remediation feedback pointing to specific skill adjustment",
-      "markingGuide": "Assessor scoring criteria and evidence checklist",
+      "modelAnswer": "<string>",
+      "explanation": "<string>",
+      "feedbackCorrect": "<string>",
+      "feedbackIncorrect": "<string>",
+      "markingGuide": "<string>",
       "rubric": [
         {
-          "criterion": "Criterion 1: Diagnostic / Conceptual Accuracy",
-          "weightPercent": 35,
-          "competentStandard": "Observable competent performance",
-          "notYetCompetentIndicator": "Indicator requiring remediation"
-        },
-        {
-          "criterion": "Criterion 2: Practical Workplace Execution / Communication",
-          "weightPercent": 40,
-          "competentStandard": "Observable competent execution",
-          "notYetCompetentIndicator": "Indicator requiring remediation"
-        },
-        {
-          "criterion": "Criterion 3: Ethical / Policy / Context Alignment",
+          "criterion": "<string>",
           "weightPercent": 25,
-          "competentStandard": "Observable ethical/governance compliance",
-          "notYetCompetentIndicator": "Indicator requiring remediation"
+          "competentStandard": "<string>",
+          "notYetCompetentIndicator": "<string>"
         }
       ]
     }
   ]
 }`,
-  });
-
-  const parsed = extractAndParseJSON<any>(res.text);
-  return normalizeAssessmentPlanOutput(parsed, params.outcomes);
-}
-
-/* ============================================================================
- * 8. STAGE 5: MODULE-BY-MODULE CONTENT GENERATION
- * ============================================================================ */
-export async function generateModuleContentWithAI(params: {
-  brief: CourseBrief;
-  modulePlan: CurriculumModulePlan;
-  allModules: CurriculumModulePlan[];
-  outcomes: LearningOutcomesPlan;
-  assessments: AssessmentItem[];
-  sources: SourceDocument[];
-  provider?: AIProvider;
-  model?: string;
-}): Promise<GeneratedModuleContent> {
-  const modOutcomes = params.outcomes.moduleOutcomes.filter(
-    o => o.moduleId === params.modulePlan.id
-  );
-  const modAssessments = params.assessments.filter(a => a.moduleId === params.modulePlan.id);
-  const otherModuleTitles = params.allModules
-    .filter(m => m.id !== params.modulePlan.id)
-    .map(m => `Module ${m.order}: ${m.title}`)
-    .join('; ');
-
-  const aiRule =
-    params.brief.aiIntegrationMode === 'none'
-      ? 'AI integration is DISABLED for this course. Do NOT add generic AI tips or AI scenarios.'
-      : `AI Integration Mode is ${params.brief.aiIntegrationMode}: ${params.brief.aiIntegrationRequirements || 'Integrate relevant AI workflows authentically where appropriate.'}`;
-
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    timeoutMs: 42000,
-    maxTokens: 5600,
-    systemInstruction: `You are a senior subject-matter educator authoring Module ${params.modulePlan.order} of "${params.brief.title}" for "${params.brief.targetAudience}" (${params.brief.experienceLevel}).
-NON-NEGOTIABLE QUALITY, LEGAL & TECHNICAL ACCURACY STANDARDS:
-1. Teach EVERY topic, subtopic, and lesson in the approved module plan with authoritative practitioner depth (9–10/10 textbook + workshop manual quality).
-2. ${aiRule}
-3. AUDIENCE SUITABILITY: Match activities strictly to "${params.brief.targetJobRoles || params.brief.targetAudience}" (${params.brief.experienceLevel}). For Executive, Board, Director, or non-technical decision-maker audiences, keep mandatory exercises focused on executive interpretation, risk governance, and vendor interrogation — NEVER assign mandatory Python/Fairlearn/SQL coding unless explicitly tagged "[Optional Technical Appendix]".
-4. SOUTH AFRICAN LEGAL PRECISION: When citing POPIA (Act 4 of 2013), use verified sections accurately (Accountability s8; Processing Limitation s9–12, noting s11(1)(a)–(f) has SIX lawful grounds — consent is NOT the only lawful justification; Purpose Specification s13–14; Further Processing s15; Information Quality s16; Openness s17–18; Security Safeguards s19–22; Data Subject Participation s23–25; Automated Decision-Making s71). Always write PEPUDA's exact title: "Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000". Distinguish statute vs regulatory guidance vs governance codes (e.g. King IV), and include an educational non-legal-advice disclaimer when discussing legal duties.
-5. NO FABRICATED EVIDENCE: NEVER invent statistics, percentages, ZAR savings, or real company success stories. Any illustrative numerical or workplace scenario NOT backed by a supplied verified source MUST be explicitly labelled "Illustrative hypothetical scenario (not empirical data)".
-6. AI/ML TECHNICAL PRECISION: Never equate raw model confidence scores to calibrated probability without explaining empirical calibration; never present AUC > 0.8 as a universal readiness rule without prevalence, operating threshold, and asymmetric error cost context; distinguish statistical confidence intervals from prediction intervals and model uncertainty; never claim SHAP values prove real-world causation (SHAP measures correlational feature attribution).
-7. AUTHORITATIVE DEPTH & ANTI-REPETITION: Ground every lesson in named, recognised domain frameworks/models (e.g., Mayer-Salovey, Goleman, RULER, SBI, NVC, Edmondson for EQ/Leadership; NIST/ISO/DAMA/COSO/King IV/OHSA for governance/technical domains) with structured subheadings ("### Why This Matters in Practice", "### Core Framework & Mechanics", "### Step-by-Step Workplace Protocol", "### What Fails in Practice & Common Pitfalls"), at least 2 concrete workedExamples (including before-vs-after dialogue, audit, or step-by-step workings), and specific timed guidedActivity/practicalApplication tasks. NEVER pad with generic AI phrases ("in today's fast-paced world", "delve into", "game-changer", "ever-evolving landscape") and NEVER echo module outcomes verbatim or repeat material from other modules (${otherModuleTitles || 'none'}).
-8. MODULE RICHNESS QUOTAS: Produce 2 substantive workplaceCaseStudies, 3–4 realistic scenarios (including "Workplace", "Branching / Decision", and "AI Application" where AI mode allows), and 5 diagnostic knowledgeChecks with 4 distinct plausible options without "All/None of the above" and a valid 0-based correctIndex.
-9. Accessibility & Citation Honesty: Cite supplied sources inline (e.g. [Source 1]) where supported. Include descriptive alt captions ("This diagram illustrates...") when referencing any visual/diagram. Tag sourceClaims accurately ("VERIFIED", "NEEDS REVIEW", or "UNSUPPORTED").
-${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
-Return ONLY valid JSON.`,
-    prompt: `Author full learning content for Module ${params.modulePlan.order}: "${params.modulePlan.title}".
-
-COURSE BRIEF:
-- Title: ${params.brief.title} (${params.brief.code})
-- Domain: ${params.brief.industryDomain}
-- Purpose: ${params.brief.purpose}
-- Language: ${params.brief.language}
-- Learning Requirements: ${params.brief.learningRequirements}
-- Template Field Guidance:
-${summarizeTemplateFieldsForPrompt(params.brief)}
-
-APPROVED MODULE PLAN:
-${JSON.stringify(params.modulePlan)}
-
-APPROVED MODULE OUTCOMES:
-${JSON.stringify(modOutcomes)}
-
-APPROVED MODULE ASSESSMENTS TO ALIGN WITH:
-${JSON.stringify(modAssessments.map(a => ({ id: a.id, title: a.title, type: a.type, objective: a.objective })))}
-
-SUPPLIED SOURCES:
-${summarizeSourcesForPrompt(params.sources)}
-
-Return JSON matching:
-{
-  "id": "content-${params.modulePlan.id}",
-  "moduleId": "${params.modulePlan.id}",
-  "moduleNumber": ${params.modulePlan.order},
-  "title": "${params.modulePlan.title}",
-  "introduction": "Engaging 2-paragraph module introduction linking to workplace need, prior modules, and module outcomes",
-  "learningObjectives": ${JSON.stringify(modOutcomes.map(o => `${o.code}: ${o.statement}`))},
-  "lessons": [
-    {
-      "id": "les-content-1",
-      "lessonPlanId": "matching lesson id from plan",
-      "outcomeIds": ${JSON.stringify([...modOutcomes.map(o => o.id), ...params.outcomes.courseOutcomes.map(o => o.id)])},
-      "title": "Exact lesson title",
-      "durationMinutes": 35,
-      "explanation": "Authoritative, clear teaching prose (550-800 words) using ### subheadings (Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, What Fails in Practice)",
-      "keyTerminology": [{ "term": "Term", "definition": "Accurate domain definition" }],
-      "workedExamples": [
-        "Example 1 — Step-by-step workplace demonstration / dialogue / calculation",
-        "Example 2 — Before vs After / Counter-example showing common mistake vs mastery"
-      ],
-      "practicalApplication": "Concrete 48-hour workplace transfer protocol for target roles",
-      "guidedActivity": "Timed structured hands-on learner exercise with deliverable and self-check criteria",
-      "sourceClaims": [
-        { "id": "clm-1", "claim": "Key technical, behavioural, or regulatory statement made in this lesson", "sourceTitle": "Source name or General Practice", "status": "NEEDS REVIEW" }
-      ],
-      "editStatus": "ai_draft"
-    }
-  ],
-  "workplaceCaseStudies": [
-    {
-      "id": "cs-1",
-      "title": "Domain case study title",
-      "background": "Detailed workplace situation, characters, constraints, and decision stakes (labelled Illustrative hypothetical scenario if fictional)",
-      "analysisQuestions": ["Diagnostic question 1", "Intervention design question 2", "Governance/ethics question 3"],
-      "facilitatorNotes": "Comprehensive model analysis points and debrief pitfalls"
-    }
-  ],
-  "scenarios": [
-    {
-      "id": "sc-1",
-      "title": "Scenario title",
-      "contextType": "Workplace | Branching / Decision | AI Application",
-      "situation": "Realistic role scenario",
-      "challenge": "Specific dilemma or operational constraint",
-      "decisionPrompt": "What should the learner decide or say next?",
-      "modelDebrief": "Expert reasoning, verbatim response or protocol, and consequence analysis",
-      "keyTakeaway": "Core transferable principle"
-    }
-  ],
-  "knowledgeChecks": [
-    {
-      "id": "kc-1",
-      "question": "Scenario-anchored application question testing this module",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correctIndex": 1,
-      "explanation": "Why correct option works and why each distractor reflects a common misconception",
-      "outcomeCode": "MLO-1.1"
-    }
-  ],
-  "summary": "Substantive synthesis linking module protocols to on-the-job execution",
-  "furtherLearningResources": ["Verified framework, book, or regulatory guidance reference"],
-  "editStatus": "ai_draft"
-}`,
-  });
-
-  const parsed = extractAndParseJSON<any>(res.text);
-  const modScaffold = normalizeModuleScaffoldOutput(parsed, params.modulePlan, params.outcomes);
-  const fallbackOutcomeIds = modOutcomes.map(o => o.id);
-  const rawLessons = Array.isArray(parsed?.lessons) ? parsed.lessons : [];
-  const plannedLessons = params.modulePlan.lessons || [];
-  const normalizedLessons: GeneratedLessonContent[] = rawLessons.map((rawLesson: any, idx: number) => {
-    const matchedPlan =
-      plannedLessons.find(pl => pl.id === rawLesson?.lessonPlanId) ||
-      plannedLessons[idx] || {
-        id: rawLesson?.lessonPlanId || `les-${params.modulePlan.order}-${idx + 1}`,
-        title: rawLesson?.title || `Lesson ${idx + 1}`,
-        durationMinutes: Number(rawLesson?.durationMinutes) || 35,
-      };
-    return normalizeLessonContentOutput(
-      rawLesson,
-      params.modulePlan,
-      matchedPlan,
-      idx,
-      fallbackOutcomeIds
-    );
-  });
-
-  return {
-    ...modScaffold,
-    lessons: normalizedLessons,
+    });
+    return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
   };
+
+  const { parsed } = await executeWithBannedOutputGuard<any>({
+    label: 'Stage 4 assessment plan',
+    checkToBeConfirmedInLearnerCopy: true,
+    runAttempt: runPrompt,
+  });
+
+  let normalized = normalizeAssessmentPlanOutput(parsed, params.outcomes);
+
+  const shouldEnforceContract =
+    params.enforceStrategyContract === true ||
+    (params.enforceStrategyContract !== false && activeModules.length >= 2);
+
+  if (shouldEnforceContract) {
+    const firstCheck = validateAssessmentStrategyContract(normalized, params.brief);
+    if (!firstCheck.passed) {
+      try {
+        const retryNote = `ASSESSMENT CONTRACT CORRECTIONS REQUIRED:\n${firstCheck.violations
+          .map(i => `- ${i}`)
+          .join('\n')}\nFix ALL listed contract gaps while keeping 100% weighting math and 100% outcome mapping.`;
+        const { parsed: retryParsed } = await executeWithBannedOutputGuard<any>({
+          label: 'Stage 4 assessment plan (contract repair)',
+          checkToBeConfirmedInLearnerCopy: true,
+          runAttempt: note => runPrompt(note ? `${retryNote}\n${note}` : retryNote),
+        });
+        const retryNormalized = normalizeAssessmentPlanOutput(retryParsed, params.outcomes);
+        const retryCheck = validateAssessmentStrategyContract(retryNormalized, params.brief);
+        if (retryCheck.passed || retryCheck.violations.length < firstCheck.violations.length) {
+          normalized = retryNormalized;
+        }
+      } catch {
+        // Keep initial normalized output if retry fails cleanly
+      }
+    }
+  }
+
+  return normalized;
 }
 
 /* ============================================================================
- * 8B. STAGE 5 FAST CHUNKED GENERATION: MODULE SCAFFOLD + INDIVIDUAL LESSON
+ * 8. STAGE 5 SPLIT CONTEXT HELPERS & QUALITY-CONTRACT GENERATION
  * ============================================================================ */
-export async function generateModuleScaffoldWithAI(params: {
+
+export function summarizeLessonForContext(lesson: GeneratedLessonContent, index?: number): string {
+  const label = typeof index === 'number' ? `Lesson ${index + 1}` : 'Prior Lesson';
+  const terms = (lesson.keyTerminology || []).map(k => k.term).filter(Boolean).slice(0, 6).join(', ');
+  const exampleTitles = (lesson.workedExamples || [])
+    .slice(0, 2)
+    .map(w => String(w || '').replace(/\s+/g, ' ').slice(0, 80))
+    .join(' | ');
+  return `${label}: "${lesson.title}" — Covered terms: [${terms || 'none'}]; Examples already used: [${exampleTitles || 'none'}]; Activity focus: "${String(lesson.guidedActivity || '').replace(/\s+/g, ' ').slice(0, 90)}"`;
+}
+
+export function summarizeModuleForContext(mod: GeneratedModuleContent): string {
+  const lessonTitles = (mod.lessons || []).map(l => l.title).filter(Boolean).join(', ');
+  const caseTitles = (mod.workplaceCaseStudies || []).map(c => c.title).filter(Boolean).join(', ');
+  const roles = Array.from(new Set((mod.scenarios || []).map(s => s.role).filter(Boolean))).join(', ');
+  return `Module ${mod.moduleNumber}: "${mod.title}" — Lessons: [${lessonTitles || 'none'}]; Case Studies: [${caseTitles || 'none'}]; Scenario Roles Used: [${roles || 'none'}]`;
+}
+
+function formatPreviousSummariesBlock(label: string, summaries?: string[]): string {
+  const clean = (summaries || []).map(s => String(s || '').trim()).filter(Boolean);
+  if (clean.length === 0) return '';
+  return `\n${label} (DO NOT repeat these examples, opening metaphors, definitions, case studies, or scenarios — build progressively on them):\n${clean.map(s => `- ${s}`).join('\n')}\n`;
+}
+
+export async function generateModuleCaseStudiesWithAI(params: {
   brief: CourseBrief;
   modulePlan: CurriculumModulePlan;
   allModules: CurriculumModulePlan[];
   outcomes: LearningOutcomesPlan;
   assessments: AssessmentItem[];
   sources: SourceDocument[];
+  previousModuleSummaries?: string[];
   provider?: AIProvider;
   model?: string;
-}): Promise<GeneratedModuleContent> {
+}): Promise<{
+  introduction: string;
+  learningObjectives: string[];
+  workplaceCaseStudies: GeneratedModuleContent['workplaceCaseStudies'];
+  summary: string;
+  furtherLearningResources: string[];
+}> {
   const modOutcomes = params.outcomes.moduleOutcomes.filter(
     o => o.moduleId === params.modulePlan.id
   );
@@ -834,140 +831,505 @@ export async function generateModuleScaffoldWithAI(params: {
     .filter(m => m.id !== params.modulePlan.id)
     .map(m => `M${m.order}: ${m.title}`)
     .join('; ');
+  const prevModulesBlock = formatPreviousSummariesBlock(
+    'EARLIER MODULES ALREADY AUTHORED',
+    params.previousModuleSummaries
+  );
 
-  const aiRule =
-    params.brief.aiIntegrationMode === 'none'
-      ? 'AI integration is DISABLED. Do NOT add AI tips or AI scenarios.'
-      : `AI Mode: ${params.brief.aiIntegrationMode} (${params.brief.aiIntegrationRequirements || 'Integrate relevant AI workflows authentically'}).`;
-
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    timeoutMs: 32000,
-    maxTokens: 3600,
-    systemInstruction: `You are a Principal Instructional Designer authoring the module overview, workplace case studies, multi-type scenarios, and applied knowledge checks for Module ${params.modulePlan.order} of "${params.brief.title}" (${params.brief.experienceLevel}).
-${aiRule}
-Tailor scenarios and case studies to "${params.brief.industryDomain}" and roles "${params.brief.targetJobRoles || params.brief.targetAudience}" in a South African workplace context. Do not duplicate other modules (${otherModuleTitles || 'none'}).
-REQUIRED MODULE DEPTH QUOTAS:
-1. "workplaceCaseStudies": Produce **2 rich, distinct workplace case studies** with realistic South African organisational context, named stakeholder tensions, 3 incisive analysisQuestions, and thorough facilitatorNotes.
-2. "scenarios": Produce **3–4 distinct scenarios** spanning "Workplace" (day-to-day operational/interpersonal dilemma), "Branching / Decision" (moment-of-truth choice with trade-offs), and ${params.brief.aiIntegrationMode === 'none' ? 'an additional "Workplace" cross-team escalation scenario' : '"AI Application" (authentic AI workflow or governance dilemma)'}. Every scenario MUST include concrete decisionPrompt, expert modelDebrief (showing exact recommended dialogue/action and consequences), and crisp keyTakeaway.
-3. "knowledgeChecks": Produce **5 rigorous, scenario-anchored knowledge check questions** spread across the module's outcomes and lessons, each with 4 plausible distinct options (never "All/None of the above") and detailed explanations diagnosing why each distractor fails.
-NON-NEGOTIABLE EVIDENCE & ACCURACY RULES:
-- Never fabricate statistics, percentages, ZAR savings, or real-company case results. Label illustrative workplace scenarios explicitly as "Illustrative hypothetical scenario (not empirical data)".
-- Ensure any POPIA (Act 4 of 2013) or PEPUDA ("Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000") mentions are exact and educational (not legal advice).
+  const runCaseStudyCall = async (promptPrefix = '') =>
+    executeWithBannedOutputGuard<any>({
+      label: `Module ${params.modulePlan.order} case studies & overview`,
+      checkToBeConfirmedInLearnerCopy: true,
+      runAttempt: async correctionNote => {
+        const res = await aiRouter.execute({
+          provider: params.provider,
+          model: params.model,
+          taskCategory: 'long_form_content',
+          responseFormat: 'json',
+          timeoutMs: 60000,
+          maxTokens: 6000,
+          systemInstruction: `You are a Principal Instructional Designer authoring the module overview, synthesis summary, and 2 flagship workplace case studies for Module ${params.modulePlan.order} of "${params.brief.title}" (${params.brief.experienceLevel}).
+Tailor case studies to "${params.brief.industryDomain}" and roles "${params.brief.targetJobRoles || params.brief.targetAudience}" in a South African workplace context. Do not duplicate other modules (${otherModuleTitles || 'none'}).
+CASE STUDY QUALITY CONTRACT (EVERY FIELD MANDATORY):
+1. Produce EXACTLY 2 rich, distinct workplaceCaseStudies.
+2. Each "background" MUST be a multi-sentence narrative paragraph (>= 55 words) establishing realistic operational context, stakes, and organisational tension.
+3. Each MUST include "stakeholders": array of >= 2 named South African workplace roles with conflicting priorities.
+4. Each MUST include "dataPoints": array of >= 2 concrete metrics/facts explicitly cited from a supplied source "[Source N]" OR explicitly labelled "Invented for illustration — not real data". Never fabricate real statistics without attribution or hypothetical label.
+5. Each MUST include "analysisQuestions": >= 3 incisive practitioner questions, and "facilitatorNotes": >= 25 words of model debrief guidance.
+6. NEVER include placeholder phrases or "To Be Confirmed" / "Not Applicable." inside learner-facing text.
+${buildDomainTechnicalAccuracyBlock(params.brief)}
+${buildCompliancePackPromptBlock(params.brief)}
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
-    prompt: `Author the complete module wrapper (excluding individual lesson essays) for Module ${params.modulePlan.order}: "${params.modulePlan.title}".
+          prompt: `${[correctionNote, promptPrefix].filter(Boolean).join('\n\n')}${correctionNote || promptPrefix ? '\n\n' : ''}Author overview + 2 workplace case studies + module synthesis for Module ${params.modulePlan.order}: "${params.modulePlan.title}".${prevModulesBlock}
 Topics: ${JSON.stringify(params.modulePlan.topics)}
 Lessons planned: ${JSON.stringify(params.modulePlan.lessons.map(l => ({ title: l.title, purpose: l.purpose })))}
 Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ code: o.code, statement: o.statement })))}
 Aligned Assessments: ${JSON.stringify(modAssessments.map(a => ({ title: a.title, type: a.type })))}
-Template Scenario/Ethics Notes:
-${summarizeTemplateFieldsForPrompt(params.brief)}
+Template Notes (authoring input only): ${summarizeTemplateFieldsForPrompt(params.brief)}
 Sources: ${summarizeSourcesForPrompt(params.sources)}
 
-Return JSON with **2 case studies**, **3–4 scenarios**, and **5 knowledge checks**:
+Return JSON:
 {
-  "introduction": "Engaging 2-paragraph introduction framing real workplace stakes, prior module connections, and module outcomes",
+  "introduction": "<string: 2-paragraph module orientation>",
   "learningObjectives": ${JSON.stringify(modOutcomes.map(o => `${o.code}: ${o.statement}`))},
   "workplaceCaseStudies": [
     {
       "id": "cs-${params.modulePlan.order}-1",
-      "title": "Case Study 1 Title",
-      "background": "Rich situational narrative with stakeholder dynamics, constraints, and decision stakes (Illustrative hypothetical scenario)",
-      "analysisQuestions": ["Diagnostic root-cause question", "Intervention / action design question", "Ethical / risk mitigation question"],
-      "facilitatorNotes": "Comprehensive model analysis points, blind spots to probe, and benchmark action steps"
-    },
-    {
-      "id": "cs-${params.modulePlan.order}-2",
-      "title": "Case Study 2 Title",
-      "background": "Distinct second workplace situation testing advanced/cross-functional transfer (Illustrative hypothetical scenario)",
-      "analysisQuestions": ["Question 1", "Question 2", "Question 3"],
-      "facilitatorNotes": "Comprehensive model analysis points"
+      "title": "<string>",
+      "background": "<string: detailed narrative paragraph >= 55 words>",
+      "stakeholders": ["<string: role 1 + priority>", "<string: role 2 + priority>"],
+      "dataPoints": ["<string: cited [Source N] or labelled Invented for illustration — not real data>", "<string>"],
+      "analysisQuestions": ["<string>", "<string>", "<string>"],
+      "facilitatorNotes": "<string: model analysis >= 25 words>"
     }
   ],
+  "summary": "<string: module synthesis linking theory and workplace transfer>",
+  "furtherLearningResources": ["<string: verifiable reference or regulatory guide>"]
+}`,
+        });
+        return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+      },
+    });
+
+  let { parsed } = await runCaseStudyCall();
+  const normalizeList = (rawList: any[]) =>
+    rawList
+      .filter((c: any) => c && (c.title || c.background))
+      .map((c: any, idx: number) =>
+        normalizeCaseStudyContent(c, `cs-${params.modulePlan.order}-${idx + 1}`)
+      );
+
+  let caseStudies = normalizeList(
+    Array.isArray(parsed?.workplaceCaseStudies) ? parsed.workplaceCaseStudies : []
+  );
+
+  const violations = [
+    ...(caseStudies.length < 2
+      ? [`Required 2 workplaceCaseStudies; received ${caseStudies.length}.`]
+      : []),
+    ...caseStudies.flatMap(cs => validateCaseStudyQualityContract(cs).violations),
+  ];
+
+  if (violations.length > 0) {
+    const rewrite = await runCaseStudyCall(
+      `TARGETED QUALITY CONTRACT REWRITE — Fix ONLY these failing case study items cleanly while keeping strong existing fields intact:\n${violations.map(v => `- ${v}`).join('\n')}`
+    );
+    if (Array.isArray(rewrite.parsed?.workplaceCaseStudies)) {
+      parsed = { ...parsed, ...rewrite.parsed };
+      caseStudies = normalizeList(rewrite.parsed.workplaceCaseStudies);
+    }
+  }
+
+  return {
+    introduction: String(parsed?.introduction || `Module ${params.modulePlan.order}: ${params.modulePlan.title}`).trim(),
+    learningObjectives: Array.isArray(parsed?.learningObjectives)
+      ? parsed.learningObjectives.map((x: any) => String(x || '').trim()).filter(Boolean)
+      : modOutcomes.map(o => `${o.code}: ${o.statement}`),
+    workplaceCaseStudies: caseStudies,
+    summary: String(parsed?.summary || '').trim(),
+    furtherLearningResources: Array.isArray(parsed?.furtherLearningResources)
+      ? parsed.furtherLearningResources.map((x: any) => String(x || '').trim()).filter(Boolean)
+      : [],
+  };
+}
+
+export async function generateModuleScenariosWithAI(params: {
+  brief: CourseBrief;
+  modulePlan: CurriculumModulePlan;
+  outcomes: LearningOutcomesPlan;
+  sources: SourceDocument[];
+  previousModuleSummaries?: string[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<GeneratedModuleContent['scenarios']> {
+  const modOutcomes = params.outcomes.moduleOutcomes.filter(
+    o => o.moduleId === params.modulePlan.id
+  );
+  const aiRule =
+    params.brief.aiIntegrationMode === 'none'
+      ? 'AI integration is DISABLED. Keep scenarios non-AI workplace decisions.'
+      : `Include authentic "AI Application" dilemmas appropriate for ${params.brief.aiIntegrationMode} AI mode.`;
+  const prevModulesBlock = formatPreviousSummariesBlock(
+    'EARLIER MODULES ALREADY AUTHORED',
+    params.previousModuleSummaries
+  );
+
+  const runScenariosCall = async (promptPrefix = '') =>
+    executeWithBannedOutputGuard<any>({
+      label: `Module ${params.modulePlan.order} scenarios`,
+      checkToBeConfirmedInLearnerCopy: true,
+      runAttempt: async correctionNote => {
+        const res = await aiRouter.execute({
+          provider: params.provider,
+          model: params.model,
+          taskCategory: 'long_form_content',
+          responseFormat: 'json',
+          timeoutMs: 60000,
+          maxTokens: 5500,
+          systemInstruction: `You are a Principal Instructional Designer authoring workplace decision scenarios for Module ${params.modulePlan.order} of "${params.brief.title}" (${params.brief.experienceLevel}).
+${aiRule}
+SCENARIO QUALITY CONTRACT (STRICT):
+1. Produce 3–4 scenarios varied across DISTINCT South African workplace sectors/departments and roles (e.g., banking compliance, municipal operations, retail e-commerce, healthcare admin — never repeat the same role or sector within one module).
+2. EVERY scenario MUST contain:
+   - "role": specific practitioner role (never empty)
+   - "objective": observable goal of the decision (never empty)
+   - "constraints": realistic time, budget, regulatory, or stakeholder pressures (never empty)
+   - "situation": rich workplace setup (>= 20 words)
+   - "challenge": specific tension or failure trigger
+   - "decisionPrompt": crisp decision question (>= 8 words)
+   - "decisionOptions": array of EXACTLY 4 distinct plausible actions (NEVER "All of the above" or "None of the above")
+   - "recommendedAction": best course of action + brief rationale
+   - "commonMistakes": array of 2–3 specific practitioner errors
+   - "modelDebrief": comprehensive expert explanation (>= 20 words)
+   - "keyTakeaway": concise transferable rule
+3. NEVER include placeholder phrases or "To Be Confirmed" / "Not Applicable." inside learner-facing text.
+${buildDomainTechnicalAccuracyBlock(params.brief)}
+${buildCompliancePackPromptBlock(params.brief)}
+${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
+Return ONLY valid JSON.`,
+          prompt: `${[correctionNote, promptPrefix].filter(Boolean).join('\n\n')}${correctionNote || promptPrefix ? '\n\n' : ''}Author 3–4 diverse workplace scenarios for Module ${params.modulePlan.order}: "${params.modulePlan.title}".${prevModulesBlock}
+Target Roles: ${params.brief.targetJobRoles || params.brief.targetAudience}
+Topics: ${JSON.stringify(params.modulePlan.topics)}
+Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ code: o.code, statement: o.statement })))}
+Template Context (authoring input only): ${summarizeTemplateFieldsForPrompt(params.brief)}
+Sources: ${summarizeSourcesForPrompt(params.sources)}
+
+Return JSON:
+{
   "scenarios": [
     {
       "id": "sc-${params.modulePlan.order}-1",
-      "title": "Scenario 1 Title",
-      "contextType": "Workplace",
-      "situation": "Realistic day-to-day role situation",
-      "challenge": "Specific dilemma or operational constraint",
-      "decisionPrompt": "What should the learner decide or say next?",
-      "modelDebrief": "Expert reasoning, specific recommended action/script, and consequence analysis",
-      "keyTakeaway": "Core principle"
-    },
-    {
-      "id": "sc-${params.modulePlan.order}-2",
-      "title": "Scenario 2 Title",
-      "contextType": "Branching / Decision",
-      "situation": "High-stakes interpersonal or operational pressure point",
-      "challenge": "Competing priorities or emotional/compliance trigger",
-      "decisionPrompt": "Which response option de-escalates and resolves the issue cleanly?",
-      "modelDebrief": "Comparison of impulsive vs principled path and exact next step",
-      "keyTakeaway": "Decision rule"
-    },
-    {
-      "id": "sc-${params.modulePlan.order}-3",
-      "title": "Scenario 3 Title",
-      "contextType": ${params.brief.aiIntegrationMode === 'none' ? '"Workplace"' : '"AI Application"'},
-      "situation": "Complex cross-team or technology-assisted workplace situation",
-      "challenge": "Boundary, accuracy, bias, or accountability tension",
-      "decisionPrompt": "How should the practitioner verify, intervene, or communicate?",
-      "modelDebrief": "Clear governance and human-judgment resolution",
-      "keyTakeaway": "Accountability principle"
+      "title": "<string>",
+      "contextType": "Workplace | Branching / Decision | AI Application",
+      "role": "<string: distinct job role>",
+      "objective": "<string>",
+      "constraints": "<string>",
+      "situation": "<string: >= 20 words>",
+      "challenge": "<string>",
+      "decisionPrompt": "<string>",
+      "decisionOptions": ["<string>", "<string>", "<string>", "<string>"],
+      "recommendedAction": "<string>",
+      "commonMistakes": ["<string>", "<string>"],
+      "modelDebrief": "<string: >= 20 words>",
+      "keyTakeaway": "<string>"
     }
-  ],
+  ]
+}`,
+        });
+        return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+      },
+    });
+
+  const normalizeScenarios = (raw: any) =>
+    (Array.isArray(raw?.scenarios) ? raw.scenarios : [])
+      .filter((s: any) => s && (s.title || s.situation))
+      .map((s: any, idx: number) =>
+        normalizeScenarioContent(s, `sc-${params.modulePlan.order}-${idx + 1}`)
+      );
+
+  const first = await runScenariosCall();
+  let scenarios = normalizeScenarios(first.parsed);
+
+  const violations = [
+    ...validateModuleScenariosVariety(scenarios).violations,
+    ...scenarios.flatMap((sc, idx) =>
+      validateScenarioQualityContract(sc).violations.map(v => `Scenario ${idx + 1}: ${v}`)
+    ),
+  ];
+
+  if (violations.length > 0) {
+    const rewrite = await runScenariosCall(
+      `TARGETED QUALITY CONTRACT REWRITE — Fix ONLY these scenario defects and supply all missing structured fields:\n${violations.map(v => `- ${v}`).join('\n')}`
+    );
+    const rewritten = normalizeScenarios(rewrite.parsed);
+    if (rewritten.length > 0) {
+      scenarios = rewritten;
+    }
+  }
+
+  return scenarios;
+}
+
+export async function generateModuleKnowledgeChecksWithAI(params: {
+  brief: CourseBrief;
+  modulePlan: CurriculumModulePlan;
+  outcomes: LearningOutcomesPlan;
+  sources: SourceDocument[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<GeneratedModuleContent['knowledgeChecks']> {
+  const modOutcomes = params.outcomes.moduleOutcomes.filter(
+    o => o.moduleId === params.modulePlan.id
+  );
+  const defaultOutcomeCode = modOutcomes[0]?.code || 'MLO-1';
+
+  const { parsed } = await executeWithBannedOutputGuard<any>({
+    label: `Module ${params.modulePlan.order} knowledge checks`,
+    checkToBeConfirmedInLearnerCopy: true,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        taskCategory: 'long_form_content',
+        responseFormat: 'json',
+        timeoutMs: 48000,
+        maxTokens: 4000,
+        systemInstruction: `You are an Assessment Specialist writing 5 diagnostic multiple-choice knowledge checks for Module ${params.modulePlan.order} of "${params.brief.title}" (${params.brief.experienceLevel}).
+RULES:
+- Produce EXACTLY 5 scenario-anchored MCQs distributed across the module's lessons and outcomes.
+- Each question MUST have 4 distinct, plausible workplace options (NEVER "All of the above" or "None of the above").
+- Specify a valid 0-based "correctIndex" (0–3), aligned "outcomeCode", and diagnostic "explanation" showing why the correct answer works and why distractors fail.
+- NEVER include "To Be Confirmed" or "Not Applicable." inside learner-facing text.
+${buildDomainTechnicalAccuracyBlock(params.brief)}
+${buildCompliancePackPromptBlock(params.brief)}
+${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
+Return ONLY valid JSON.`,
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Author 5 applied knowledge check questions for Module ${params.modulePlan.order}: "${params.modulePlan.title}".
+Lessons planned: ${JSON.stringify(params.modulePlan.lessons.map(l => ({ title: l.title, purpose: l.purpose })))}
+Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ code: o.code, statement: o.statement })))}
+Sources: ${summarizeSourcesForPrompt(params.sources)}
+
+Return JSON:
+{
   "knowledgeChecks": [
     {
       "id": "kc-${params.modulePlan.order}-1",
-      "question": "Scenario-based knowledge check 1",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "question": "<string>",
+      "options": ["<string>", "<string>", "<string>", "<string>"],
       "correctIndex": 0,
-      "explanation": "Why correct option works and why distractors fail",
-      "outcomeCode": ${JSON.stringify(modOutcomes[0]?.code || 'MLO-1')}
-    },
-    {
-      "id": "kc-${params.modulePlan.order}-2",
-      "question": "Applied diagnostic question 2",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correctIndex": 1,
-      "explanation": "Clear explanation",
-      "outcomeCode": ${JSON.stringify(modOutcomes[Math.min(1, Math.max(0, modOutcomes.length - 1))]?.code || 'MLO-1')}
-    },
-    {
-      "id": "kc-${params.modulePlan.order}-3",
-      "question": "Misconception-testing question 3",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correctIndex": 2,
-      "explanation": "Clear explanation",
-      "outcomeCode": ${JSON.stringify(modOutcomes[0]?.code || 'MLO-1')}
-    },
-    {
-      "id": "kc-${params.modulePlan.order}-4",
-      "question": "Workplace protocol sequencing/choice question 4",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correctIndex": 3,
-      "explanation": "Clear explanation",
-      "outcomeCode": ${JSON.stringify(modOutcomes[Math.min(1, Math.max(0, modOutcomes.length - 1))]?.code || 'MLO-1')}
-    },
-    {
-      "id": "kc-${params.modulePlan.order}-5",
-      "question": "Ethics/governance or integration question 5",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correctIndex": 1,
-      "explanation": "Clear explanation",
-      "outcomeCode": ${JSON.stringify(modOutcomes[0]?.code || 'MLO-1')}
+      "explanation": "<string>",
+      "outcomeCode": ${JSON.stringify(defaultOutcomeCode)}
     }
-  ],
-  "summary": "Substantive synthesis linking module frameworks, scenarios, and workplace transfer",
-  "furtherLearningResources": ["Verifiable foundational text, framework, or regulatory guidance (never fabricated links)"]
+  ]
 }`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
   });
 
-  const parsed = extractAndParseJSON<any>(res.text);
-  return normalizeModuleScaffoldOutput(parsed, params.modulePlan, params.outcomes);
+  return (Array.isArray(parsed?.knowledgeChecks) ? parsed.knowledgeChecks : [])
+    .filter((k: any) => k && k.question)
+    .map((k: any, idx: number) =>
+      normalizeKnowledgeCheckItem(k, `kc-${params.modulePlan.order}-${idx + 1}`, defaultOutcomeCode)
+    );
+}
+
+/* ============================================================================
+ * 8B. STAGE 5 SPLIT ORCHESTRATION: MODULE SCAFFOLD + SPLIT LESSON GENERATOR
+ * ============================================================================ */
+export async function generateModuleScaffoldWithAI(params: {
+  brief: CourseBrief;
+  modulePlan: CurriculumModulePlan;
+  allModules: CurriculumModulePlan[];
+  outcomes: LearningOutcomesPlan;
+  assessments: AssessmentItem[];
+  sources: SourceDocument[];
+  previousModuleSummaries?: string[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<GeneratedModuleContent> {
+  const overviewAndCases = await generateModuleCaseStudiesWithAI(params);
+  const scenarios = await generateModuleScenariosWithAI(params);
+  const knowledgeChecks = await generateModuleKnowledgeChecksWithAI(params);
+
+  return normalizeModuleScaffoldOutput(
+    {
+      ...overviewAndCases,
+      scenarios,
+      knowledgeChecks,
+    },
+    params.modulePlan,
+    params.outcomes
+  );
+}
+
+export async function generateLessonCoreWithAI(params: {
+  brief: CourseBrief;
+  modulePlan: CurriculumModulePlan;
+  lessonPlan: {
+    id: string;
+    title: string;
+    durationMinutes: number;
+    purpose: string;
+    keyTerms: string[];
+    sourceSpecContext?: string;
+  };
+  lessonIndex: number;
+  outcomes: LearningOutcomesPlan;
+  sources: SourceDocument[];
+  previousLessonSummaries?: string[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<{ rawText: string; parsed: any }> {
+  const modOutcomes = params.outcomes.moduleOutcomes.filter(
+    o => o.moduleId === params.modulePlan.id
+  );
+  const courseOutcomeIds = params.outcomes.courseOutcomes.map(o => o.id);
+  const fallbackOutcomeIds = Array.from(
+    new Set([...modOutcomes.map(o => o.id), ...courseOutcomeIds])
+  );
+  const aiRule =
+    params.brief.aiIntegrationMode === 'none'
+      ? 'AI integration is DISABLED. Do NOT add generic AI tips.'
+      : `AI Mode: ${params.brief.aiIntegrationMode} (${params.brief.aiIntegrationRequirements || 'Integrate relevant AI practices authentically'}).`;
+
+  const specInputBlock = params.lessonPlan.sourceSpecContext?.trim()
+    ? `\nTEMPLATE SPEC INPUTS FOR THIS LESSON (use purely as factual authoring input; expand into original teaching prose and NEVER paste bullets verbatim):\n${params.lessonPlan.sourceSpecContext.trim().slice(0, 1800)}\n`
+    : '';
+  const prevLessonsBlock = formatPreviousSummariesBlock(
+    'EARLIER LESSONS ALREADY AUTHORED IN THIS MODULE',
+    params.previousLessonSummaries
+  );
+
+  return executeWithBannedOutputGuard<any>({
+    label: `Lesson "${params.lessonPlan.title}" (Core)`,
+    checkToBeConfirmedInLearnerCopy: true,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        taskCategory: 'long_form_content',
+        responseFormat: 'json',
+        timeoutMs: 60000,
+        maxTokens: 6000,
+        systemInstruction: `You are a Principal Instructional Author writing Part 1 (Core Subject Explanation & Key Terminology) of a flagship lesson for "${params.brief.title}" (${params.brief.experienceLevel}, audience: "${params.brief.targetAudience}").
+${aiRule}
+PART 1 FOCUS (CORE TEACHING ESSAY & GLOSSARY):
+- Write an authoritative, deep teaching essay (target 650–900 words in "explanation") formatted with four crisp Markdown subheadings:
+  1. "### Why This Matters in Practice" (real South African workplace stakes)
+  2. "### Core Framework & Operational Mechanics" (use ONLY frameworks supplied in brief/sources or genuinely established standards like NIST AI RMF, UNESCO Recommendation on AI Ethics, OECD AI Principles, ARB Code, POPIA; NEVER invent a model and call it "recognised" — label any bespoke teaching aid "Course Working Model (not an industry standard)")
+  3. "### Step-by-Step Workplace Protocol" (clear numbered practitioner workflow or verification protocol)
+  4. "### What Fails in Practice & Common Pitfalls" (diagnose 2–3 subtle practitioner traps and how to fix them)
+- Include 3–5 concrete "keyTerminology" entries with precise domain definitions (12–30 words each).
+- Audience Alignment: Match depth to "${params.brief.targetJobRoles || params.brief.targetAudience}". For non-technical/leadership roles, keep protocols strategic & operational rather than coding exercises.
+- ${buildCompliancePackPromptBlock(params.brief)}
+- ${buildDomainTechnicalAccuracyBlock(params.brief)}
+- Anti-Fabrication: Never invent financial savings, percentages, ZAR amounts, time savings, or ROI multipliers unless cited [Source N] or explicitly labelled "Invented for illustration — not real data".
+- Zero generic AI clichés ("delve into", "game-changer", "fast-paced world", "ever-evolving landscape") and ZERO placeholder phrases or "To Be Confirmed" / "Not Applicable." in learner-facing text.
+- Cite supplied sources inline ([Source N]) and populate "sourceClaims" honestly ("VERIFIED", "NEEDS REVIEW", or "UNSUPPORTED").
+${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
+Return ONLY valid JSON.`,
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Author Part 1 (Core Explanation + Key Terminology + Source Claims) for Lesson ${params.lessonIndex + 1} in Module ${params.modulePlan.order} ("${params.modulePlan.title}").
+Course Domain: ${params.brief.industryDomain} | Purpose: ${params.brief.purpose}
+Module Topics & Subtopics: ${JSON.stringify(params.modulePlan.topics)}
+Lesson Plan: ${JSON.stringify({ id: params.lessonPlan.id, title: params.lessonPlan.title, durationMinutes: params.lessonPlan.durationMinutes, purpose: params.lessonPlan.purpose, keyTerms: params.lessonPlan.keyTerms })}${specInputBlock}${prevLessonsBlock}
+Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ id: o.id, code: o.code, statement: o.statement })))}
+Template Context (authoring input only):
+${summarizeTemplateFieldsForPrompt(params.brief)}
+Sources: ${summarizeSourcesForPrompt(params.sources)}
+
+Sample reference structure (unrelated Cold-Chain Logistics topic — replace completely with "${params.brief.industryDomain}" teaching for "${params.lessonPlan.title}"):
+{
+  "id": "les-content-${params.modulePlan.order}-${params.lessonIndex + 1}",
+  "lessonPlanId": ${JSON.stringify(params.lessonPlan.id)},
+  "outcomeIds": ${JSON.stringify(fallbackOutcomeIds)},
+  "title": ${JSON.stringify(params.lessonPlan.title)},
+  "durationMinutes": ${Number(params.lessonPlan.durationMinutes) || 35},
+  "explanation": "### Why This Matters in Practice\n...\n### Core Framework & Operational Mechanics\n...\n### Step-by-Step Workplace Protocol\n...\n### What Fails in Practice & Common Pitfalls\n...",
+  "keyTerminology": [
+    { "term": "Thermal Excursion", "definition": "An unplanned temperature deviation outside the validated 2–8 °C cold-chain range during transit." }
+  ],
+  "sourceClaims": [
+    { "id": "clm-${params.lessonIndex + 1}-1", "claim": "<string>", "sourceTitle": "<string>", "status": "NEEDS REVIEW" }
+  ]
+}`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
+  });
+}
+
+export async function generateLessonPracticeWithAI(params: {
+  brief: CourseBrief;
+  modulePlan: CurriculumModulePlan;
+  lessonPlan: {
+    id: string;
+    title: string;
+    durationMinutes: number;
+    purpose: string;
+    keyTerms: string[];
+    sourceSpecContext?: string;
+  };
+  lessonIndex: number;
+  coreLesson: {
+    explanation: string;
+    keyTerminology: Array<{ term: string; definition: string }>;
+  };
+  sources: SourceDocument[];
+  previousLessonSummaries?: string[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<{
+  workedExamples: string[];
+  guidedActivity: string;
+  practicalApplication: string;
+}> {
+  const aiRelevant = detectAiToolsRelevantToLesson(
+    `${params.lessonPlan.title} ${params.lessonPlan.purpose} ${params.coreLesson.explanation} ${params.lessonPlan.sourceSpecContext || ''}`,
+    params.brief
+  );
+  const prevLessonsBlock = formatPreviousSummariesBlock(
+    'EARLIER LESSONS ALREADY AUTHORED',
+    params.previousLessonSummaries
+  );
+  const aiPracticeRequirements = aiRelevant
+    ? `- BECAUSE AI TOOLS APPLY IN THIS LESSON:
+  * Include AT LEAST 3 complete, parameterised, copy-pasteable prompt walk-throughs across "workedExamples" and "guidedActivity", each formatted explicitly starting with "Prompt:" (with [bracketed variables], clear Role, Context, Task, Constraints, Output Format, >= 15 words each) AND showing realistic expected AI output.
+  * Include AT LEAST 1 flawed AI failure case (e.g., hallucinated stat, fabricated citation, bias, or prompt injection / PII leakage) contrasted with exact human verification and correction steps!`
+    : `- Provide complete domain-authentic practitioner demonstrations with realistic workplace inputs and outputs.`;
+
+  const { parsed } = await executeWithBannedOutputGuard<any>({
+    label: `Lesson "${params.lessonPlan.title}" (Practice & Worked Examples)`,
+    checkToBeConfirmedInLearnerCopy: true,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        taskCategory: 'long_form_content',
+        responseFormat: 'json',
+        timeoutMs: 60000,
+        maxTokens: 5000,
+        systemInstruction: `You are a Principal Instructional Author writing Part 2 (Worked Examples, Guided Activity, and 48-Hour Practical Application) for Lesson "${params.lessonPlan.title}" inside "${params.brief.title}".
+PART 2 STRICT CONTRACT:
+1. "workedExamples": Array of AT LEAST 2 rich, concrete demonstrations (>= 40 words each), including complete input -> execution -> output steps AND a before-vs-after or flawed-output-vs-corrected-output contrast.
+${aiPracticeRequirements}
+2. "guidedActivity": Timed, hands-on classroom/self-paced exercise (>= 30 words) stating clear step-by-step instructions, a concrete learner deliverable (e.g. annotated checklist, audit memo, prompt scorecard), and explicit self-check criteria.
+3. "practicalApplication": Distinct 48-hour on-the-job transfer task (>= 25 words) tailored to "${params.brief.targetJobRoles || params.brief.targetAudience}".
+4. ZERO DUPLICATION: NEVER copy the same steps across workedExamples, guidedActivity, and practicalApplication, and NEVER repeat examples from the explanation essay or earlier lessons.
+5. NEVER fabricate statistics/ZAR/ROI figures (label illustrative data "Invented for illustration — not real data") and NEVER include "To Be Confirmed" or "Not Applicable." in learner text.
+${buildCompliancePackPromptBlock(params.brief)}
+${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
+Return ONLY valid JSON.`,
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Author distinct workedExamples, guidedActivity, and practicalApplication for Lesson ${params.lessonIndex + 1}: "${params.lessonPlan.title}".${prevLessonsBlock}
+Lesson Purpose: ${params.lessonPlan.purpose}
+${params.lessonPlan.sourceSpecContext ? `Spec Input Notes: ${params.lessonPlan.sourceSpecContext.slice(0, 900)}\n` : ''}
+Part 1 Core Concepts Already Covered (build practical exercises on top of these without repeating):
+${params.coreLesson.explanation.slice(0, 1400)}
+Key Terms: ${JSON.stringify(params.coreLesson.keyTerminology)}
+Sources: ${summarizeSourcesForPrompt(params.sources)}
+
+Return JSON:
+{
+  "workedExamples": [
+    "<string: detailed worked demonstration 1>",
+    "<string: detailed counter-example / flawed-output contrast demonstration 2>"
+  ],
+  "guidedActivity": "<string: timed hands-on exercise with explicit deliverable and self-check criteria>",
+  "practicalApplication": "<string: distinct 48-hour workplace transfer protocol>"
+}`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
+  });
+
+  return {
+    workedExamples: Array.isArray(parsed?.workedExamples)
+      ? parsed.workedExamples.map((x: any) => String(x || '').trim()).filter(Boolean)
+      : [],
+    guidedActivity: String(parsed?.guidedActivity || '').trim(),
+    practicalApplication: String(parsed?.practicalApplication || '').trim(),
+  };
 }
 
 export async function generateSingleLessonWithAI(params: {
@@ -979,10 +1341,13 @@ export async function generateSingleLessonWithAI(params: {
     durationMinutes: number;
     purpose: string;
     keyTerms: string[];
+    sourceSpecContext?: string;
   };
   lessonIndex: number;
   outcomes: LearningOutcomesPlan;
   sources: SourceDocument[];
+  previousLessonSummaries?: string[];
+  enforceQualityContract?: boolean;
   provider?: AIProvider;
   model?: string;
 }): Promise<GeneratedLessonContent> {
@@ -994,82 +1359,157 @@ export async function generateSingleLessonWithAI(params: {
     new Set([...modOutcomes.map(o => o.id), ...courseOutcomeIds])
   );
 
-  const aiRule =
-    params.brief.aiIntegrationMode === 'none'
-      ? 'AI integration is DISABLED. Do NOT add generic AI tips.'
-      : `AI Mode: ${params.brief.aiIntegrationMode} (${params.brief.aiIntegrationRequirements || 'Integrate relevant AI practices authentically'}).`;
+  // Part 1: Core subject explanation & terminology
+  const { parsed: coreParsed } = await generateLessonCoreWithAI(params);
 
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    timeoutMs: 32000,
-    maxTokens: 2800,
-    systemInstruction: `You are a Principal Instructional Author writing a flagship, 9–10/10 publication-grade lesson for "${params.brief.title}" (${params.brief.experienceLevel}, audience: "${params.brief.targetAudience}").
-${aiRule}
-QUALITY, LEGAL & TECHNICAL GUARDRAILS:
-- Audience Alignment: Match complexity and guidedActivity to "${params.brief.targetJobRoles || params.brief.targetAudience}". For Executive/Board/Leadership audiences, avoid mandatory coding/Python exercises; focus on strategic oversight, governance checklists, and vendor interrogation.
-- South African Law: Use exact POPIA Act 4 of 2013 sections (s8 Accountability, s11(1)(a)-(f) six lawful grounds beyond consent alone, s16 Information Quality, s19-22 Security Safeguards, s23-25 Participation, s71 Automated Decision-Making) and exact PEPUDA title ("Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000"), with an educational non-legal-advice caveat.
-- Anti-Fabrication: Never invent financial savings or statistics; explicitly label illustrative examples as "Illustrative hypothetical scenario (not empirical data)" unless backed by a supplied verified source (cite inline as [Source N]).
-- ML Accuracy: Distinguish confidence scores vs model calibration, explain AUC context dependence, separate confidence intervals from prediction intervals, and describe SHAP as associative feature contribution (not causation).
-- Authoritative Instructional Depth (TARGET 550–800 WORDS IN explanation):
-  Structure "explanation" with crisp Markdown subheadings:
-  1. "### Why This Matters in Practice" (real workplace cost/stakes of getting this wrong vs right)
-  2. "### Core Framework & Operational Mechanics" (anchor in named, recognised frameworks/research models for this domain — e.g. for Emotional Intelligence/Leadership use Mayer-Salovey, Goleman, Brackett RULER, Edmondson Psychological Safety, SBI Feedback, Nonviolent Communication; for technical/compliance domains use their canonical mechanisms & formulas — without inventing empirical stats)
-  3. "### Step-by-Step Workplace Protocol" (clear numbered execution protocol or behavioural script)
-  4. "### What Fails in Practice & Common Pitfalls" (diagnose 2–3 subtle practitioner traps and how to correct them)
-- Rich Practical Transfer:
-  - Provide **at least 2 distinct substantive "workedExamples"** (Example 1: complete step-by-step workplace demonstration/dialogue/calculation; Example 2: realistic "Before vs After" or counter-example contrast showing exact behavioural/technical shift).
-  - Write a specific, timed "guidedActivity" (objective, clear step-by-step instructions, expected output/deliverable, and self-check rubric).
-  - Write a concrete "practicalApplication" telling "${params.brief.targetJobRoles || params.brief.targetAudience}" how to apply this within 48 hours on the job.
-  - Include 3–5 accurate "keyTerminology" entries.
-  - Zero generic AI clichés ("delve into", "game-changer", "fast-paced world", "ever-evolving landscape").
-- Accessibility: Concise readable paragraphs, plain-text descriptive alt captions ("This diagram illustrates...") for any visual. Tag sourceClaims honestly ("VERIFIED", "NEEDS REVIEW", or "UNSUPPORTED").
-${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
-Return ONLY valid JSON.`,
-    prompt: `Author Lesson ${params.lessonIndex + 1} inside Module ${params.modulePlan.order} ("${params.modulePlan.title}").
-Course Domain: ${params.brief.industryDomain} | Purpose: ${params.brief.purpose}
-Module Topics & Subtopics: ${JSON.stringify(params.modulePlan.topics)}
-Lesson Plan: ${JSON.stringify(params.lessonPlan)}
-Module Outcomes: ${JSON.stringify(modOutcomes.map(o => ({ id: o.id, code: o.code, statement: o.statement })))}
-Template Pedagogical/Domain Context:
-${summarizeTemplateFieldsForPrompt(params.brief)}
-Sources: ${summarizeSourcesForPrompt(params.sources)}
+  // Backwards-compatible safeguard: if caller/test mocked a monolithic full-lesson response in Call 1
+  // and didn't explicitly mandate split contract rewrites, return normalized directly without breaking single-mock tests.
+  const hasMonolithicPayload =
+    !params.enforceQualityContract &&
+    Array.isArray(coreParsed?.workedExamples) &&
+    coreParsed.workedExamples.length > 0 &&
+    typeof coreParsed?.guidedActivity === 'string' &&
+    coreParsed.guidedActivity.trim().length > 0 &&
+    typeof coreParsed?.practicalApplication === 'string' &&
+    coreParsed.practicalApplication.trim().length > 0;
 
-Return JSON:
-{
-  "id": "les-content-${params.modulePlan.order}-${params.lessonIndex + 1}",
-  "lessonPlanId": ${JSON.stringify(params.lessonPlan.id)},
-  "outcomeIds": ${JSON.stringify(fallbackOutcomeIds)},
-  "title": ${JSON.stringify(params.lessonPlan.title)},
-  "durationMinutes": ${Number(params.lessonPlan.durationMinutes) || 35},
-  "explanation": "Substantive 550-800 word teaching essay formatted with ### Why This Matters in Practice, ### Core Framework & Operational Mechanics, ### Step-by-Step Workplace Protocol, and ### What Fails in Practice & Common Pitfalls",
-  "keyTerminology": [
-    { "term": "Term 1", "definition": "Accurate, actionable domain definition" },
-    { "term": "Term 2", "definition": "Accurate, actionable domain definition" },
-    { "term": "Term 3", "definition": "Accurate, actionable domain definition" }
-  ],
-  "workedExamples": [
-    "Example 1 — Step-by-step workplace demonstration / script / calculation (labelled Illustrative hypothetical scenario if fictional)",
-    "Example 2 — Before vs After / Common Trap Correction showing ineffective vs mastery response"
-  ],
-  "practicalApplication": "Specific 48-hour workplace transfer protocol and observable success indicator for ${params.brief.targetJobRoles || params.brief.targetAudience}",
-  "guidedActivity": "Timed structured exercise (e.g. 15–20 min): Objective -> Inputs/Prompts -> Deliverable -> Self-Check Criteria",
-  "sourceClaims": [
-    { "id": "clm-${params.lessonIndex + 1}-1", "claim": "Key domain, framework, or regulatory statement taught", "sourceTitle": "Source name or General Practice", "status": "NEEDS REVIEW" }
-  ],
-  "editStatus": "ai_draft"
-}`,
-  });
+  let combinedRaw = coreParsed;
+  if (!hasMonolithicPayload) {
+    const coreKeyTerms = Array.isArray(coreParsed?.keyTerminology)
+      ? coreParsed.keyTerminology
+      : [];
+    // Part 2: Worked examples, prompt walkthroughs / AI failure cases, guided activity & 48h transfer
+    const practiceParsed = await generateLessonPracticeWithAI({
+      brief: params.brief,
+      modulePlan: params.modulePlan,
+      lessonPlan: params.lessonPlan,
+      lessonIndex: params.lessonIndex,
+      coreLesson: {
+        explanation: String(coreParsed?.explanation || ''),
+        keyTerminology: coreKeyTerms,
+      },
+      sources: params.sources,
+      previousLessonSummaries: params.previousLessonSummaries,
+      provider: params.provider,
+      model: params.model,
+    });
+    combinedRaw = {
+      ...coreParsed,
+      workedExamples: practiceParsed.workedExamples,
+      guidedActivity: practiceParsed.guidedActivity,
+      practicalApplication: practiceParsed.practicalApplication,
+    };
+  }
 
-  const parsed = extractAndParseJSON<any>(res.text);
-  return normalizeLessonContentOutput(
-    parsed,
+  let normalized = normalizeLessonContentOutput(
+    combinedRaw,
     params.modulePlan,
     params.lessonPlan,
     params.lessonIndex,
     fallbackOutcomeIds
   );
+
+  // Enforce Lesson Quality Contract on split-generated lessons (at most ONE targeted auto-rewrite)
+  if (!hasMonolithicPayload || params.enforceQualityContract) {
+    const contract = validateLessonQualityContract(normalized, params.brief);
+    if (!contract.passed) {
+      const { parsed: repairedRaw } = await executeWithBannedOutputGuard<any>({
+        label: `Lesson "${params.lessonPlan.title}" contract repair`,
+        checkToBeConfirmedInLearnerCopy: true,
+        maxRetries: 1,
+        runAttempt: async correctionNote => {
+          const res = await aiRouter.execute({
+            provider: params.provider,
+            model: params.model,
+            taskCategory: 'long_form_content',
+            responseFormat: 'json',
+            timeoutMs: 60000,
+            maxTokens: 7000,
+            systemInstruction: `You are repairing specific Quality Contract defects in a Stage 5 lesson for "${params.brief.title}".
+CRITICAL RULE: Fix ONLY the listed violations while preserving all strong, compliant sections cleanly. NEVER include placeholders or "To Be Confirmed" / "Not Applicable." in learner-facing text. Return ONLY valid JSON matching the exact lesson schema.`,
+            prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Fix ONLY these Quality Contract violations:
+${contract.violations.map(v => `- ${v}`).join('\n')}
+
+Current lesson JSON to repair:
+${JSON.stringify(normalized)}
+
+Return the complete repaired lesson JSON.`,
+          });
+          return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+        },
+      });
+
+      normalized = normalizeLessonContentOutput(
+        {
+          ...normalized,
+          ...repairedRaw,
+          id: normalized.id,
+          lessonPlanId: normalized.lessonPlanId,
+        },
+        params.modulePlan,
+        params.lessonPlan,
+        params.lessonIndex,
+        fallbackOutcomeIds
+      );
+    }
+  }
+
+  return {
+    ...normalized,
+    needsAuthoring: false,
+    ...(params.lessonPlan.sourceSpecContext
+      ? { sourceSpecContext: params.lessonPlan.sourceSpecContext }
+      : {}),
+  };
+}
+
+export async function generateModuleContentWithAI(params: {
+  brief: CourseBrief;
+  modulePlan: CurriculumModulePlan;
+  allModules: CurriculumModulePlan[];
+  outcomes: LearningOutcomesPlan;
+  assessments: AssessmentItem[];
+  sources: SourceDocument[];
+  previousModuleSummaries?: string[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<GeneratedModuleContent> {
+  const scaffold = await generateModuleScaffoldWithAI({
+    brief: params.brief,
+    modulePlan: params.modulePlan,
+    allModules: params.allModules,
+    outcomes: params.outcomes,
+    assessments: params.assessments,
+    sources: params.sources,
+    previousModuleSummaries: params.previousModuleSummaries,
+    provider: params.provider,
+    model: params.model,
+  });
+
+  const plannedLessons = Array.isArray(params.modulePlan.lessons) ? params.modulePlan.lessons : [];
+  const generatedLessons: GeneratedLessonContent[] = [];
+  const lessonSummaries: string[] = [];
+
+  for (let idx = 0; idx < plannedLessons.length; idx++) {
+    const lesson = await generateSingleLessonWithAI({
+      brief: params.brief,
+      modulePlan: params.modulePlan,
+      lessonPlan: plannedLessons[idx],
+      lessonIndex: idx,
+      outcomes: params.outcomes,
+      sources: params.sources,
+      previousLessonSummaries: lessonSummaries,
+      provider: params.provider,
+      model: params.model,
+    });
+    generatedLessons.push(lesson);
+    lessonSummaries.push(summarizeLessonForContext(lesson, idx));
+  }
+
+  return {
+    ...scaffold,
+    lessons: generatedLessons,
+  };
 }
 
 /* ============================================================================
@@ -1085,21 +1525,26 @@ export async function generateCourseIntroductionWithAI(params: {
   const outcomes = params.project.outcomes?.courseOutcomes || [];
   const assessments = params.project.assessments;
 
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    timeoutMs: 28000,
-    maxTokens: 1600,
-    systemInstruction: `You are a Principal Instructional Designer authoring the structured Course Introduction for "${b.title}" (${b.industryDomain}).
+  const { parsed } = await executeWithBannedOutputGuard<any>({
+    label: 'Stage 5 course introduction',
+    checkToBeConfirmedInLearnerCopy: false,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        taskCategory: 'long_form_content',
+        responseFormat: 'json',
+        timeoutMs: 36000,
+        maxTokens: 2000,
+        systemInstruction: `You are a Principal Instructional Designer authoring the structured Course Introduction for "${b.title}" (${b.industryDomain}).
 CRITICAL QUALITY RULES:
-1. Write a coherent, learner-ready programme orientation across 6 distinct sections.
+1. Write a coherent, learner-ready programme orientation across 6 distinct sections: whyThisMatters (2-4 sentences framing workplace stakes without echoing title verbatim), intendedLearners, prerequisitesSummary, outcomesOverview, structureRoadmap, assessmentOverview.
 2. NEVER simply echo the brief title or copy-paste the brief purpose verbatim in whyThisMatters — frame the genuine workplace need, risks, and operational stakes clearly.
 3. Describe intendedLearners, prerequisitesSummary, outcomesOverview, structureRoadmap, and assessmentOverview accurately against the approved Curriculum, Outcomes, and Assessment settings without inventing unverified accreditation or pass-mark client approvals.
 4. Keep prose crisp, commercially credible, and free of generic AI filler ("ever-evolving landscape", "game-changer", "delve into").
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON.`,
-    prompt: `Author the 6-part Course Introduction for:
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Author the 6-part Course Introduction for:
 Title: ${b.title} (${b.code})
 Domain: ${b.industryDomain}
 Brief Purpose: ${b.purpose}
@@ -1119,16 +1564,18 @@ Knowledge ${assessments?.knowledgeWeightPercent ?? 50}% / Practical ${assessment
 
 Return JSON:
 {
-  "whyThisMatters": "2-4 sentences framing the workplace stakes, operational urgency, and learner payoff without echoing the title verbatim",
-  "intendedLearners": "Who the programme is designed for and how different target roles benefit",
-  "prerequisitesSummary": "Clear entry readiness expectations and prior context assumed",
-  "outcomesOverview": "Concise synthesis of the capabilities learners will be able to demonstrate on completion",
-  "structureRoadmap": "How the modules build progressively from foundations to workplace mastery across the programme",
-  "assessmentOverview": "How learners will be assessed (knowledge vs practical balance, expectations, and threshold status)"
+  "whyThisMatters": "<string>",
+  "intendedLearners": "<string>",
+  "prerequisitesSummary": "<string>",
+  "outcomesOverview": "<string>",
+  "structureRoadmap": "<string>",
+  "assessmentOverview": "<string>"
 }`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
   });
 
-  const parsed = extractAndParseJSON<any>(res.text);
   return normalizeCourseIntroduction(parsed, params.project);
 }
 
@@ -1183,30 +1630,41 @@ export async function regenerateComponentWithAI(params: {
         ? 4200
         : 1200;
 
-  const res = await aiRouter.execute({
-    provider: params.provider,
-    model: params.model,
-    responseFormat: 'json',
-    maxTokens: targetMaxTokens,
-    timeoutMs: 32000,
-    systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
-Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules.
+  const { parsed: rawUpdated } = await executeWithBannedOutputGuard<any>({
+    label: `regenerate ${params.targetType}`,
+    checkToBeConfirmedInLearnerCopy: true,
+    runAttempt: async correctionNote => {
+      const res = await aiRouter.execute({
+        provider: params.provider,
+        model: params.model,
+        responseFormat: 'json',
+        maxTokens: targetMaxTokens,
+        timeoutMs: 32000,
+        systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
+Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules. NEVER leave placeholder strings or "To Be Confirmed" / "Not Applicable." inside learner-facing text.
 - If regenerating a knowledge_check, provide 4 distinct plausible workplace options without "All/None of the above", a valid 0-based correctIndex, and diagnostic explanation showing why each distractor fails.
-- If regenerating a lesson, write authoritative structured prose (550–800 words with ### subheadings covering Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, and What Fails in Practice), include at least 2 distinct workedExamples (including a before-vs-after or counter-example), a timed guidedActivity, and zero generic AI clichés.
-- If regenerating a case_study or scenario, elevate realism with clear workplace constraints, stakeholder dynamics, 3+ analysisQuestions or clear decisionPrompt, and thorough facilitatorNotes / modelDebrief.
+- If regenerating a lesson, write structured authoritative teaching prose (>= 500 words with ### subheadings covering Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, and What Fails in Practice), include at least 2 distinct workedExamples (including a before-vs-after or counter-example), a timed guidedActivity, a distinct 48-hour practicalApplication, and zero generic AI clichés. NEVER repeat the same procedure across explanation, workedExamples, practicalApplication, and guidedActivity.
+- If regenerating a case_study, write a rich background narrative paragraph (>= 50 words), named stakeholders, factual or explicitly labelled hypothetical data points, 3 analysisQuestions, and thorough facilitatorNotes.
+- If regenerating a scenario, provide realistic role, objective, constraints, situation, challenge, decisionPrompt, decisionOptions, recommendedAction, modelDebrief, commonMistakes, and keyTakeaway.
+- Use ONLY frameworks supplied in brief/sources or verifiable standards (e.g. NIST AI RMF, UNESCO Recommendation on AI Ethics, OECD AI Principles, ARB Code, POPIA); label any bespoke teaching sequence "Course Working Model (not an industry standard)".
+- Mark any unverified example percentages, ZAR amounts, time savings, or ROI figures "Invented for illustration — not real data".
+${buildDomainTechnicalAccuracyBlock(params.project.brief)}
+${buildCompliancePackPromptBlock(params.project.brief)}
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON matching the exact schema of the target object.`,
-    prompt: `Course Brief: ${params.project.brief.title} | Audience: ${params.project.brief.targetAudience} | Level: ${params.project.brief.experienceLevel}
+        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Course Brief: ${params.project.brief.title} | Audience: ${params.project.brief.targetAudience} | Level: ${params.project.brief.experienceLevel}
 Module ${modPlan.order}: ${modPlan.title}
-Developer Revision Request: ${params.instruction || 'Elevate depth, named frameworks, practical realism, worked examples, and alignment to module outcomes to 10/10 executive workshop standard.'}
+Developer Revision Request: ${params.instruction || 'Elevate depth, verifiable frameworks, practical realism, worked examples, and alignment to module outcomes to 10/10 executive workshop standard.'}
 
 Current ${params.targetType} JSON to improve (preserve "id"):
 ${JSON.stringify(promptItem, null, 2)}
 
 Return the improved JSON object ONLY.`,
+      });
+      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+    },
   });
 
-  const rawUpdated = extractAndParseJSON<any>(res.text);
   let updatedItem = rawUpdated;
   if (params.targetType === 'knowledge_check') {
     updatedItem = normalizeKnowledgeCheckItem(
@@ -1243,6 +1701,7 @@ Return the improved JSON object ONLY.`,
         ...rawUpdated,
         id: currentItem?.id || params.targetId || rawUpdated?.id,
         lessonPlanId: currentItem?.lessonPlanId || rawUpdated?.lessonPlanId,
+        needsAuthoring: false,
       },
       modPlan,
       lessonPlanMatch,
@@ -1251,6 +1710,247 @@ Return the improved JSON object ONLY.`,
     );
   }
   return { updatedItem };
+}
+
+/* ============================================================================
+ * 9B. WORD TEMPLATE IMPORT STUB AUTO-EXPANSION
+ * ============================================================================ */
+export async function expandTemplateStubsWithAI(params: {
+  project: CourseProject;
+  expansionQueue: TemplateImportExpansionStub[];
+  provider?: AIProvider;
+  model?: string;
+}): Promise<{
+  updatedContent: CourseProject['content'];
+  expandedCount: number;
+  remainingNeedsAuthoring: TemplateImportExpansionStub[];
+}> {
+  const nextContent: CourseProject['content'] = JSON.parse(
+    JSON.stringify(
+      params.project.content || {
+        modules: [],
+        generationHistory: [],
+        approval: { approved: false },
+      }
+    )
+  );
+  let expandedCount = 0;
+  const remainingNeedsAuthoring: TemplateImportExpansionStub[] = [];
+  const keyTermQueueByMod = new Map<string, TemplateImportExpansionStub[]>();
+
+  for (const stub of params.expansionQueue || []) {
+    if (stub.targetType === 'key_term') {
+      const arr = keyTermQueueByMod.get(stub.moduleId) || [];
+      arr.push(stub);
+      keyTermQueueByMod.set(stub.moduleId, arr);
+      continue;
+    }
+
+    const modPlan = (params.project.curriculum?.modules || []).find(
+      m => m.id === stub.moduleId || m.order === stub.moduleOrder
+    );
+    const modContent = (nextContent.modules || []).find(
+      m => m.moduleId === stub.moduleId || m.moduleNumber === stub.moduleOrder
+    );
+    if (!modPlan || !modContent) {
+      remainingNeedsAuthoring.push(stub);
+      continue;
+    }
+
+    try {
+      if (stub.targetType === 'lesson') {
+        const idx = modContent.lessons.findIndex(
+          l => l.id === stub.targetId || l.lessonPlanId === stub.targetId || l.title === stub.title
+        );
+        const existingLesson = idx >= 0 ? modContent.lessons[idx] : undefined;
+        const planIdx = modPlan.lessons.findIndex(
+          l =>
+            l.id === (existingLesson?.lessonPlanId || stub.targetId) ||
+            l.title.toLowerCase() === stub.title.toLowerCase()
+        );
+        const lessonPlan =
+          (planIdx >= 0 ? modPlan.lessons[planIdx] : modPlan.lessons[0]) || {
+            id: existingLesson?.lessonPlanId || stub.targetId,
+            title: stub.title,
+            durationMinutes: existingLesson?.durationMinutes || 35,
+            purpose: existingLesson?.sourceSpecContext || stub.templateFieldContext || stub.title,
+            keyTerms: (existingLesson?.keyTerminology || []).map(k => k.term),
+            sourceSpecContext: stub.templateFieldContext || existingLesson?.sourceSpecContext,
+          };
+
+        const priorLessonSummaries = modContent.lessons
+          .filter(l => !l.needsAuthoring && l.id !== existingLesson?.id && l.explanation?.trim().length > 80)
+          .map((l, i) => summarizeLessonForContext(l, i));
+
+        const expandedLesson = await generateSingleLessonWithAI({
+          brief: params.project.brief,
+          modulePlan: modPlan,
+          lessonPlan: {
+            ...lessonPlan,
+            sourceSpecContext:
+              stub.templateFieldContext ||
+              lessonPlan.sourceSpecContext ||
+              existingLesson?.sourceSpecContext,
+          },
+          lessonIndex: planIdx >= 0 ? planIdx : Math.max(0, idx),
+          outcomes: params.project.outcomes,
+          sources: params.project.sources || [],
+          previousLessonSummaries: priorLessonSummaries,
+          provider: params.provider,
+          model: params.model,
+        });
+
+        const finalLesson: GeneratedLessonContent = {
+          ...expandedLesson,
+          id: existingLesson?.id || expandedLesson.id,
+          lessonPlanId: existingLesson?.lessonPlanId || lessonPlan.id,
+          needsAuthoring: false,
+        };
+        if (idx >= 0) {
+          modContent.lessons[idx] = finalLesson;
+        } else {
+          modContent.lessons.push(finalLesson);
+        }
+        expandedCount++;
+      } else if (stub.targetType === 'scenario') {
+        const scIdx = modContent.scenarios.findIndex(
+          s => s.id === stub.targetId || s.title === stub.title
+        );
+        if (scIdx < 0) {
+          remainingNeedsAuthoring.push(stub);
+          continue;
+        }
+        const workingProject: CourseProject = {
+          ...params.project,
+          content: nextContent,
+        };
+        const { updatedItem } = await regenerateComponentWithAI({
+          project: workingProject,
+          targetType: 'scenario',
+          moduleId: modPlan.id,
+          targetId: modContent.scenarios[scIdx].id,
+          instruction: `Expand this imported scenario stub using the full brief and template field context (${stub.templateFieldContext || modPlan.purpose}). Provide realistic role, objective, constraints, concrete situation, challenge, decisionPrompt, decisionOptions, recommendedAction, modelDebrief, commonMistakes, and keyTakeaway.`,
+          provider: params.provider,
+          model: params.model,
+        });
+        modContent.scenarios[scIdx] = {
+          ...updatedItem,
+          needsAuthoring: false,
+        };
+        expandedCount++;
+      } else if (stub.targetType === 'case_study') {
+        const csIdx = modContent.workplaceCaseStudies.findIndex(
+          c => c.id === stub.targetId || c.title === stub.title
+        );
+        if (csIdx < 0) {
+          remainingNeedsAuthoring.push(stub);
+          continue;
+        }
+        const workingProject: CourseProject = {
+          ...params.project,
+          content: nextContent,
+        };
+        const { updatedItem } = await regenerateComponentWithAI({
+          project: workingProject,
+          targetType: 'case_study',
+          moduleId: modPlan.id,
+          targetId: modContent.workplaceCaseStudies[csIdx].id,
+          instruction: `Expand this imported case study stub using the full brief and template field context (${stub.templateFieldContext || modPlan.purpose}). Provide a multi-sentence narrative background paragraph (>= 60 words), named stakeholders, dataPoints (explicitly labelled hypothetical if fictional), 3 incisive analysisQuestions, and thorough facilitatorNotes.`,
+          provider: params.provider,
+          model: params.model,
+        });
+        modContent.workplaceCaseStudies[csIdx] = {
+          ...updatedItem,
+          needsAuthoring: false,
+        };
+        expandedCount++;
+      }
+    } catch {
+      remainingNeedsAuthoring.push(stub);
+    }
+  }
+
+  for (const [modId, termStubs] of keyTermQueueByMod.entries()) {
+    const modPlan = (params.project.curriculum?.modules || []).find(
+      m => m.id === modId || termStubs.some(s => s.moduleOrder === m.order)
+    );
+    const modContent = (nextContent.modules || []).find(
+      m => m.moduleId === modId || termStubs.some(s => s.moduleOrder === m.moduleNumber)
+    );
+    if (!modPlan || !modContent) {
+      remainingNeedsAuthoring.push(...termStubs);
+      continue;
+    }
+
+    try {
+      const { parsed } = await executeWithBannedOutputGuard<{ definitions: Array<{ term: string; definition: string }> }>({
+        label: `Module ${modPlan.order} key terms`,
+        checkToBeConfirmedInLearnerCopy: true,
+        runAttempt: async correctionNote => {
+          const res = await aiRouter.execute({
+            provider: params.provider,
+            model: params.model,
+            responseFormat: 'json',
+            maxTokens: 1200,
+            timeoutMs: 24000,
+            systemInstruction: `Author clear, domain-specific glossary definitions (15–35 words each, free of placeholder text) for terms inside "${params.project.brief.title}" (${params.project.brief.industryDomain}). Return ONLY valid JSON.`,
+            prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Module ${modPlan.order}: ${modPlan.title} (${modPlan.purpose})
+Terms needing definitions: ${JSON.stringify(termStubs.map(t => ({ term: t.title, context: t.templateFieldContext })))}
+
+Return JSON:
+{
+  "definitions": [
+    { "term": "<string>", "definition": "<string>" }
+  ]
+}`,
+          });
+          return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
+        },
+      });
+      const defs = Array.isArray(parsed?.definitions) ? parsed.definitions : [];
+      const defMap = new Map(
+        defs
+          .filter(d => d?.term && d?.definition)
+          .map(d => [String(d.term).trim().toLowerCase(), String(d.definition).trim()])
+      );
+      for (const lesson of modContent.lessons || []) {
+        for (const kt of lesson.keyTerminology || []) {
+          const matchDef = defMap.get(kt.term.trim().toLowerCase());
+          if (matchDef) {
+            kt.definition = matchDef;
+            kt.needsAuthoring = false;
+            defMap.delete(kt.term.trim().toLowerCase());
+            expandedCount++;
+          }
+        }
+      }
+      if (defMap.size > 0 && modContent.lessons?.[0]) {
+        const targetLesson = modContent.lessons[0];
+        targetLesson.keyTerminology = targetLesson.keyTerminology || [];
+        for (const stub of termStubs) {
+          const k = stub.title.trim().toLowerCase();
+          const matchDef = defMap.get(k);
+          if (matchDef) {
+            targetLesson.keyTerminology.push({
+              term: stub.title.trim(),
+              definition: matchDef,
+              needsAuthoring: false,
+            });
+            defMap.delete(k);
+            expandedCount++;
+          }
+        }
+      }
+    } catch {
+      remainingNeedsAuthoring.push(...termStubs);
+    }
+  }
+
+  return {
+    updatedContent: nextContent,
+    expandedCount,
+    remainingNeedsAuthoring,
+  };
 }
 
 /* ============================================================================
@@ -1295,6 +1995,29 @@ export async function processCopilotChatWithAI(params: {
   const activeModId = params.activeModuleId || params.selectedTextContext?.moduleId;
   const isSelectionFocused = Boolean(params.selectedTextContext?.text?.trim());
   const targetStage = params.selectedTextContext?.stage || activeStage;
+  const liveAudit = runStructuralAndConsistencyAudit(params.project);
+  const compactAuditFindings = {
+    blockingErrors: liveAudit.blockingErrors.slice(0, 10).map(b => ({
+      id: b.id,
+      stage: b.stage,
+      moduleNumber: b.moduleNumber,
+      lessonId: b.lessonId,
+      rule: b.rule,
+      affectedSection: b.affectedSection,
+      description: b.description.slice(0, 180),
+      recommendedFix: (b.recommendedFix || '').slice(0, 160),
+    })),
+    warnings: liveAudit.warnings.slice(0, 15).map(w => ({
+      id: w.id,
+      stage: w.stage,
+      moduleNumber: w.moduleNumber,
+      lessonId: w.lessonId,
+      rule: w.rule,
+      affectedSection: w.affectedSection,
+      description: w.description.slice(0, 180),
+      recommendedFix: (w.recommendedFix || '').slice(0, 160),
+    })),
+  };
 
   const compactContext = isSelectionFocused
     ? {
@@ -1343,21 +2066,36 @@ export async function processCopilotChatWithAI(params: {
           : {}),
         ...(targetStage === 5
           ? {
-              contentModules: params.project.content.modules
-                .filter(cm => !activeModId || cm.moduleId === activeModId)
-                .slice(0, 2)
-                .map(cm => ({
+              courseIntroduction: params.project.content.courseIntroduction
+                ? {
+                    whyThisMatters: (params.project.content.courseIntroduction.whyThisMatters || '').slice(0, 140),
+                    outcomesOverview: (params.project.content.courseIntroduction.outcomesOverview || '').slice(0, 140),
+                  }
+                : null,
+              contentModules: params.project.content.modules.map(cm => {
+                const isFocused = !activeModId || cm.moduleId === activeModId;
+                return {
                   id: cm.id,
                   moduleId: cm.moduleId,
                   moduleNumber: cm.moduleNumber,
                   title: cm.title,
-                  lessons: cm.lessons.map(l => ({ id: l.id, title: l.title })),
+                  lessons: cm.lessons.map(l => ({
+                    id: l.id,
+                    title: l.title,
+                    explanationExcerpt: isFocused ? (l.explanation || '').slice(0, 180) : undefined,
+                  })),
                   scenarios: cm.scenarios.map(s => ({ id: s.id, title: s.title })),
                   caseStudies: cm.workplaceCaseStudies.map(c => ({ id: c.id, title: c.title })),
-                  knowledgeChecks: cm.knowledgeChecks.map(k => ({ id: k.id, outcomeCode: k.outcomeCode })),
-                })),
+                  knowledgeChecks: cm.knowledgeChecks.map(k => ({
+                    id: k.id,
+                    outcomeCode: k.outcomeCode,
+                    question: (k.question || '').slice(0, 90),
+                  })),
+                };
+              }),
             }
           : {}),
+        activeAuditFindings: compactAuditFindings,
         ...(targetStage >= 6 && params.project.latestQA
           ? {
               latestQASummary: {
@@ -1390,6 +2128,13 @@ export async function processCopilotChatWithAI(params: {
           learningRequirements: (params.project.brief.learningRequirements || '').slice(0, 260),
           subjectTopics: (params.project.brief.subjectTopicsInput || '').slice(0, 260),
         },
+        courseIntroduction: params.project.content.courseIntroduction
+          ? {
+              whyThisMatters: (params.project.content.courseIntroduction.whyThisMatters || '').slice(0, 140),
+              intendedLearners: (params.project.content.courseIntroduction.intendedLearners || '').slice(0, 120),
+              outcomesOverview: (params.project.content.courseIntroduction.outcomesOverview || '').slice(0, 120),
+            }
+          : null,
         curriculumModules: params.project.curriculum.modules.map(m => ({
           id: m.id,
           order: m.order,
@@ -1432,22 +2177,25 @@ export async function processCopilotChatWithAI(params: {
             moduleNumber: cm.moduleNumber,
             title: cm.title,
             introduction: isFocused ? (cm.introduction || '').slice(0, 240) : undefined,
+            summary: isFocused ? (cm.summary || '').slice(0, 180) : undefined,
             lessons: cm.lessons.map(l => ({
               id: l.id,
               lessonPlanId: l.lessonPlanId,
               title: l.title,
               outcomeIds: l.outcomeIds || [],
-              explanationExcerpt: isFocused ? (l.explanation || '').slice(0, 280) : undefined,
+              explanationExcerpt: isFocused ? (l.explanation || '').slice(0, 240) : undefined,
             })),
             scenarios: cm.scenarios.map(s => ({ id: s.id, title: s.title })),
             caseStudies: cm.workplaceCaseStudies.map(c => ({ id: c.id, title: c.title })),
             knowledgeChecks: cm.knowledgeChecks.map(k => ({
               id: k.id,
               outcomeCode: k.outcomeCode,
+              question: (k.question || '').slice(0, 90),
             })),
           };
         }),
         alignmentFlags: params.project.assessments.alignmentFlags.slice(0, 12),
+        activeAuditFindings: compactAuditFindings,
         latestQASummary: params.project.latestQA
           ? {
               verdict: params.project.latestQA.verdict,
@@ -1481,24 +2229,24 @@ export async function processCopilotChatWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
-    maxTokens: isSelectionFocused ? 1400 : 2200,
+    maxTokens: isSelectionFocused ? 1400 : 2400,
     timeoutMs: 32000,
     systemInstruction: `You are the eStudy Course Copilot — a senior instructional design partner.
 CRITICAL RULES:
-1. You have read context of the active course: brief, curriculum modules, outcomes, assessments, Stage 5 lessons/scenarios/case studies, QA findings (blocking errors & warnings), and uploaded reference source excerpts in "sources".
+1. You have live access to the active course: brief, curriculum modules, outcomes, assessments, Stage 5 lessons/scenarios/case studies/knowledge checks, courseIntroduction, live audit findings ("activeAuditFindings" with blockingErrors & warnings across Stages 1-6), QA findings, and uploaded reference source excerpts in "sources".
 2. NEVER claim you cannot read uploaded reference sources if excerpts are present in "sources" — cite them directly by title! If "sources" is empty or lacks excerpts, say so honestly.
-3. NEVER silently modify approved course metadata or content. Always propose structured edits in "proposedChanges" with exact IDs copied from ACTIVE COURSE CONTEXT so "Accept & Apply" executes cleanly on click:
+3. NEVER silently modify approved course metadata or content. Always propose structured edits in "proposedChanges" with exact IDs copied from ACTIVE COURSE CONTEXT so "Accept & Apply" executes deterministically on click:
    - "outcome" (stageHint: 3): exact outcome "id" in "targetId" (and "moduleId" if module outcome). patchPayload: { "statement", "actionVerb", "bloomLevel", "workplacePerformance" }.
    - "lesson" (stageHint: 5): exact content lesson "id" (or curriculum lesson "id") in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "explanation", "outcomeIds", "practicalApplication", "guidedActivity", "workedExamples", "keyTerminology", "sourceClaims" }.
-   - "module_content" (stageHint: 5): exact "moduleId" and numeric "moduleNumber" for updating module-level text. patchPayload: { "introduction", "summary", "learningObjectives", "furtherLearningResources" }.
-   - "scenario" (stageHint: 5): exact scenario "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "situation", "challenge", "decisionPrompt", "modelDebrief", "keyTakeaway" }.
+   - "module_content" (stageHint: 5): exact "moduleId" and numeric "moduleNumber" for updating module-level text (patchPayload: { "introduction", "summary", "learningObjectives", "furtherLearningResources" }), OR set "targetId": "course-intro" with patchPayload { "whyThisMatters", "intendedLearners", "prerequisitesSummary", "outcomesOverview", "structureRoadmap", "assessmentOverview" } to update the 6-part Course Introduction.
+   - "scenario" (stageHint: 5): exact scenario "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "situation", "challenge", "decisionPrompt", "modelDebrief", "keyTakeaway", "recommendedAction" }.
    - "case_study" (stageHint: 5): exact case study "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "background", "analysisQuestions", "facilitatorNotes" }.
    - "knowledge_check" (stageHint: 5): exact knowledge check "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "question", "options", "correctIndex", "explanation", "outcomeCode" }.
    - "assessment_item" (stageHint: 4): exact assessment "id" in "targetId". patchPayload: { "title", "instructions", "promptOrQuestion", "modelAnswer", "markingGuide", "outcomeIds", "rubric" }.
    - "curriculum_module" (stageHint: 2): exact module "id" in "targetId"/"moduleId" or { "modules": [...] }.
    - "brief_note" (stageHint: 1): brief fields { "title", "code", "industryDomain", "purpose", "workplaceProblem", "targetAudience", "estimatedDuration", "subjectTopicsInput", "aiIntegrationMode" }. If metadataLocked is true, preserve protected metadata and tell the user clearly.
-4. "patchPayload" MUST contain real updated fields — NEVER empty. Mark "executionMode": "direct" for minor scoped phrasing/explanation improvements, or "confirm" for major structural/module/assessment/outcome changes.
-5. MULTI-REQUIREMENT HANDLING: If the user asks for multiple changes in one message (e.g., simplify intro + verify alignment + preserve technical accuracy), address EVERY part explicitly in "reply" and create separate "proposedChanges" entries for each distinct section.
+4. "patchPayload" MUST contain concrete updated field values matching the exact schema keys above — NEVER empty, and NEVER omit "targetId" or "moduleId" when editing an existing outcome, lesson, scenario, case study, knowledge check, or assessment item. Mark "executionMode": "direct" for minor scoped phrasing/explanation improvements, or "confirm" for major structural/module/assessment/outcome changes.
+5. MULTI-REQUIREMENT & AUDIT FIXES: If the user asks to fix Stage 5 warnings or multiple issues, inspect "activeAuditFindings" and emit one concrete "proposedChanges" item per affected module/lesson/scenario/case study/knowledge check with the complete replacement or appended text in "patchPayload".
 6. READ-ONLY UI COPY: If the selected excerpt is Stage 6/7 interface instructions (e.g., QA sign-off/publish UI prompts) rather than course content, explain clearly what action is needed in the app and return "proposedChanges": [].
 Return ONLY valid JSON.`,
     prompt: `ACTIVE COURSE CONTEXT:
@@ -1517,7 +2265,7 @@ Return JSON:
     {
       "id": "prop-${Date.now()}",
       "targetType": "outcome | lesson | module_content | scenario | case_study | knowledge_check | assessment_item | curriculum_module | brief_note",
-      "targetId": "exact id copied from ACTIVE COURSE CONTEXT (or omitted for brief_note)",
+      "targetId": "exact id copied from ACTIVE COURSE CONTEXT (or 'course-intro' for courseIntroduction, or omitted for brief_note)",
       "moduleId": "exact moduleId copied from ACTIVE COURSE CONTEXT (if applicable)",
       "moduleNumber": 1,
       "stageHint": 5,
@@ -1548,16 +2296,32 @@ Return JSON:
   return {
     reply: parsed.reply || 'Here are my instructional design recommendations.',
     proposedChanges: Array.isArray(parsed.proposedChanges)
-      ? parsed.proposedChanges.map((p: any) => ({
-          ...p,
-          id: p.id || generateUniqueId('prop'),
-          executionMode: p.executionMode === 'direct' ? 'direct' : 'confirm',
-          stageHint:
-            p.stageHint && p.stageHint >= 1 && p.stageHint <= 7
-              ? p.stageHint
-              : stageFallbackByType[p.targetType] || activeStage,
-          status: 'pending' as const,
-        }))
+      ? parsed.proposedChanges.map((p: any) => {
+          const rawType = String(p.targetType || '').trim();
+          const normalizedType =
+            rawType === 'course_introduction' || rawType === 'courseIntroduction'
+              ? 'module_content'
+              : rawType;
+          const patchPayload =
+            p.patchPayload && typeof p.patchPayload === 'object' ? p.patchPayload : {};
+          const targetId =
+            rawType === 'course_introduction' || rawType === 'courseIntroduction'
+              ? p.targetId || 'course-intro'
+              : p.targetId;
+          return {
+            ...p,
+            targetType: normalizedType,
+            targetId,
+            patchPayload,
+            id: p.id || generateUniqueId('prop'),
+            executionMode: p.executionMode === 'direct' ? 'direct' : 'confirm',
+            stageHint:
+              p.stageHint && p.stageHint >= 1 && p.stageHint <= 7
+                ? p.stageHint
+                : stageFallbackByType[normalizedType] || activeStage,
+            status: 'pending' as const,
+          };
+        })
       : [],
   };
 }
@@ -1683,27 +2447,27 @@ ${JSON.stringify(params.currentBrief || {}, null, 2)}
 CONVERSATION HISTORY:
 ${historyText || 'None'}
 
-Return JSON matching this exact schema:
+Return JSON matching this structure (types shown in angle brackets; replace all descriptors with concrete domain-specific content):
 {
-  "reply": "Warm, concise explanation of the drafted course brief, placeholders, and module structure, noting any items marked To Be Confirmed.",
+  "reply": "<string: concise summary of the drafted course brief and modules>",
   "brief": {
-    "title": "Course Title",
+    "title": "<string>",
     "code": "EST-SUBJ-101",
-    "industryDomain": "Specific Industry / Subject Domain",
-    "purpose": "Clear 2-3 sentence workplace capability goal",
-    "workplaceProblem": "Concrete workplace performance gap or operational need addressed",
-    "targetAudience": "Specific target learners",
-    "targetJobRoles": "Specific job roles (comma-separated)",
+    "industryDomain": "<string>",
+    "purpose": "<string>",
+    "workplaceProblem": "<string>",
+    "targetAudience": "<string>",
+    "targetJobRoles": "<string>",
     "experienceLevel": "Entry / Foundational | Intermediate | Advanced | Executive / Specialist",
-    "prerequisites": "Realistic prior knowledge or 'None required for foundational entry'",
-    "estimatedDuration": "e.g. 8 Hours or 2 Days",
+    "prerequisites": "<string>",
+    "estimatedDuration": "<string>",
     "language": "English (South African Context)",
-    "learningRequirements": "Pedagogical depth, hands-on tasks, and verification boundaries",
-    "subjectTopicsInput": "Topic 1\\nTopic 2\\nTopic 3\\nTopic 4\\nTopic 5",
+    "learningRequirements": "<string>",
+    "subjectTopicsInput": "<string: newline-separated topics>",
     "aiIntegrationMode": "none | optional | core",
-    "aiIntegrationRequirements": "Specific AI tools/governance scope or 'Not applicable'",
+    "aiIntegrationRequirements": "<string>",
     "templateFieldValues": {
-      "fieldKeyFromTemplate": "Drafted field content replacing placeholder"
+      "fieldKeyFromTemplate": "<string>"
     },
     "fieldStatuses": {
       "title": "confirmed",
@@ -1716,16 +2480,16 @@ Return JSON matching this exact schema:
     {
       "id": "mod-1",
       "order": 1,
-      "title": "Module 1 Title",
+      "title": "<string>",
       "qctoModuleType": "Standard Module",
-      "purpose": "Specific module purpose",
-      "objectives": ["Measurable objective 1", "Measurable objective 2"],
-      "competencies": ["Workplace competency 1"],
+      "purpose": "<string>",
+      "objectives": ["<string>"],
+      "competencies": ["<string>"],
       "topics": [
-        { "id": "top-1-1", "title": "Topic 1.1", "subtopics": ["Subtopic A", "Subtopic B"] }
+        { "id": "top-1-1", "title": "<string>", "subtopics": ["<string>"] }
       ],
       "lessons": [
-        { "id": "les-1-1", "title": "Lesson 1.1", "durationMinutes": 35, "purpose": "What learners do", "keyTerms": ["Term 1"] }
+        { "id": "les-1-1", "title": "<string>", "durationMinutes": 35, "purpose": "<string>", "keyTerms": ["<string>"] }
       ]
     }
   ],

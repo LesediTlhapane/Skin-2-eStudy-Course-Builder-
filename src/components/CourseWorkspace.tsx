@@ -134,6 +134,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
   const [sectionFocusContext, setSectionFocusContext] = useState<{
     stage: WorkflowStage;
     moduleNumber?: number;
+    lessonId?: string;
     reason: string;
     source: 'qa' | 'copilot';
   } | null>(null);
@@ -272,13 +273,14 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
 
   const handleJumpFromQA = (
     stage: WorkflowStage,
-    context?: { moduleNumber?: number; reason?: string }
+    context?: { moduleNumber?: number; lessonId?: string; reason?: string }
   ) => {
     scrollWorkspaceToTop();
-    if (context?.reason || context?.moduleNumber) {
+    if (context?.reason || context?.moduleNumber || context?.lessonId) {
       setSectionFocusContext({
         stage,
         moduleNumber: context.moduleNumber,
+        lessonId: context.lessonId,
         reason: context.reason || `Address Stage 6 QA issue in Stage ${stage}.`,
         source: 'qa',
       });
@@ -290,7 +292,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
 
   const handleNavigateFromCopilot = (
     stage: WorkflowStage,
-    context?: { moduleNumber?: number; reason?: string }
+    context?: { moduleNumber?: number; lessonId?: string; reason?: string }
   ) => {
     scrollWorkspaceToTop();
     if (stage === 7 && !isStage7Unlocked) {
@@ -303,10 +305,11 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
       onUpdateProject(prev => ({ ...prev, currentStage: 6 }));
       return;
     }
-    if (context?.reason || context?.moduleNumber) {
+    if (context?.reason || context?.moduleNumber || context?.lessonId) {
       setSectionFocusContext({
         stage,
         moduleNumber: context.moduleNumber,
+        lessonId: context.lessonId,
         reason: context.reason || `Review or regenerate this section in Stage ${stage}.`,
         source: 'copilot',
       });
@@ -817,6 +820,9 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
                 selectedModel={selectedModel}
                 initialModuleNumber={
                   sectionFocusContext?.stage === 5 ? sectionFocusContext.moduleNumber : undefined
+                }
+                initialLessonId={
+                  sectionFocusContext?.stage === 5 ? sectionFocusContext.lessonId : undefined
                 }
                 initialGuidance={
                   sectionFocusContext?.stage === 5 ? sectionFocusContext.reason : undefined

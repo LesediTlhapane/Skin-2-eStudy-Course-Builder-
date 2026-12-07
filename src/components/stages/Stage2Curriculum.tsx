@@ -21,6 +21,7 @@ import {
   formatAiErrorMessage,
 } from '../../utils/apiClient';
 import { generateUniqueId } from '../../utils/id';
+import { computeDurationValidation } from '../../utils/validationChecks';
 
 interface Stage2CurriculumProps {
   project: CourseProject;
@@ -210,6 +211,54 @@ export const Stage2Curriculum: React.FC<Stage2CurriculumProps> = ({
   const canApprove =
     !readOnly && curriculum.modules.length > 0 && omittedCount === 0 && unresolvedConflicts === 0;
 
+  const durationValidation = computeDurationValidation(project);
+
+  const handleScaleLessonsToDeclaredDuration = () => {
+    if (readOnly || !durationValidation.declaredMinutes) return;
+    const targetLessonMinutes = Math.max(
+      30,
+      durationValidation.declaredMinutes - durationValidation.assessmentMinutes
+    );
+    const currentPlanned = Math.max(1, durationValidation.plannedLessonMinutes);
+    const ratio = targetLessonMinutes / currentPlanned;
+    onUpdateProject(prev => ({
+      ...prev,
+      curriculum: {
+        ...prev.curriculum,
+        modules: (prev.curriculum.modules || []).map(m => ({
+          ...m,
+          lessons: (m.lessons || []).map(l => ({
+            ...l,
+            durationMinutes: Math.max(10, Math.round((l.durationMinutes || 30) * ratio)),
+          })),
+        })),
+        approval: { approved: false },
+      },
+      content: {
+        ...prev.content,
+        modules: (prev.content?.modules || []).map(cm => ({
+          ...cm,
+          lessons: (cm.lessons || []).map(l => ({
+            ...l,
+            durationMinutes: Math.max(10, Math.round((l.durationMinutes || 30) * ratio)),
+          })),
+        })),
+      },
+    }));
+  };
+
+  const handleUpdateDeclaredDuration = () => {
+    if (readOnly) return;
+    const hours = Math.max(0.5, Math.round((durationValidation.totalReconciledMinutes / 60) * 10) / 10);
+    onUpdateProject(prev => ({
+      ...prev,
+      brief: {
+        ...prev.brief,
+        estimatedDuration: `${hours} hours`,
+      },
+    }));
+  };
+
   return (
     <fieldset disabled={readOnly} className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
@@ -279,6 +328,43 @@ export const Stage2Curriculum: React.FC<Stage2CurriculumProps> = ({
         <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {(durationValidation.status === 'warning' || durationValidation.status === 'fail') && (
+        <div
+          className={`p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+            durationValidation.status === 'fail'
+              ? 'bg-red-50/70 border-red-200 text-red-900'
+              : 'bg-amber-50 border-amber-200 text-amber-950'
+          }`}
+        >
+          <div className="space-y-0.5">
+            <div className="font-bold">
+              Duration Reconciliation {durationValidation.status === 'fail' ? 'Mismatch' : 'Variance'}
+            </div>
+            <div>{durationValidation.summary}</div>
+          </div>
+          {!readOnly && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {durationValidation.declaredMinutes && durationValidation.plannedLessonMinutes > 0 && (
+                <button
+                  type="button"
+                  onClick={handleScaleLessonsToDeclaredDuration}
+                  className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast font-bold cursor-pointer"
+                >
+                  Scale Lessons to Match Declared
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleUpdateDeclaredDuration}
+                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:border-accent text-primary font-bold cursor-pointer"
+              >
+                Update Declared Duration
+              </button>
+            </div>
+          )}
         </div>
       )}
 

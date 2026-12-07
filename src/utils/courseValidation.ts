@@ -6,10 +6,17 @@ import type {
   SourceVerificationSummary,
   WorkflowStage,
 } from '../types.js';
-import { computeFullAlignmentReport, detectVagueOutcomeWarning } from './alignmentHelpers.js';
+import {
+  computeFullAlignmentReport,
+  detectOutcomeGrammarIssues,
+  detectVagueOutcomeWarning,
+} from './alignmentHelpers.js';
 import {
   computeAssessmentValidation,
   computeDurationValidation,
+  detectAccreditationContradictions,
+  detectCrossLessonDuplicates,
+  detectPlaceholderOrDuplicateContent,
   parseEstimatedHours,
   runAccessibilityChecks,
   runDomainQualityChecks,
@@ -83,6 +90,7 @@ export function computeCourseDataSignature(project: CourseProject): string {
       subjectTopicsInput: project.brief?.subjectTopicsInput || '',
       aiIntegrationMode: project.brief?.aiIntegrationMode || 'optional',
       aiIntegrationRequirements: project.brief?.aiIntegrationRequirements || '',
+      compliancePackId: project.brief?.compliancePackId || '',
       saCompliance: project.brief?.saCompliance || {},
       templateFieldValues: project.brief?.templateFieldValues || {},
       fieldStatuses: project.brief?.fieldStatuses || {},
@@ -237,6 +245,7 @@ export function computeUpstreamStageSignatures(project: CourseProject): Upstream
     language: project.brief?.language || '',
     subjectTopicsInput: project.brief?.subjectTopicsInput || '',
     aiIntegrationMode: project.brief?.aiIntegrationMode || 'optional',
+    compliancePackId: project.brief?.compliancePackId || '',
     saCompliance: project.brief?.saCompliance || {},
   };
   const briefSignature = fnv1aHash(JSON.stringify(briefCanonical));
@@ -502,6 +511,50 @@ export function runStructuralAndConsistencyAudit(project: CourseProject): Struct
       });
     }
 
+    const malformedOutcomes = allOutcomes.filter(o => {
+      const stmt = (o.statement || '').trim();
+      if (!stmt) return false;
+      const words = stmt.split(/\s+/).filter(Boolean);
+      const hasNotApplicable = /\b(?:not\s+applicable|n\/a)\b/i.test(stmt);
+      const hasInvertedCasing =
+        /\b(?:aI|mL|pOPIA|pEPUDA|sAQA|qCTO|sETA|cPA|eCTA|nQF|lLM)\b/.test(stmt);
+      const hasDanglingEnding =
+        /\b(?:for|to|of|in|on|with|and|or|by|via|using|under|across|through)\.?\s*$/i.test(stmt);
+      return hasNotApplicable || hasInvertedCasing || hasDanglingEnding || words.length < 3;
+    });
+    if (malformedOutcomes.length > 0) {
+      blockingErrors.push({
+        id: 'blk-malformed-outcomes',
+        severity: 'blocking',
+        prioritySeverity: 'critical',
+        verificationOrigin: 'automated',
+        rule: 'Malformed or Truncated Learning Outcome',
+        description: `${malformedOutcomes.length} outcome(s) contain malformed casing, truncated endings, or "Not Applicable" text (e.g., ${malformedOutcomes[0].code}: "${malformedOutcomes[0].statement}").`,
+        stage: 3,
+        affectedSection: `Stage 3 · ${malformedOutcomes[0].code}`,
+        recommendedFix:
+          'Rewrite each outcome using [Action Verb] + [Measurable Object] + [Workplace Condition / Standard] and clean acronym casing (e.g., AI, POPIA) in Stage 3.',
+      });
+    }
+
+    const grammarIssues = allOutcomes
+      .map(o => ({ outcome: o, issue: detectOutcomeGrammarIssues(o) }))
+      .filter(entry => Boolean(entry.issue));
+    if (grammarIssues.length > 0) {
+      warnings.push({
+        id: 'warn-outcome-grammar',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'automated',
+        rule: 'Outcome Syntax & Completeness',
+        description: `${grammarIssues.length} outcome(s) have incomplete syntax or missing workplace standard clauses (e.g., ${grammarIssues[0].outcome.code}: ${grammarIssues[0].issue}).`,
+        stage: 3,
+        affectedSection: `Stage 3 · ${grammarIssues[0].outcome.code}`,
+        recommendedFix:
+          'Ensure each outcome states [Action Verb] + [Measurable Object] + [Workplace Condition / Standard] in Stage 3.',
+      });
+    }
+
     const seenCodes = new Set<string>();
     const dupCodes: string[] = [];
     for (const o of allOutcomes) {
@@ -721,6 +774,29 @@ export function runStructuralAndConsistencyAudit(project: CourseProject): Struct
       blockingErrors.push(pedIssue);
     } else {
       warnings.push(pedIssue);
+    }
+  }
+
+  // 9c. Phase 1 Placeholder, Stub, Short Lesson (<350w), Duplicate Section & Incomplete Scenario/Case Study Checks
+  const placeholderDupIssues = detectPlaceholderOrDuplicateContent(project);
+  for (const pdIssue of placeholderDupIssues) {
+    if (seenIssueIds.has(pdIssue.id)) continue;
+    seenIssueIds.add(pdIssue.id);
+    blockingErrors.push(pdIssue);
+  }
+
+  // 9d. Accreditation / NQF Contradiction & Cross-Lesson Duplicate Checks
+  const contradictionAndDupIssues = [
+    ...detectAccreditationContradictions(project),
+    ...detectCrossLessonDuplicates(project),
+  ];
+  for (const issue of contradictionAndDupIssues) {
+    if (seenIssueIds.has(issue.id)) continue;
+    seenIssueIds.add(issue.id);
+    if (issue.severity === 'blocking') {
+      blockingErrors.push(issue);
+    } else {
+      warnings.push(issue);
     }
   }
 
@@ -1041,6 +1117,8 @@ export interface PreExportIssue {
   id: string;
   tier: 'critical_blocker' | 'advisory_polish';
   stage: WorkflowStage;
+  moduleNumber?: number;
+  lessonId?: string;
   title: string;
   description: string;
   recommendedFix: string;
@@ -1061,6 +1139,8 @@ export function runPreExportCompletenessCheck(
     id: err.id,
     tier: 'critical_blocker',
     stage: err.stage,
+    moduleNumber: err.moduleNumber,
+    lessonId: err.lessonId,
     title: err.rule,
     description: err.description,
     recommendedFix: err.recommendedFix,

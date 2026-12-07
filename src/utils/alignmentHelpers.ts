@@ -19,6 +19,159 @@ const PRACTICAL_ASSESSMENT_TYPES = new Set([
   'problem_solving',
 ]);
 
+const ACRONYM_CASING_FIXES: Array<[RegExp, string]> = [
+  [/\bai\b/gi, 'AI'],
+  [/\bml\b/gi, 'ML'],
+  [/\bllm\b/gi, 'LLM'],
+  [/\bllms\b/gi, 'LLMs'],
+  [/\bpopia\b/gi, 'POPIA'],
+  [/\bpepuda\b/gi, 'PEPUDA'],
+  [/\bsaqa\b/gi, 'SAQA'],
+  [/\bqcto\b/gi, 'QCTO'],
+  [/\bseta\b/gi, 'SETA'],
+  [/\bcpa\b/gi, 'CPA'],
+  [/\becta\b/gi, 'ECTA'],
+  [/\bnqf\b/gi, 'NQF'],
+  [/\bsmes\b/gi, 'SMEs'],
+  [/\bsme\b/gi, 'SME'],
+  [/\barb\b/gi, 'ARB'],
+  [/\bgdpr\b/gi, 'GDPR'],
+  [/\biso\b/gi, 'ISO'],
+  [/\broi\b/gi, 'ROI'],
+  [/\bkpis\b/gi, 'KPIs'],
+  [/\bkpi\b/gi, 'KPI'],
+  [/\blms\b/gi, 'LMS'],
+  [/\bsc\b(?=\s+(?:Code|Act|Regulation))/gi, 'SC'],
+];
+
+const CONDITION_STANDARD_CONNECTOR_REGEX =
+  /\b(using|against|according to|in accordance with|under|within|for|to|through|across|by|while|without|during|that|with|via|from)\b/i;
+
+const DANGLING_OUTCOME_ENDING_REGEX =
+  /\b(?:to|for|with|by|in|on|of|and|or|the|a|an|via|using|under|across|through)\b$/i;
+
+export function sanitizeOutcomeStatement(statement: string): string {
+  let clean = String(statement || '').replace(/\s+/g, ' ').trim();
+  for (const [pattern, replacement] of ACRONYM_CASING_FIXES) {
+    clean = clean.replace(pattern, replacement);
+  }
+  if (clean) {
+    clean = clean.charAt(0).toUpperCase() + clean.slice(1);
+  }
+  return clean;
+}
+
+export function cleanOutcomeForGovernance(
+  outcome: LearningOutcome,
+  domainHint?: string
+): LearningOutcome | null {
+  const rawStatement = String(outcome.statement || '').trim();
+  if (/\b(?:not\s+applicable|n\/a)\b/i.test(rawStatement)) {
+    return null;
+  }
+
+  if (!rawStatement) {
+    return {
+      ...outcome,
+      statement: '',
+      actionVerb: sanitizeOutcomeStatement(outcome.actionVerb || ''),
+      workplacePerformance: sanitizeOutcomeStatement(outcome.workplacePerformance || ''),
+    };
+  }
+
+  let hadPeriod = /\.\s*$/.test(rawStatement);
+  let core = sanitizeOutcomeStatement(rawStatement)
+    .replace(/[,;:\s]+$/, '')
+    .replace(/[.!?]+$/, '')
+    .trim();
+
+  // Strip truncated trailing connectors/articles repeatedly (preserve if statement would become empty)
+  let guard = 0;
+  while (guard < 4 && core.split(/\s+/).length > 2 && DANGLING_OUTCOME_ENDING_REGEX.test(core)) {
+    core = core
+      .replace(/\s+\b(?:to|for|with|by|in|on|of|and|or|the|a|an|via|using|under|across|through)\b$/i, '')
+      .replace(/[,;:\s]+$/, '')
+      .trim();
+    guard++;
+  }
+
+  const cleanWorkplacePerf = sanitizeOutcomeStatement(outcome.workplacePerformance || '');
+  const cleanDomain = sanitizeOutcomeStatement(domainHint || '').replace(/[.!?]+$/, '').trim();
+  const words = core.split(/\s+/).filter(Boolean);
+  const wpWords = cleanWorkplacePerf.split(/\s+/).filter(Boolean);
+  const hasCondition =
+    CONDITION_STANDARD_CONNECTOR_REGEX.test(core) || wpWords.length >= 5;
+
+  if (words.length < 5 || !hasCondition) {
+    if (wpWords.length >= 3 && !core.toLowerCase().includes(cleanWorkplacePerf.toLowerCase())) {
+      const wpLower = cleanWorkplacePerf.charAt(0).toLowerCase() + cleanWorkplacePerf.slice(1).replace(/[.!?]+$/, '');
+      core = `${core} to deliver ${wpLower}`;
+    } else {
+      const domainPhrase =
+        cleanDomain && cleanDomain.length >= 3 && !core.toLowerCase().includes(cleanDomain.toLowerCase())
+          ? `${cleanDomain} workplace quality and compliance standards`
+          : 'verified workplace quality and compliance standards';
+      core = `${core} against ${domainPhrase}`;
+    }
+    hadPeriod = true;
+  }
+
+  const finalStatement = sanitizeOutcomeStatement(hadPeriod ? `${core}.` : core);
+  const leadingVerbMatch = finalStatement.match(/^([A-Za-z-]+)/);
+  const nextActionVerb = leadingVerbMatch
+    ? sanitizeOutcomeStatement(leadingVerbMatch[1])
+    : sanitizeOutcomeStatement(outcome.actionVerb || '');
+
+  return {
+    ...outcome,
+    statement: finalStatement,
+    actionVerb: nextActionVerb,
+    workplacePerformance:
+      cleanWorkplacePerf ||
+      `Produces verifiable workplace evidence aligned to ${cleanDomain || 'operational'} standards.`,
+  };
+}
+
+export function detectOutcomeGrammarIssues(
+  outcome: Pick<LearningOutcome, 'statement' | 'actionVerb' | 'workplacePerformance'>
+): string | undefined {
+  const statement = String(outcome.statement || '').trim();
+  if (!statement) return 'Outcome statement is empty.';
+
+  if (/\b(?:not\s+applicable|n\/a)\b/i.test(statement)) {
+    return 'Outcome contains "Not Applicable" / "N/A" placeholder text and must be removed or authored cleanly.';
+  }
+
+  if (
+    /\b(?:aI|mL|pOPIA|pEPUDA|sAQA|qCTO|sETA|cPA|eCTA|nQF|lLM|lLMS|sME|sMEs|aRB|gDPR|iSO|rOI|kPI|kPIs|lMS)\b/.test(
+      statement
+    ) ||
+    /\b(?:ai|ml|popia|pepuda|saqa|qcto|seta|cpa|ecta|nqf|llm|llms|sme|smes|arb|gdpr|iso|roi|kpi|kpis|lms)\b/.test(
+      statement
+    )
+  ) {
+    return 'Contains non-standard acronym casing (e.g. "aI" or "popia" instead of "AI" / "POPIA"). Normalise acronym capitalisation.';
+  }
+
+  const words = statement.split(/\s+/).filter(Boolean);
+  if (words.length < 5) {
+    return `Outcome is too fragmented (${words.length} words). Write a full [Action Verb] + [Measurable Object] + [Workplace Condition/Standard] statement.`;
+  }
+
+  if (DANGLING_OUTCOME_ENDING_REGEX.test(statement.replace(/[.!?]+$/, '').trim())) {
+    return 'Outcome appears truncated or ends on a dangling preposition/conjunction.';
+  }
+
+  const hasConditionOrContext =
+    CONDITION_STANDARD_CONNECTOR_REGEX.test(statement) ||
+    String(outcome.workplacePerformance || '').trim().split(/\s+/).filter(Boolean).length >= 5;
+  if (!hasConditionOrContext) {
+    return 'Specify the workplace condition, constraint, or quality standard (e.g., "...against POPIA compliance rules").';
+  }
+
+  return undefined;
+}
+
 export function detectVagueOutcomeWarning(statement: string): string | undefined {
   const match = statement.match(VAGUE_VERBS_REGEX);
   if (!match) return undefined;
@@ -51,12 +204,12 @@ export function computeClientAlignmentFlags(
           it.assessmentDomain === 'practical' ||
           PRACTICAL_ASSESSMENT_TYPES.has(it.type)
       );
-      if (expectsPractical && !hasPractical && mapped.every(it => it.type === 'mcq')) {
+      if (expectsPractical && !hasPractical && mapped.every(it => it.assessmentDomain === 'knowledge')) {
         flags.push({
           id: `flag-recall-${out.id}`,
           severity: 'warning',
           category: 'recall_when_practical_expected',
-          message: `${out.code} (${out.bloomLevel}) is only tested by recall MCQs; include a practical task, scenario, or competency demonstration.`,
+          message: `${out.code} (${out.bloomLevel}) is only tested by knowledge-domain items; include a practical task, scenario, or competency demonstration.`,
           targetId: out.id,
         });
       }
@@ -164,19 +317,39 @@ interface LessonActivityNode {
   moduleId: string;
   source: 'planned' | 'generated';
   explicitOutcomeIds?: string[];
+  needsAuthoring?: boolean;
+}
+
+function isNotApplicableModuleLabel(title?: string, purpose?: string): boolean {
+  const isNa = (val?: string) => {
+    const clean = String(val || '').trim().toLowerCase().replace(/[.:\s]+$/, '');
+    return clean === 'not applicable' || clean === 'n/a' || clean === 'na' || clean === 'none';
+  };
+  return isNa(title) || (Boolean(purpose?.trim()) && isNa(purpose));
 }
 
 function collectLessonActivityNodes(project: CourseProject): LessonActivityNode[] {
   const nodes: LessonActivityNode[] = [];
-  const generatedByPlanId = new Map<string, { id: string; title: string; outcomeIds?: string[] }>();
+  const generatedByPlanId = new Map<
+    string,
+    { id: string; title: string; outcomeIds?: string[]; needsAuthoring?: boolean }
+  >();
+  const naPlannedModIds = new Set(
+    (project.curriculum?.modules || [])
+      .filter(pm => isNotApplicableModuleLabel(pm.title, pm.purpose))
+      .map(pm => pm.id)
+  );
 
-  for (const gm of project.content.modules || []) {
+  for (const gm of project.content?.modules || []) {
+    if (naPlannedModIds.has(gm.moduleId) || isNotApplicableModuleLabel(gm.title)) continue;
     for (const gl of gm.lessons || []) {
+      const stub = Boolean(gl.needsAuthoring);
       if (gl.lessonPlanId) {
         generatedByPlanId.set(gl.lessonPlanId, {
           id: gl.id,
           title: gl.title,
           outcomeIds: gl.outcomeIds,
+          needsAuthoring: stub,
         });
       } else {
         nodes.push({
@@ -185,12 +358,14 @@ function collectLessonActivityNodes(project: CourseProject): LessonActivityNode[
           moduleId: gm.moduleId,
           source: 'generated',
           explicitOutcomeIds: gl.outcomeIds,
+          needsAuthoring: stub,
         });
       }
     }
   }
 
-  for (const pm of project.curriculum.modules || []) {
+  for (const pm of project.curriculum?.modules || []) {
+    if (isNotApplicableModuleLabel(pm.title, pm.purpose)) continue;
     for (const pl of pm.lessons || []) {
       const gen = generatedByPlanId.get(pl.id);
       if (gen) {
@@ -200,6 +375,7 @@ function collectLessonActivityNodes(project: CourseProject): LessonActivityNode[
           moduleId: pm.id,
           source: 'generated',
           explicitOutcomeIds: gen.outcomeIds !== undefined ? gen.outcomeIds : pl.outcomeIds,
+          needsAuthoring: Boolean(gen.needsAuthoring || pl.needsAuthoring),
         });
       } else {
         nodes.push({
@@ -208,6 +384,7 @@ function collectLessonActivityNodes(project: CourseProject): LessonActivityNode[
           moduleId: pm.id,
           source: 'planned',
           explicitOutcomeIds: pl.outcomeIds,
+          needsAuthoring: Boolean(pl.needsAuthoring),
         });
       }
     }
@@ -227,33 +404,79 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
   const flags: AlignmentFlag[] = [...assessmentFlags];
   const lessonNodes = collectLessonActivityNodes(project);
 
-  // Resolve lesson -> outcome links:
-  // If explicitOutcomeIds is defined (even []), respect developer's explicit mapping.
-  // Otherwise infer module-level mapping to moduleOutcomes in the same module (or courseOutcomes when course-wide).
+  // Flag imported coverage notes that claim "MAPPED – imported directly" / synthetic template notes
+  for (const cov of project.curriculum?.coverageChecks || []) {
+    const covText = `${cov.notes || ''} ${cov.mappedLocation || ''}`;
+    if (
+      /mapped\s*[–-]\s*imported directly/i.test(covText) ||
+      /imported directly from uploaded word template/i.test(covText)
+    ) {
+      flags.push({
+        id: `flag-unverified-import-${cov.id}`,
+        severity: 'critical',
+        category: 'unverified_import_mapping',
+        message: `Coverage mapping for "${cov.originalTopic}" uses unverified template import marker ("${(cov.notes || cov.mappedLocation || '').slice(0, 80)}").`,
+        targetId: cov.id,
+      });
+    }
+  }
+
+  // Resolve lesson -> outcome links without silent courseOutcome fallback on unmapped lessons
   const lessonMappedOutcomes = new Map<string, string[]>();
+  const explicitSignatures = new Map<string, string[]>();
+
   for (const node of lessonNodes) {
+    if (node.needsAuthoring) {
+      lessonMappedOutcomes.set(node.id, []);
+      continue;
+    }
     if (node.explicitOutcomeIds !== undefined) {
-      lessonMappedOutcomes.set(
-        node.id,
-        node.explicitOutcomeIds.filter(id => outcomeIdSet.has(id))
+      const validExplicit = Array.from(
+        new Set(node.explicitOutcomeIds.filter(id => outcomeIdSet.has(id)))
       );
+      lessonMappedOutcomes.set(node.id, validExplicit);
+      if (validExplicit.length > 0) {
+        const sig = [...validExplicit].sort().join('|');
+        const list = explicitSignatures.get(sig) || [];
+        list.push(node.id);
+        explicitSignatures.set(sig, list);
+      }
     } else {
       const sameModuleOutcomes = moduleOutcomes
         .filter(mo => mo.moduleId === node.moduleId)
         .map(mo => mo.id);
-      lessonMappedOutcomes.set(
-        node.id,
-        sameModuleOutcomes.length > 0
-          ? sameModuleOutcomes
-          : courseOutcomes.map(co => co.id)
-      );
+      lessonMappedOutcomes.set(node.id, sameModuleOutcomes);
+    }
+  }
+
+  // Flag boilerplate lesson mappings when >3 lessons carry the exact same explicit outcome set
+  let boilerplateCount = 0;
+  for (const [, lessonIds] of explicitSignatures.entries()) {
+    if (lessonIds.length > 3) {
+      boilerplateCount += 1;
+      flags.push({
+        id: `flag-boilerplate-mapping-${boilerplateCount}`,
+        severity: 'warning',
+        category: 'boilerplate_mapping',
+        message: `${lessonIds.length} lessons share an identical boilerplate outcome mapping; map each lesson specifically to the outcomes it genuinely teaches.`,
+        targetId: lessonIds[0],
+      });
     }
   }
 
   const unmappedLessonIds: string[] = [];
   for (const node of lessonNodes) {
     const linked = lessonMappedOutcomes.get(node.id) || [];
-    if (linked.length === 0) {
+    if (node.needsAuthoring) {
+      unmappedLessonIds.push(node.id);
+      flags.push({
+        id: `flag-unauthored-lesson-${node.id}`,
+        severity: 'warning',
+        category: 'orphan_lesson',
+        message: `Lesson/stub "${node.title}" needs authoring and cannot satisfy learning outcome coverage until expanded.`,
+        targetId: node.id,
+      });
+    } else if (linked.length === 0) {
       unmappedLessonIds.push(node.id);
       flags.push({
         id: `flag-orphan-lesson-${node.id}`,
@@ -269,18 +492,16 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
   let outcomeScoreTotal = 0;
 
   for (const out of allOutcomes) {
-    let teachingLessons = lessonNodes.filter(node =>
-      (lessonMappedOutcomes.get(node.id) || []).includes(out.id)
+    let teachingLessons = lessonNodes.filter(
+      node =>
+        !node.needsAuthoring &&
+        (lessonMappedOutcomes.get(node.id) || []).includes(out.id)
     );
 
-    // Course-level outcomes synthesize across the course's taught modules & lessons.
-    // Even if AI generation or manual editing pinned only CLO-1/CLO-2 to individual lessons,
-    // remaining course-level outcomes are still taught when active module lessons exist across the programme.
+    // Course-level outcomes synthesize across the course's authored, explicitly/module-mapped lessons
     if (out.scope === 'course' && teachingLessons.length === 0) {
       teachingLessons = lessonNodes.filter(
-        n =>
-          (lessonMappedOutcomes.get(n.id)?.length || 0) > 0 ||
-          n.explicitOutcomeIds === undefined
+        n => !n.needsAuthoring && (lessonMappedOutcomes.get(n.id)?.length || 0) > 0
       );
     }
 
@@ -293,7 +514,7 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
         id: `flag-untaught-${out.id}`,
         severity: 'critical',
         category: 'untaught_outcome',
-        message: `${out.code} ("${out.statement.slice(0, 60)}...") has no mapped lesson or learning activity teaching it.`,
+        message: `${out.code} ("${out.statement.slice(0, 60)}...") has no authored lesson or learning activity teaching it.`,
         targetId: out.id,
       });
     }
@@ -331,7 +552,7 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
     });
   }
 
-  // Compute global alignment score with penalties for unmapped assessments & orphan lessons
+  // Compute global alignment score with penalties for unmapped assessments, orphan lessons, boilerplate, and import stubs
   const baseOutcomeScore =
     allOutcomes.length > 0 ? outcomeScoreTotal / allOutcomes.length : 0;
   const orphanPenalty = Math.min(15, unmappedLessonIds.length * 4);
@@ -339,11 +560,28 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
     f => f.category === 'uncovered_assessment'
   ).length;
   const assessmentPenalty = Math.min(15, unmappedAssessmentCount * 5);
+  const boilerplatePenalty = Math.min(10, boilerplateCount * 5);
+  const importStubCount = flags.filter(
+    f => f.category === 'unverified_import_mapping'
+  ).length;
+  const importPenalty = Math.min(20, importStubCount * 10);
 
   const scorePercent =
     allOutcomes.length === 0
       ? 0
-      : Math.max(0, Math.min(100, Math.round(baseOutcomeScore - orphanPenalty - assessmentPenalty)));
+      : Math.max(
+          0,
+          Math.min(
+            100,
+            Math.round(
+              baseOutcomeScore -
+                orphanPenalty -
+                assessmentPenalty -
+                boilerplatePenalty -
+                importPenalty
+            )
+          )
+        );
 
   const criticalCount = flags.filter(f => f.severity === 'critical').length;
   const warningCount = flags.filter(f => f.severity === 'warning').length;

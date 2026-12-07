@@ -4,9 +4,22 @@ import { hasIndependentBackupConfigured } from './backupProvider.js';
 
 export const PRIMARY_GROQ_MODEL = 'openai/gpt-oss-120b';
 export const SECONDARY_GROQ_MODEL = 'openai/gpt-oss-20b';
+export const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
 
 export const DEPRECATED_GROQ_MODELS = new Set<string>([
   'llama-3.1-8b-instant',
+]);
+
+export const DEPRECATED_GEMINI_MODELS = new Set<string>([
+  'gemini-1.5-pro',
+  'gemini-1.5-flash',
+  'gemini-1.5-flash-8b',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-exp',
+  'gemini-2.0-flash-lite',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
 ]);
 
 export class InvalidModelConfigError extends Error {
@@ -34,6 +47,18 @@ export const STATIC_MODEL_REGISTRY: AIModelMeta[] = [
     enabledForCopilot: true,
     isDefault: true,
     recommendedBadge: 'Primary (Groq Default)',
+  },
+  {
+    id: GEMINI_DEFAULT_MODEL,
+    provider: 'gemini',
+    displayName: 'Gemini 4 Hydrogen (Google AI)',
+    description:
+      'High-capacity long-form instructional authoring and full-course QA model with 1M context and generous output token budgets.',
+    contextWindow: 1048576,
+    enabledForCourseGeneration: true,
+    enabledForCopilot: true,
+    isDefault: false,
+    recommendedBadge: 'Long-Form Recommended',
   },
   {
     id: SECONDARY_GROQ_MODEL,
@@ -78,12 +103,29 @@ export const STATIC_MODEL_REGISTRY: AIModelMeta[] = [
   },
 ];
 
-const VALID_GROQ_MODEL_IDS = new Set(STATIC_MODEL_REGISTRY.map(m => m.id));
+const VALID_GROQ_MODEL_IDS = new Set(
+  STATIC_MODEL_REGISTRY.filter(m => m.provider === 'groq').map(m => m.id)
+);
 
 export function isDeprecatedModelId(modelId?: string | null): boolean {
   const normalized = String(modelId || '').trim();
   if (!normalized) return false;
-  return DEPRECATED_GROQ_MODELS.has(normalized);
+  return (
+    DEPRECATED_GROQ_MODELS.has(normalized) ||
+    DEPRECATED_GEMINI_MODELS.has(normalized) ||
+    /^gemini-(?:1\.5|2\.0|2\.5)-/i.test(normalized)
+  );
+}
+
+export function resolveGeminiModel(): string {
+  const envCandidate = normalizeEnvModelValue(
+    process.env.GEMINI_MODEL || process.env.GEMINI_BACKUP_MODEL
+  );
+  if (!envCandidate) return GEMINI_DEFAULT_MODEL;
+  if (isDeprecatedModelId(envCandidate)) {
+    return GEMINI_DEFAULT_MODEL;
+  }
+  return envCandidate;
 }
 
 export function isValidRegisteredModel(provider: AIProvider, modelId?: string | null): boolean {
@@ -167,7 +209,12 @@ export function resolveSecondaryGroqModel(): string {
 }
 
 export function validateModelSelection(provider: AIProvider, requestedModel?: string): string {
-  const primary = provider === 'groq' ? resolvePrimaryGroqModel() : String(requestedModel || '').trim();
+  const primary =
+    provider === 'groq'
+      ? resolvePrimaryGroqModel()
+      : provider === 'gemini'
+      ? resolveGeminiModel()
+      : String(requestedModel || '').trim();
   if (provider === 'groq') {
     // Also validate backup env var so misconfigured env surfaces cleanly rather than silently failing later
     resolveSecondaryGroqModel();
@@ -178,7 +225,9 @@ export function validateModelSelection(provider: AIProvider, requestedModel?: st
   }
   if (isDeprecatedModelId(candidate)) {
     throw new InvalidModelConfigError(
-      `Model "${candidate}" is deprecated and no longer supported on standard Groq developer-tier access. Select "${PRIMARY_GROQ_MODEL}" (primary) or "${SECONDARY_GROQ_MODEL}" (secondary).`,
+      provider === 'gemini'
+        ? `Gemini model "${candidate}" is deprecated. Select "${GEMINI_DEFAULT_MODEL}".`
+        : `Model "${candidate}" is deprecated and no longer supported on standard Groq developer-tier access. Select "${PRIMARY_GROQ_MODEL}" (primary) or "${SECONDARY_GROQ_MODEL}" (secondary).`,
       candidate
     );
   }
@@ -200,18 +249,27 @@ export function getGroqBackupModels(excludeModel?: string): string[] {
   return ordered;
 }
 
-export function getRegisteredModels(_provider?: AIProvider): AIModelMeta[] {
+export function getRegisteredModels(provider?: AIProvider): AIModelMeta[] {
+  if (provider) {
+    return STATIC_MODEL_REGISTRY.filter(m => m.provider === provider);
+  }
   return STATIC_MODEL_REGISTRY;
 }
 
-export function getDefaultModelForProvider(_provider: AIProvider): string {
+export function getDefaultModelForProvider(provider: AIProvider): string {
+  if (provider === 'gemini') {
+    return resolveGeminiModel();
+  }
   return resolvePrimaryGroqModel();
 }
 
 export function getBackupModelForProvider(
-  _provider: AIProvider,
+  provider: AIProvider,
   excludeModel?: string
 ): string {
+  if (provider === 'gemini') {
+    return resolveGeminiModel();
+  }
   const backups = getGroqBackupModels(excludeModel);
   if (backups.length > 0) return backups[0];
   return SECONDARY_GROQ_MODEL;

@@ -165,6 +165,7 @@ export interface CourseBrief {
   subjectTopicsInput: string;
   aiIntegrationMode: 'none' | 'optional' | 'core';
   aiIntegrationRequirements: string;
+  compliancePackId?: string;
   saCompliance: SAComplianceProfile;
   templateFieldValues: Record<string, string>;
   fieldStatuses: Record<string, FieldStatus>;
@@ -189,6 +190,9 @@ export interface CurriculumLessonPlan {
   purpose: string;
   keyTerms: string[];
   outcomeIds?: string[];
+  sourceSpecContext?: string;
+  needsAuthoring?: boolean;
+  needsAuthoringReason?: string;
 }
 
 export interface CurriculumModulePlan {
@@ -324,7 +328,9 @@ export interface AlignmentFlag {
     | 'missing_evidence'
     | 'ambiguous_item'
     | 'weak_distractors'
-    | 'insufficient_competence_evidence';
+    | 'insufficient_competence_evidence'
+    | 'boilerplate_mapping'
+    | 'unverified_import_mapping';
   message: string;
   targetId: string;
 }
@@ -384,31 +390,56 @@ export interface GeneratedLessonContent {
   title: string;
   durationMinutes: number;
   explanation: string;
-  keyTerminology: Array<{ term: string; definition: string }>;
+  keyTerminology: Array<{ term: string; definition: string; needsAuthoring?: boolean }>;
   workedExamples: string[];
   practicalApplication: string;
   guidedActivity: string;
   sourceClaims: ContentClaimReference[];
   editStatus: 'ai_draft' | 'human_edited' | 'approved';
+  sourceSpecContext?: string;
+  needsAuthoring?: boolean;
+  needsAuthoringReason?: string;
 }
 
 export interface GeneratedScenarioContent {
   id: string;
   title: string;
   contextType: 'Workplace' | 'Branching / Decision' | 'AI Application';
+  role?: string;
+  objective?: string;
+  constraints?: string;
   situation: string;
   challenge: string;
   decisionPrompt: string;
+  decisionOptions?: string[];
+  recommendedAction?: string;
+  commonMistakes?: string[];
   modelDebrief: string;
   keyTakeaway: string;
+  needsAuthoring?: boolean;
+  needsAuthoringReason?: string;
 }
 
 export interface GeneratedCaseStudyContent {
   id: string;
   title: string;
   background: string;
+  stakeholders?: string[];
+  dataPoints?: string[];
   analysisQuestions: string[];
   facilitatorNotes: string;
+  needsAuthoring?: boolean;
+  needsAuthoringReason?: string;
+}
+
+export interface TemplateImportExpansionStub {
+  targetType: 'lesson' | 'scenario' | 'case_study' | 'key_term';
+  moduleId: string;
+  moduleOrder: number;
+  targetId: string;
+  title: string;
+  reason: string;
+  templateFieldContext: string;
 }
 
 export interface ModuleKnowledgeCheckItem {
@@ -561,6 +592,7 @@ export interface DurationValidationSummary {
   assessmentMinutes: number;
   totalReconciledMinutes: number;
   varianceMinutes: number | null;
+  variancePercent?: number | null;
   status: 'aligned' | 'warning' | 'fail' | 'unspecified';
   summary: string;
 }
@@ -622,6 +654,7 @@ export interface QAIssueItem {
   stage: WorkflowStage;
   affectedSection: string;
   moduleNumber?: number;
+  lessonId?: string;
   field?: string;
   exampleExcerpt?: string;
   recommendedFix: string;

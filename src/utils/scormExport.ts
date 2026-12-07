@@ -254,6 +254,13 @@ ${resourceItems}
 </manifest>
 `;
 
+  const hasUnverifiedSources =
+    (project.sources || []).length === 0 ||
+    (project.sources || []).some(s => s.verificationStatus !== 'VERIFIED');
+  const unverifiedBannerHtml = hasUnverifiedSources
+    ? `<div style="border:2px solid #d97706;background:#fef3c7;color:#92400e;padding:10px 14px;border-radius:6px;font-weight:700;font-size:13px;margin:0 0 18px;">UNVERIFIED SOURCES — SME VALIDATION REQUIRED: One or more registered sources have not been marked VERIFIED (or the Source Register is empty). Confirm claims with an SME before learner release.</div>`
+    : '';
+
   const wrapHtml = (pageTitle: string, body: string) => `<!doctype html>
 <html lang="en">
 <head>
@@ -286,6 +293,7 @@ ${resourceItems}
       </div>
     </div>
   </header>
+  ${unverifiedBannerHtml}
   ${body}
   <div style="margin-top:28px;padding-top:16px;border-top:1px solid #cbd5e1;">
     <button class="btn" onclick="window.eStudyScorm && window.eStudyScorm.complete(100); alert('Module marked completed in LMS.');">Mark SCO Completed</button>

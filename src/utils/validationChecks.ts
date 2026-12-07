@@ -12,6 +12,12 @@ import {
   detectUnsupportedComplianceClaims,
   getUnresolvedComplianceRequirements,
 } from './complianceGovernance.js';
+import {
+  ESTABLISHED_FRAMEWORK_ALLOWLIST,
+  isTechnicalMLDomain,
+  POPIA_SECTION_LOOKUP,
+  resolveCompliancePackForBrief,
+} from '../data/compliancePacks.js';
 
 function splitSentences(text: string): string[] {
   return text
@@ -92,6 +98,7 @@ export function computeDurationValidation(project: CourseProject): DurationValid
       assessmentMinutes,
       totalReconciledMinutes,
       varianceMinutes: null,
+      variancePercent: null,
       status: 'unspecified',
       summary: `Declared course duration ("${declaredDurationText || 'Unspecified'}") could not be parsed numerically. Lesson times total ${baseLessonMinutes} min${assessmentMinutes > 0 ? ` + ${assessmentMinutes} min assessments = ${totalReconciledMinutes} min` : ''}.`,
     };
@@ -100,11 +107,13 @@ export function computeDurationValidation(project: CourseProject): DurationValid
   const varianceMinutes = totalReconciledMinutes - declaredMinutes;
   const absVariance = Math.abs(varianceMinutes);
   const pctVariance = declaredMinutes > 0 ? absVariance / declaredMinutes : 0;
+  const variancePercent =
+    declaredMinutes > 0 ? Math.round((varianceMinutes / declaredMinutes) * 1000) / 10 : null;
 
   let status: DurationValidationSummary['status'] = 'aligned';
   if (pctVariance > 0.25 || absVariance > 90) {
     status = 'fail';
-  } else if (pctVariance > 0.1 || absVariance > 30) {
+  } else if (pctVariance > 0.15) {
     status = 'warning';
   }
 
@@ -119,11 +128,12 @@ export function computeDurationValidation(project: CourseProject): DurationValid
     assessmentMinutes,
     totalReconciledMinutes,
     varianceMinutes,
+    variancePercent,
     status,
     summary:
       status === 'aligned'
-        ? `Declared ${declaredHrs}h (${declaredMinutes} min) matches scheduled delivery (${baseLessonMinutes} min lessons${assessmentMinutes > 0 ? ` + ${assessmentMinutes} min assessments` : ''} = ${totalReconciledMinutes} min / ${actualHrs}h).`
-        : `Declared duration is ${declaredHrs}h (${declaredMinutes} min), while scheduled lessons (${baseLessonMinutes} min)${assessmentMinutes > 0 ? ` plus assessments (${assessmentMinutes} min)` : ''} total ${totalReconciledMinutes} min (${actualHrs}h) — variance of ${varianceMinutes > 0 ? '+' : ''}${varianceMinutes} min.`,
+        ? `Declared ${declaredHrs}h (${declaredMinutes} min) matches scheduled delivery within ±15% tolerance (${baseLessonMinutes} min lessons${assessmentMinutes > 0 ? ` + ${assessmentMinutes} min assessments` : ''} = ${totalReconciledMinutes} min / ${actualHrs}h).`
+        : `Declared duration is ${declaredHrs}h (${declaredMinutes} min), while scheduled lessons (${baseLessonMinutes} min)${assessmentMinutes > 0 ? ` plus assessments (${assessmentMinutes} min)` : ''} total ${totalReconciledMinutes} min (${actualHrs}h) — variance of ${varianceMinutes > 0 ? '+' : ''}${varianceMinutes} min (${variancePercent !== null ? `${variancePercent > 0 ? '+' : ''}${variancePercent}%` : 'n/a'}).`,
   };
 }
 
@@ -391,6 +401,7 @@ export function runDomainQualityChecks(project: CourseProject): {
   interface TextSegment {
     stage: 1 | 4 | 5;
     moduleNumber?: number;
+    lessonId?: string;
     sectionLabel: string;
     isMandatoryExerciseOrAssessment: boolean;
     text: string;
@@ -429,6 +440,7 @@ export function runDomainQualityChecks(project: CourseProject): {
         segments.push({
           stage: 5,
           moduleNumber: mod.moduleNumber,
+          lessonId: lesson.id,
           sectionLabel: `Module ${mod.moduleNumber} · Lesson "${lesson.title}"`,
           isMandatoryExerciseOrAssessment: false,
           text: lessonBody,
@@ -438,6 +450,7 @@ export function runDomainQualityChecks(project: CourseProject): {
         segments.push({
           stage: 5,
           moduleNumber: mod.moduleNumber,
+          lessonId: lesson.id,
           sectionLabel: `Module ${mod.moduleNumber} · Lesson "${lesson.title}" Activity`,
           isMandatoryExerciseOrAssessment: true,
           text: `${lesson.guidedActivity || ''}\n${lesson.practicalApplication || ''}`,
@@ -580,6 +593,66 @@ export function runDomainQualityChecks(project: CourseProject): {
       }
     }
 
+    // Check isolated POPIA section/subsection attributions against POPIA_SECTION_LOOKUP
+    const clauses = seg.text.split(/[.;\n]+/).map(c => c.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      const subMatches = Array.from(
+        clause.matchAll(/\b(?:s\.?|sec\.?|sections?)\s*(11\s*\(\s*1\s*\)\s*\(\s*[a-f]\s*\))/gi)
+      );
+      const uniqueSubKeys = new Set(
+        subMatches.map(m => m[1].replace(/\s+/g, '').toLowerCase())
+      );
+      const isRangeEnumeration =
+        /\b11\s*\(\s*1\s*\)\s*\(\s*a\s*\)\s*[-–—]\s*\(\s*f\s*\)/i.test(clause) ||
+        uniqueSubKeys.size > 1;
+
+      if (!isRangeEnumeration && uniqueSubKeys.size === 1) {
+        const subKey = Array.from(uniqueSubKeys)[0];
+        const spec = POPIA_SECTION_LOOKUP.find(s => s.sectionKey.toLowerCase() === subKey);
+        if (spec?.forbiddenPairings?.some(rx => rx.test(clause))) {
+          pushUnique(`popia-sub-${subKey}-${seg.sectionLabel}`, {
+            id: `crit-popia-subsection-${issues.length + 1}`,
+            severity: 'blocking',
+            prioritySeverity: 'critical',
+            verificationOrigin: 'automated',
+            rule: `POPIA Subsection Mismatch (Section ${spec.sectionKey})`,
+            description: `${seg.sectionLabel} pairs POPIA Section ${spec.sectionKey} (${spec.canonicalTitle}) with an incompatible legal ground. ${spec.correctionHint}`,
+            stage: seg.stage,
+            moduleNumber: seg.moduleNumber,
+            affectedSection: seg.sectionLabel,
+            exampleExcerpt: clause.slice(0, 140),
+            recommendedFix: spec.correctionHint,
+          });
+        }
+      }
+
+      if (/\bPOPIA\b/i.test(clause)) {
+        const secHits = Array.from(
+          clause.matchAll(/\b(?:s\.?|sec\.?|sections?)\s*(8|9|10|13|14|15|16|19|22|69|71)\b/gi)
+        ).map(m => m[1]);
+        const uniqueSecs = new Set(secHits);
+        if (uniqueSecs.size === 1) {
+          const secKey = Array.from(uniqueSecs)[0];
+          const spec = POPIA_SECTION_LOOKUP.find(s => s.sectionKey === secKey);
+          if (spec?.forbiddenPairings?.some(rx => rx.test(clause))) {
+            pushUnique(`popia-sub-sec${secKey}-${seg.sectionLabel}`, {
+              id: `crit-popia-subsection-${issues.length + 1}`,
+              severity: 'blocking',
+              prioritySeverity: 'critical',
+              verificationOrigin: 'automated',
+              rule: `POPIA Section Mismatch (Section ${spec.sectionKey})`,
+              description: `${seg.sectionLabel} pairs POPIA Section ${spec.sectionKey} (${spec.canonicalTitle}) with an incompatible statutory topic. ${spec.correctionHint}`,
+              stage: seg.stage,
+              moduleNumber: seg.moduleNumber,
+              affectedSection: seg.sectionLabel,
+              exampleExcerpt: clause.slice(0, 140),
+              recommendedFix: spec.correctionHint,
+            });
+          }
+        }
+      }
+    }
+
     // Check "consent is the only lawful basis" fallacy
     const consentFallacy = seg.text.match(
       /\b(?:consent is the only|sole lawful (?:basis|ground|justification)[^.\n]{0,40}consent|cannot process personal information without consent|always requires? (?:explicit )?consent)\b/i
@@ -626,7 +699,7 @@ export function runDomainQualityChecks(project: CourseProject): {
       /\b\d+(?:\.\d+)?%\s*(?:reduction|decrease|fewer|savings?|gains?|improvement|increase|drop|boost)\b/gi,
     ];
     const hasHypotheticalMarker =
-      /\b(?:hypothetical|illustrative|fictional|simulated|for illustration|teaching scenario|example scenario)\b/i.test(
+      /\b(?:hypothetical|illustrative|fictional|simulated|for illustration|teaching scenario|example scenario|invented for illustration|not real data)\b/i.test(
         seg.text
       );
     const hasInlineCitation = /\[Source\s*\d+\]|\[Verified|\(\s*[A-Z][a-zA-Z]+,?\s*20\d{2}\s*\)/i.test(
@@ -657,116 +730,438 @@ export function runDomainQualityChecks(project: CourseProject): {
       }
     }
 
-    // 3. ML / AI TECHNICAL ACCURACY PITFALLS
-    const confMatch = seg.text.match(
-      /\b(?:model )?confidence(?:\s+score|\s+level)?\s+(?:is|means|equals|represents|tells you)\s+(?:the\s+)?(?:actual\s+)?probability\b|\b(\d{2})%\s+confidence\s+(?:means|equals)\s+(?:a\s+)?\1%\s+(?:chance|probability)\s+(?:it is|of being)\s+correct\b/i
-    );
-    if (confMatch && !/\bcalibrat/i.test(seg.text)) {
-      pushUnique(`tech-confidence-${seg.sectionLabel}`, {
-        id: `crit-tech-confidence-${issues.length + 1}`,
-        severity: 'blocking',
-        prioritySeverity: 'critical',
-        verificationOrigin: 'automated',
-        rule: 'Technical Accuracy: Model Confidence vs Calibration',
-        description: `${seg.sectionLabel} equates raw model confidence scores with calibrated probability without explaining model calibration.`,
-        stage: seg.stage,
-        moduleNumber: seg.moduleNumber,
-        affectedSection: seg.sectionLabel,
-        exampleExcerpt: excerptAround(seg.text, confMatch.index || 0),
-        recommendedFix:
-          'Clarify that raw model confidence scores are NOT automatically calibrated true probabilities unless empirical calibration (e.g. Platt scaling, isotonic regression, calibration curves) is validated.',
-      });
+    // 3. DOMAIN-CONDITIONAL TECHNICAL ACCURACY (ML MODELS vs GENAI PRACTITIONER)
+    const isMlDomain = isTechnicalMLDomain(project.brief);
+    if (isMlDomain) {
+      const confMatch = seg.text.match(
+        /\b(?:model )?confidence(?:\s+score|\s+level)?\s+(?:is|means|equals|represents|tells you)\s+(?:the\s+)?(?:actual\s+)?probability\b|\b(\d{2})%\s+confidence\s+(?:means|equals)\s+(?:a\s+)?\1%\s+(?:chance|probability)\s+(?:it is|of being)\s+correct\b/i
+      );
+      if (confMatch && !/\bcalibrat/i.test(seg.text)) {
+        pushUnique(`tech-confidence-${seg.sectionLabel}`, {
+          id: `crit-tech-confidence-${issues.length + 1}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Technical Accuracy: Model Confidence vs Calibration',
+          description: `${seg.sectionLabel} equates raw model confidence scores with calibrated probability without explaining model calibration.`,
+          stage: seg.stage,
+          moduleNumber: seg.moduleNumber,
+          affectedSection: seg.sectionLabel,
+          exampleExcerpt: excerptAround(seg.text, confMatch.index || 0),
+          recommendedFix:
+            'Clarify that raw model confidence scores are NOT automatically calibrated true probabilities unless empirical calibration (e.g. Platt scaling, isotonic regression, calibration curves) is validated.',
+        });
+      }
+
+      const aucMatch = seg.text.match(
+        /\b(?:ROC[-\s]?)?AUC\s*(?:>|above|exceeding|over|of)\s*0\.?8\b[^.\n]{0,80}\b(?:good|strong|reliable|acceptable|production[- ]ready|sufficient)\b/i
+      );
+      if (
+        aucMatch &&
+        !/\b(?:class imbalance|prevalence|threshold|error cost|false positive|false negative|context[- ]dependent)\b/i.test(
+          seg.text
+        )
+      ) {
+        pushUnique(`tech-auc-${seg.sectionLabel}`, {
+          id: `warn-tech-auc-${issues.length + 1}`,
+          severity: 'warning',
+          prioritySeverity: 'high',
+          verificationOrigin: 'automated',
+          rule: 'Technical Accuracy: Context-Free AUC Threshold',
+          description: `${seg.sectionLabel} treats AUC > 0.8 as a universal indicator of model readiness without discussing base-rate prevalence, decision thresholds, or asymmetric false-positive/false-negative costs.`,
+          stage: seg.stage,
+          moduleNumber: seg.moduleNumber,
+          affectedSection: seg.sectionLabel,
+          exampleExcerpt: excerptAround(seg.text, aucMatch.index || 0),
+          recommendedFix:
+            'Clarify that AUC alone cannot prove deployment suitability; threshold selection, class prevalence, and cost-weighted precision/recall matter.',
+        });
+      }
+
+      const ciMatch = seg.text.match(
+        /\bconfidence intervals?\b[^.\n]{0,90}\b(?:individual prediction|future observation|model uncertainty|single outcome)\b/i
+      );
+      if (ciMatch && !/\bprediction interval\b/i.test(seg.text)) {
+        pushUnique(`tech-ci-${seg.sectionLabel}`, {
+          id: `warn-tech-ci-${issues.length + 1}`,
+          severity: 'warning',
+          prioritySeverity: 'high',
+          verificationOrigin: 'automated',
+          rule: 'Technical Accuracy: Confidence Intervals vs Prediction Intervals',
+          description: `${seg.sectionLabel} conflates statistical confidence intervals (uncertainty about a population parameter) with prediction intervals or broader model uncertainty.`,
+          stage: seg.stage,
+          moduleNumber: seg.moduleNumber,
+          affectedSection: seg.sectionLabel,
+          exampleExcerpt: excerptAround(seg.text, ciMatch.index || 0),
+          recommendedFix:
+            'Distinguish parameter confidence intervals from prediction intervals and epistemic/aleatoric model uncertainty.',
+        });
+      }
+
+      const shapMatch = seg.text.match(
+        /\bSHAP\b[^.\n]{0,80}\b(?:proves?\s+(?:causation|why)|causal(?:ly)?\s+(?:drives?|causes?|explains?)|establishes?\s+cause)\b/i
+      );
+      if (shapMatch) {
+        pushUnique(`tech-shap-${seg.sectionLabel}`, {
+          id: `crit-tech-shap-${issues.length + 1}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Technical Accuracy: SHAP Attribution vs Causation',
+          description: `${seg.sectionLabel} describes SHAP values as establishing causation rather than associative feature contribution to a model's output.`,
+          stage: seg.stage,
+          moduleNumber: seg.moduleNumber,
+          affectedSection: seg.sectionLabel,
+          exampleExcerpt: excerptAround(seg.text, shapMatch.index || 0),
+          recommendedFix:
+            'Clarify that SHAP measures local feature contribution to model predictions (correlational attribution), not real-world causal effect.',
+        });
+      }
+    } else {
+      const mlJargonHit = seg.text.match(
+        /\b(?:SHAP\s+values?|Platt scaling|isotonic regression|ROC[-\s]?AUC|prediction intervals?)\b/i
+      );
+      if (mlJargonHit) {
+        pushUnique(`tech-jargon-${seg.sectionLabel}`, {
+          id: `warn-tech-inappropriate-ml-jargon-${issues.length + 1}`,
+          severity: 'warning',
+          prioritySeverity: 'high',
+          verificationOrigin: 'automated',
+          rule: 'Audience-Inappropriate ML Jargon in Non-ML Course',
+          description: `${seg.sectionLabel} introduces technical ML model-building metrics ("${mlJargonHit[0]}") in a non-ML applied practitioner course.`,
+          stage: seg.stage,
+          moduleNumber: seg.moduleNumber,
+          affectedSection: seg.sectionLabel,
+          exampleExcerpt: excerptAround(seg.text, mlJargonHit.index || 0),
+          recommendedFix:
+            'Remove SHAP/ROC-AUC/calibration thresholds and replace with applied Generative AI practitioner controls (source checking, hallucination review, prompt-injection & data-leakage prevention, human sign-off).',
+        });
+      }
+
+      if ((project.brief?.aiIntegrationMode || 'none') !== 'none') {
+        const genaiOverclaim = seg.text.match(
+          /\b(?:LLMs?|ChatGPT|generative AI)\b[^.\n]{0,70}\b(?:give calibrated confidence|never hallucinate|cannot hallucinate|zero hallucination|guaranteed accurate|no human verification needed)\b|\bcalibrated confidence scores?\s+(?:from|of)\s+(?:an?\s+)?LLM\b/i
+        );
+        if (genaiOverclaim) {
+          pushUnique(`genai-overclaim-${seg.sectionLabel}`, {
+            id: `crit-genai-overclaim-${issues.length + 1}`,
+            severity: 'blocking',
+            prioritySeverity: 'critical',
+            verificationOrigin: 'automated',
+            rule: 'Generative AI Practitioner Accuracy Overclaim',
+            description: `${seg.sectionLabel} makes an unsafe claim about Generative AI reliability ("${genaiOverclaim[0]}"). LLMs do not output calibrated confidence scores and require human verification for hallucinations and fabricated citations.`,
+            stage: seg.stage,
+            moduleNumber: seg.moduleNumber,
+            affectedSection: seg.sectionLabel,
+            exampleExcerpt: excerptAround(seg.text, genaiOverclaim.index || 0),
+            recommendedFix:
+              'State explicitly that LLMs lack calibrated probabilities, can fabricate citations/facts, and require human verification and sign-off before publication.',
+          });
+        }
+      }
     }
 
-    const aucMatch = seg.text.match(
-      /\b(?:ROC[-\s]?)?AUC\s*(?:>|above|exceeding|over|of)\s*0\.?8\b[^.\n]{0,80}\b(?:good|strong|reliable|acceptable|production[- ]ready|sufficient)\b/i
-    );
-    if (
-      aucMatch &&
-      !/\b(?:class imbalance|prevalence|threshold|error cost|false positive|false negative|context[- ]dependent)\b/i.test(
-        seg.text
-      )
-    ) {
-      pushUnique(`tech-auc-${seg.sectionLabel}`, {
-        id: `warn-tech-auc-${issues.length + 1}`,
-        severity: 'warning',
-        prioritySeverity: 'high',
-        verificationOrigin: 'automated',
-        rule: 'Technical Accuracy: Context-Free AUC Threshold',
-        description: `${seg.sectionLabel} treats AUC > 0.8 as a universal indicator of model readiness without discussing base-rate prevalence, decision thresholds, or asymmetric false-positive/false-negative costs.`,
-        stage: seg.stage,
-        moduleNumber: seg.moduleNumber,
-        affectedSection: seg.sectionLabel,
-        exampleExcerpt: excerptAround(seg.text, aucMatch.index || 0),
-        recommendedFix:
-          'Clarify that AUC alone cannot prove deployment suitability; threshold selection, class prevalence, and cost-weighted precision/recall matter.',
+    // 3B. UNSUPPORTED "RECOGNISED FRAMEWORK" CLAIM CHECK
+    if (seg.stage === 5 || seg.stage === 4) {
+      const briefAndSourcesCorpus = [
+        project.brief?.purpose || '',
+        project.brief?.learningRequirements || '',
+        project.brief?.subjectTopicsInput || '',
+        ...Object.values(project.brief?.templateFieldValues || {}),
+        ...sources.map(s => `${s.title} ${s.summary || ''} ${s.extractedText || ''}`),
+      ]
+        .join('\n')
+        .toLowerCase();
+
+      const claimPatterns = [
+        /\b([A-Z][A-Za-z0-9&-]{1,24}(?:\s+[A-Z0-9][A-Za-z0-9&-]{1,24}){0,4}\s+(?:Model|Framework|Matrix|Loop|Index|Method|Methodology|Cycle|Standard))\b[^.\n]{0,75}\b(?:recogni[sz]ed|industry[- ]standard|widely adopted|established standard|standard model)\b/g,
+        /\b(?:recogni[sz]ed|industry[- ]standard|widely adopted|established standard|standard model)\b[^.\n]{0,55}\b(?:called|named|:)?\s*([A-Z][A-Za-z0-9&-]{1,24}(?:\s+[A-Z0-9][A-Za-z0-9&-]{1,24}){0,4}\s+(?:Model|Framework|Matrix|Loop|Index|Method|Methodology|Cycle|Standard))\b/g,
+      ];
+
+      for (const pat of claimPatterns) {
+        pat.lastIndex = 0;
+        const m = pat.exec(seg.text);
+        if (!m) continue;
+        const modelName = String(m[1] || '').trim();
+        if (!modelName) continue;
+        const span = excerptAround(seg.text, m.index, 140);
+        const isCourseWorkingModel = /\bcourse working model\b|\bnot an industry standard\b/i.test(
+          span
+        );
+        const isInAllowList = ESTABLISHED_FRAMEWORK_ALLOWLIST.some(rx => rx.test(modelName));
+        const isInBriefOrSources = briefAndSourcesCorpus.includes(modelName.toLowerCase());
+        if (!isCourseWorkingModel && !isInAllowList && !isInBriefOrSources) {
+          pushUnique(`unsupported-framework-${modelName.toLowerCase()}-${seg.sectionLabel}`, {
+            id: `warn-unsupported-framework-claim-${issues.length + 1}`,
+            severity: 'warning',
+            prioritySeverity: 'high',
+            verificationOrigin: 'unverified',
+            rule: 'Unsupported "Recognised Framework" Claim',
+            description: `${seg.sectionLabel} calls "${modelName}" a recognised or standard framework, but it is neither in the brief/Source Register nor in the verified standards allow-list.`,
+            stage: seg.stage,
+            moduleNumber: seg.moduleNumber,
+            affectedSection: seg.sectionLabel,
+            exampleExcerpt: span,
+            recommendedFix:
+              'Replace with an established framework backed by your brief/sources (e.g. NIST AI RMF, UNESCO AI Ethics, OECD AI Principles, ARB Code, POPIA) OR label it explicitly as a "Course Working Model (not an industry standard)".',
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  // 2B. STRENGTHENED INVENTED-STATISTICS GATE IN WORKED EXAMPLES, CASE STUDIES & MODEL ANSWERS
+  const strictStatTargets: Array<{
+    key: string;
+    stage: 4 | 5;
+    moduleNumber?: number;
+    label: string;
+    text: string;
+  }> = [];
+
+  for (const mod of modules) {
+    for (const lesson of mod.lessons || []) {
+      (lesson.workedExamples || []).forEach((ex, exIdx) => {
+        if (String(ex || '').trim()) {
+          strictStatTargets.push({
+            key: `stat-we-${mod.moduleNumber}-${lesson.id}-${exIdx}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            label: `Module ${mod.moduleNumber} · Lesson "${lesson.title}" Worked Example ${exIdx + 1}`,
+            text: String(ex),
+          });
+        }
       });
     }
-
-    const ciMatch = seg.text.match(
-      /\bconfidence intervals?\b[^.\n]{0,90}\b(?:individual prediction|future observation|model uncertainty|single outcome)\b/i
-    );
-    if (ciMatch && !/\bprediction interval\b/i.test(seg.text)) {
-      pushUnique(`tech-ci-${seg.sectionLabel}`, {
-        id: `warn-tech-ci-${issues.length + 1}`,
-        severity: 'warning',
-        prioritySeverity: 'high',
-        verificationOrigin: 'automated',
-        rule: 'Technical Accuracy: Confidence Intervals vs Prediction Intervals',
-        description: `${seg.sectionLabel} conflates statistical confidence intervals (uncertainty about a population parameter) with prediction intervals or broader model uncertainty.`,
-        stage: seg.stage,
-        moduleNumber: seg.moduleNumber,
-        affectedSection: seg.sectionLabel,
-        exampleExcerpt: excerptAround(seg.text, ciMatch.index || 0),
-        recommendedFix:
-          'Distinguish parameter confidence intervals from prediction intervals and epistemic/aleatoric model uncertainty.',
-      });
+    for (const cs of mod.workplaceCaseStudies || []) {
+      const csText = [cs.title, cs.background, cs.facilitatorNotes].filter(Boolean).join('\n');
+      if (csText.trim()) {
+        strictStatTargets.push({
+          key: `stat-cs-${mod.moduleNumber}-${cs.id}`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          label: `Module ${mod.moduleNumber} · Case Study "${cs.title}"`,
+          text: csText,
+        });
+      }
     }
-
-    const shapMatch = seg.text.match(
-      /\bSHAP\b[^.\n]{0,80}\b(?:proves?\s+(?:causation|why)|causal(?:ly)?\s+(?:drives?|causes?|explains?)|establishes?\s+cause)\b/i
-    );
-    if (shapMatch) {
-      pushUnique(`tech-shap-${seg.sectionLabel}`, {
-        id: `crit-tech-shap-${issues.length + 1}`,
-        severity: 'blocking',
-        prioritySeverity: 'critical',
-        verificationOrigin: 'automated',
-        rule: 'Technical Accuracy: SHAP Attribution vs Causation',
-        description: `${seg.sectionLabel} describes SHAP values as establishing causation rather than associative feature contribution to a model's output.`,
-        stage: seg.stage,
-        moduleNumber: seg.moduleNumber,
-        affectedSection: seg.sectionLabel,
-        exampleExcerpt: excerptAround(seg.text, shapMatch.index || 0),
-        recommendedFix:
-          'Clarify that SHAP measures local feature contribution to model predictions (correlational attribution), not real-world causal effect.',
+  }
+  for (const item of assessments) {
+    if (item.modelAnswer?.trim()) {
+      strictStatTargets.push({
+        key: `stat-ma-${item.id}`,
+        stage: 4,
+        label: `Stage 4 · Assessment "${item.title}" Model Answer`,
+        text: item.modelAnswer,
       });
     }
   }
 
-  // 4. LEGAL / EDUCATIONAL DISCLAIMER CHECK WHEN LEGISLATION MENTIONED
-  const citesLegislation =
-    /\b(POPIA|PEPUDA|Act\s+\d+\s+of\s+\d{4}|Cybercrimes Act|FAIS|FICA|FSCA|Protection of Personal Information)\b/i.test(
-      allText
-    );
-  const hasLegalDisclaimer =
-    /\b(?:educational (?:purposes|guidance) only|does not constitute (?:formal )?legal advice|not (?:a substitute for )?(?:professional|qualified) legal advice)\b/i.test(
-      allText
-    );
-  if (citesLegislation && !hasLegalDisclaimer && modules.length > 0) {
+  const strictArtifactStatPatterns = [
+    /\b\d+(?:\.\d+)?%/gi,
+    /\b(?:R\s*\d[\d,.]*(?:\s*(?:million|m|billion|bn|thousand|k))?|ZAR\s*\d[\d,.]*(?:\s*(?:million|m|billion|bn|thousand|k))?|\d[\d,.]*\s*(?:rand|rands))\b/gi,
+    /\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?|days?|weeks?)\s*(?:saved|reduction|faster|shorter|less|cut|reclaimed)\b|\b(?:saves?|saved|reduces?|reduced|cuts?)\s+\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?|days?|weeks?)\b/gi,
+    /\b\d+(?:\.\d+)?\s*(?:x|times)\s*(?:ROI|return|faster|more|higher|productivity|output|efficiency)\b|\bROI\s*(?:of|:)?\s*\d+(?:\.\d+)?(?:%|x\b)/gi,
+  ];
+
+  for (const target of strictArtifactStatPatterns.length ? strictStatTargets : []) {
+    const hasMarker =
+      /\b(?:invented for illustration|not real data|illustrative hypothetical|hypothetical scenario|fictional example|simulated data|for illustration only|illustrative example)\b/i.test(
+        target.text
+      );
+    const hasVerifiedCitation =
+      verifiedSources.length > 0 && /\[Source\s*\d+\]/i.test(target.text);
+    if (hasMarker || hasVerifiedCitation) continue;
+
+    for (const pat of strictArtifactStatPatterns) {
+      pat.lastIndex = 0;
+      const m = pat.exec(target.text);
+      if (m) {
+        pushUnique(target.key, {
+          id: `warn-unverified-stat-${issues.length + 1}`,
+          severity: 'warning',
+          prioritySeverity: 'high',
+          verificationOrigin: 'unverified',
+          rule: 'Unverified Statistic / Financial / ROI Figure in Example or Model Answer',
+          description: `${target.label} uses unverified numeric claim "${m[0]}" without a verified [Source N] citation or explicit "Invented for illustration — not real data" label.`,
+          stage: target.stage,
+          moduleNumber: target.moduleNumber,
+          affectedSection: target.label,
+          exampleExcerpt: excerptAround(target.text, m.index),
+          recommendedFix:
+            'Attach a verified [Source N] reference or label clearly as "Invented for illustration — not real data".',
+        });
+        break;
+      }
+    }
+  }
+
+  // 4. LEGAL / EDUCATIONAL DISCLAIMER CHECK (MODULE 1 & EVERY LESSON CITING LEGISLATION)
+  const citesLegislationRegex =
+    /\b(POPIA|PEPUDA|CPA|Consumer Protection Act|ECTA|Electronic Communications and Transactions Act|ARB Code|Copyright Act|Act\s+\d+\s+of\s+\d{4}|Cybercrimes Act|FAIS|FICA|FSCA|Protection of Personal Information)\b/i;
+  const hasLegalDisclaimerRegex =
+    /\b(?:educational (?:purposes|guidance) only|does not constitute (?:formal )?legal advice|not (?:a substitute for )?(?:professional|qualified|formal)?\s*legal advice)\b/i;
+
+  const citesLegislation = citesLegislationRegex.test(allText);
+  const mod1 = modules.find(m => m.moduleNumber === 1) || modules[0];
+  const mod1Corpus = mod1
+    ? [
+        mod1.introduction,
+        mod1.summary,
+        ...(mod1.lessons || []).map(l => `${l.explanation}\n${l.practicalApplication}\n${l.guidedActivity}`),
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+  const mod1MissingDisclaimer =
+    Boolean(mod1) && citesLegislation && !hasLegalDisclaimerRegex.test(mod1Corpus);
+
+  if (mod1MissingDisclaimer) {
     pushUnique('missing-legal-disclaimer', {
       id: 'warn-missing-legal-disclaimer',
       severity: 'warning',
       prioritySeverity: 'high',
       verificationOrigin: 'expert_review_required',
-      rule: 'Missing Educational / Non-Legal-Advice Disclaimer',
+      rule: 'Missing Educational / Non-Legal-Advice Disclaimer (Module 1)',
       description:
-        'The course discusses South African statutes and regulatory duties (e.g. POPIA / PEPUDA) without an explicit educational-guidance disclaimer stating that content does not substitute for qualified legal counsel.',
+        'Module 1 and statutory course sections discuss regulatory duties (e.g. POPIA / PEPUDA / CPA / ECTA) without stating that content is for educational purposes only and not formal legal advice.',
       stage: 5,
-      affectedSection: 'Course Modules & Complete Course Front-Matter',
+      moduleNumber: 1,
+      affectedSection: 'Stage 5 · Module 1 Front-Matter & Lessons',
       recommendedFix:
-        'Include an explicit educational-guidance disclaimer and confirm all statutory citations with a qualified South African legal reviewer.',
+        'Add "Provided for educational purposes only — not formal legal advice (SME to verify)" in Module 1 and every lesson citing legislation.',
     });
+  }
+
+  for (const mod of modules) {
+    for (const lesson of mod.lessons || []) {
+      const lessonCorpus = [
+        lesson.explanation,
+        ...(lesson.workedExamples || []),
+        lesson.practicalApplication,
+        lesson.guidedActivity,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      if (!citesLegislationRegex.test(lessonCorpus)) continue;
+
+      const hasInlineSourceOrSection =
+        /\[Source\s*\d+\]|\(\s*[A-Z][a-zA-Z]+,?\s*20\d{2}\s*\)/i.test(lessonCorpus) ||
+        /\b(?:Section|Sec\.?|s\.?)\s*\d+|\bAct\s+\d+\s+of\s+\d{4}\b/i.test(lessonCorpus);
+      if (!hasInlineSourceOrSection) {
+        pushUnique(`lesson-statute-citation-${mod.moduleNumber}-${lesson.id}`, {
+          id: `warn-lesson-inline-statute-citation-${mod.moduleNumber}-${lesson.id}`,
+          severity: 'warning',
+          prioritySeverity: 'medium',
+          verificationOrigin: 'automated',
+          rule: 'Statutory Reference Lacks Specific Section or Source Citation',
+          description: `Module ${mod.moduleNumber} Lesson "${lesson.title}" mentions legislation or codes without citing a specific Section/Act number or [Source N] reference.`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          lessonId: lesson.id,
+          affectedSection: `Module ${mod.moduleNumber} · Lesson "${lesson.title}"`,
+          recommendedFix:
+            'Add a verified [Source N] reference or specific statutory section (e.g., POPIA Section 69(1) — SME to verify).',
+        });
+      }
+
+      if (hasLegalDisclaimerRegex.test(lessonCorpus)) continue;
+      // Avoid duplicate warning when single-lesson Module 1 already raised warn-missing-legal-disclaimer
+      if (mod1MissingDisclaimer && mod.moduleNumber === 1 && (mod.lessons || []).length <= 1) {
+        continue;
+      }
+      pushUnique(`lesson-legal-disclaimer-${mod.moduleNumber}-${lesson.id}`, {
+        id: `warn-lesson-missing-legal-disclaimer-${mod.moduleNumber}-${lesson.id}`,
+        severity: 'warning',
+        prioritySeverity: 'high',
+        verificationOrigin: 'expert_review_required',
+        rule: 'Lesson Citing Legislation Lacks Non-Legal-Advice Disclaimer',
+        description: `Module ${mod.moduleNumber} Lesson "${lesson.title}" cites legislation/codes without stating "educational purposes only, not legal advice".`,
+        stage: 5,
+        moduleNumber: mod.moduleNumber,
+        lessonId: lesson.id,
+        affectedSection: `Module ${mod.moduleNumber} · Lesson "${lesson.title}"`,
+        recommendedFix:
+          'Include an explicit "educational purposes only, not formal legal advice (SME to verify)" caveat inside this lesson.',
+      });
+    }
+  }
+
+  // 4B. ACTIVE COMPLIANCE PACK COVERAGE CHECKS (MARKETING & COMMUNICATIONS SA)
+  const activePack = resolveCompliancePackForBrief(project.brief);
+  if (activePack?.id === 'marketing-communications' && modules.length > 0) {
+    const hasOptIn = /\bopt[- ]in\b/i.test(allText);
+    const hasOptOut = /\bopt[- ]out\b|\bunsubscribe\b/i.test(allText);
+    const hasDoubleOptIn = /\bdouble opt[- ]in\b/i.test(allText);
+    if (!hasOptIn || !hasOptOut || !hasDoubleOptIn) {
+      const missingModes = [
+        !hasOptIn ? 'opt-in' : '',
+        !hasOptOut ? 'opt-out' : '',
+        !hasDoubleOptIn ? 'double opt-in' : '',
+      ].filter(Boolean);
+      pushUnique('marketing-pack-direct-marketing-distinctions', {
+        id: 'warn-marketing-pack-direct-marketing-distinctions',
+        severity: 'warning',
+        prioritySeverity: 'high',
+        verificationOrigin: 'automated',
+        rule: 'Marketing Compliance Pack: Direct Marketing Consent Distinctions',
+        description: `Marketing & Communications pack is active, but course content does not contrast ${missingModes.join(', ')} for direct marketing compliance (POPIA s69 / CPA / ECTA).`,
+        stage: 5,
+        affectedSection: 'Stage 5 · Marketing Direct-Consent Rules',
+        recommendedFix:
+          'Explicitly distinguish Opt-in (prior consent under POPIA s69), Opt-out (mandatory free unsubscribe under POPIA s69(3)/CPA/ECTA s45), and Double opt-in (best-practice auditable confirmation).',
+      });
+    }
+
+    const missingPillars: string[] = [];
+    if (!/\bPOPIA\b[^.\n]{0,80}\b(?:69|s69)\b|\bs69\b[^.\n]{0,40}\bdirect marketing\b|\bsection 69\b/i.test(allText)) {
+      missingPillars.push('POPIA s69 (direct marketing)');
+    }
+    if (!/\bConsumer Protection Act\b|\bCPA\b/i.test(allText)) {
+      missingPillars.push('CPA (direct marketing opt-out/block)');
+    }
+    if (!/\bECTA\b|\bElectronic Communications and Transactions\b/i.test(allText)) {
+      missingPillars.push('ECTA s45 (unsolicited communications)');
+    }
+    if (!/\bARB Code\b|\bAdvertising Regulatory Board\b/i.test(allText)) {
+      missingPillars.push('ARB Code of Advertising Practice');
+    }
+    if (!/\bCopyright\b|\bintellectual property\b/i.test(allText)) {
+      missingPillars.push('Copyright/IP clearance');
+    }
+    if (!/\bdisclos|\bsynthetic\b/i.test(allText)) {
+      missingPillars.push('AI content disclosure');
+    }
+    if (missingPillars.length > 0) {
+      pushUnique('marketing-pack-statute-coverage', {
+        id: 'warn-marketing-pack-statute-coverage',
+        severity: 'warning',
+        prioritySeverity: 'high',
+        verificationOrigin: 'expert_review_required',
+        rule: 'Marketing Compliance Pack: Required Regulatory & Policy Coverage',
+        description: `Marketing & Communications pack is missing coverage of: ${missingPillars.join(', ')}.`,
+        stage: 5,
+        affectedSection: 'Stage 5 · Marketing Compliance Pack Coverage',
+        recommendedFix:
+          'Cover every Marketing pack statute/code accurately and keep all statutory references marked "SME to verify" until confirmed.',
+      });
+    }
+
+    if (citesLegislation && !/\bsme to verify\b|\brequires sme\b/i.test(allText)) {
+      pushUnique('marketing-pack-sme-verify', {
+        id: 'warn-marketing-pack-sme-verify-tag',
+        severity: 'warning',
+        prioritySeverity: 'medium',
+        verificationOrigin: 'expert_review_required',
+        rule: 'Compliance Pack: Statutory References Missing "SME to verify" Tag',
+        description:
+          'Marketing Compliance Pack statutory citations must be flagged "SME to verify" until signed off by a qualified reviewer.',
+        stage: 5,
+        affectedSection: 'Stage 5 · Regulatory Verification Caveats',
+        recommendedFix: 'Mark unverified statutory summaries "SME to verify" until SME approval.',
+      });
+    }
   }
 
   // 5. EXECUTIVE AUDIENCE SUITABILITY CHECK
@@ -935,11 +1330,22 @@ export function runTechnicalValidationChecks(project: CourseProject): TechnicalV
   ) {
     technicalIndicatorsDetected.push('Equations, numerical thresholds, or engineering/financial units');
   }
-  if (/\b(Act\s+\d+|Regulation|SANS|ISO\s+\d+|OHSA|POPIA|PEPUDA|NCA|FAIS|FICA|NQF|SAQA|QCTO)\b/i.test(combinedCorpus)) {
+  if (/\b(Act\s+\d+|Regulation|SANS|ISO\s+\d+|OHSA|POPIA|PEPUDA|CPA|ECTA|ARB Code|NCA|FAIS|FICA|NQF|SAQA|QCTO)\b/i.test(combinedCorpus)) {
     technicalIndicatorsDetected.push('Statutory, regulatory, or standards citations');
   }
-  if (/\b(AUC|SHAP|calibrat|confidence interval|prediction interval|bias|drift)\b/i.test(combinedCorpus)) {
+  if (
+    isTechnicalMLDomain(project.brief) &&
+    /\b(AUC|SHAP|calibrat|confidence interval|prediction interval|bias|drift)\b/i.test(combinedCorpus)
+  ) {
     technicalIndicatorsDetected.push('AI/ML metrics, interpretability, or statistical concepts');
+  } else if (
+    !isTechnicalMLDomain(project.brief) &&
+    (project.brief?.aiIntegrationMode || 'none') !== 'none' &&
+    /\b(hallucinat|prompt injection|human sign[- ]off|ai disclosure|copyright|data leakage)\b/i.test(
+      combinedCorpus
+    )
+  ) {
+    technicalIndicatorsDetected.push('Generative AI practitioner accuracy & governance controls');
   }
 
   const verifiedSourcesCount = (project.sources || []).filter(
@@ -1479,4 +1885,661 @@ export function runPedagogicalAndQualityChecks(project: CourseProject): {
 
   return { issues };
 }
+
+function buildNWordShingles(text: string, n: number): Set<string> {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  const shingles = new Set<string>();
+  if (words.length < n) return shingles;
+  for (let i = 0; i <= words.length - n; i++) {
+    shingles.add(words.slice(i, i + n).join(' '));
+  }
+  return shingles;
+}
+
+function computeIntraLessonOverlapRatio(textA: string, textB: string): number {
+  const cleanA = textA.trim();
+  const cleanB = textB.trim();
+  if (!cleanA || !cleanB) return 0;
+
+  const shingles5A = buildFiveWordShingles(cleanA);
+  const shingles5B = buildFiveWordShingles(cleanB);
+  const min5 = Math.min(shingles5A.size, shingles5B.size);
+  if (min5 >= 5) {
+    let intersection = 0;
+    for (const sh of shingles5A) {
+      if (shingles5B.has(sh)) intersection++;
+    }
+    return intersection / min5;
+  }
+
+  const shingles3A = buildNWordShingles(cleanA, 3);
+  const shingles3B = buildNWordShingles(cleanB, 3);
+  const min3 = Math.min(shingles3A.size, shingles3B.size);
+  if (min3 >= 3) {
+    let intersection = 0;
+    for (const sh of shingles3A) {
+      if (shingles3B.has(sh)) intersection++;
+    }
+    return intersection / min3;
+  }
+
+  const normA = cleanA.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normB = cleanB.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (normA.length >= 24 && normA === normB) return 1;
+  return 0;
+}
+
+const SYNTHETIC_PLACEHOLDER_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: 'Evaluate technical and operational trade-offs in', regex: /Evaluate technical and operational trade-offs in/i },
+  { label: 'What corrective engineering or governance action', regex: /What corrective engineering or governance action/i },
+  { label: 'Debrief grounded in uploaded template', regex: /Debrief grounded(?: in uploaded template)?/i },
+  { label: 'human engineering judgment', regex: /human engineering judgment/i },
+  { label: 'Imported from Section 2.3 Industry Case Studies', regex: /Imported from Section 2\.3 Industry Case Studies/i },
+  { label: 'Domain term introduced in', regex: /Domain term introduced(?: in)?/i },
+  { label: 'Imported directly from uploaded Word template', regex: /Imported directly from uploaded Word template/i },
+  { label: 'Term 1 schema placeholder', regex: /\bTerm 1\b/ },
+  { label: 'Accurate, actionable schema hint', regex: /Accurate,\s*actionable/i },
+  { label: '550-800 schema word count hint', regex: /\b550-800\b/ },
+  { label: 'Example 1 — schema prefix', regex: /Example 1\s*[—-]/ },
+  { label: 'Not Applicable. filler', regex: /Not Applicable\./i },
+];
+
+export function detectPlaceholderOrDuplicateContent(project: CourseProject): QAIssueItem[] {
+  const issues: QAIssueItem[] = [];
+  const seenIds = new Set<string>();
+  const addIssue = (issue: QAIssueItem) => {
+    if (seenIds.has(issue.id)) return;
+    seenIds.add(issue.id);
+    issues.push(issue);
+  };
+
+  // Scan Stage 2 coverage notes for synthetic import filler
+  for (const cov of project.curriculum?.coverageChecks || []) {
+    const notes = String(cov.notes || '');
+    if (/Imported directly from uploaded Word template/i.test(notes)) {
+      addIssue({
+        id: `blk-placeholder-content-cov-${cov.id}`,
+        severity: 'blocking',
+        prioritySeverity: 'critical',
+        verificationOrigin: 'automated',
+        rule: 'Synthetic Coverage Note Detected',
+        description: `Coverage check for "${cov.originalTopic}" uses generic synthetic filler ("${notes}") instead of concrete module/lesson evidence.`,
+        stage: 2,
+        affectedSection: 'Stage 2 · Coverage Audit',
+        exampleExcerpt: notes,
+        recommendedFix: 'Map this topic to its explicit Module and Lesson or verify coverage details.',
+      });
+    }
+  }
+
+  for (const mod of project.content?.modules || []) {
+    for (const lesson of mod.lessons || []) {
+      const label = `Module ${mod.moduleNumber} · Lesson "${lesson.title}"`;
+      const explanation = String(lesson.explanation || '').trim();
+      const explanationWords = countWords(explanation);
+
+      // 1. Lesson body < 350 words or explicit needsAuthoring flag
+      if (lesson.needsAuthoring || explanationWords < 350) {
+        addIssue({
+          id: `blk-short-lesson-${mod.moduleNumber}-${lesson.id}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Insufficient Lesson Depth (< 350 Words) or Unauthored Stub',
+          description: lesson.needsAuthoring
+            ? `${label} is flagged as needing authoring (${explanationWords} words). Imported or stubbed lessons must be expanded into full learner-ready instruction.`
+            : `${label} lesson body has only ${explanationWords} words (minimum 350 words required for deliverable instruction).`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          lessonId: lesson.id,
+          affectedSection: `Stage 5 · ${label}`,
+          recommendedFix:
+            'Use AI Lesson Authoring / Expansion or write >= 350 words of original domain-specific explanations, frameworks, and verification steps.',
+        });
+      }
+
+      // 2. Any two sections of the same lesson share > 60% shingled similarity
+      const lessonSections: Array<{ name: string; text: string }> = [
+        { name: 'Lesson Body', text: explanation },
+        { name: 'Practical Application', text: String(lesson.practicalApplication || '').trim() },
+        { name: 'Guided Activity', text: String(lesson.guidedActivity || '').trim() },
+        ...(lesson.workedExamples || []).map((ex, idx) => ({
+          name: `Worked Example ${idx + 1}`,
+          text: String(ex || '').trim(),
+        })),
+      ].filter(sec => sec.text.length > 0);
+
+      for (let i = 0; i < lessonSections.length; i++) {
+        for (let j = i + 1; j < lessonSections.length; j++) {
+          const a = lessonSections[i];
+          const b = lessonSections[j];
+          const overlap = computeIntraLessonOverlapRatio(a.text, b.text);
+          if (overlap > 0.6) {
+            addIssue({
+              id: `blk-duplicate-lesson-sections-${mod.moduleNumber}-${lesson.id}`,
+              severity: 'blocking',
+              prioritySeverity: 'critical',
+              verificationOrigin: 'automated',
+              rule: 'Duplicated Sections Within Same Lesson (>60% Overlap)',
+              description: `${label}: "${a.name}" and "${b.name}" share ${Math.round(overlap * 100)}% identical phrasing. Worked examples, guided activities, and practical applications must be distinct.`,
+              stage: 5,
+              moduleNumber: mod.moduleNumber,
+              lessonId: lesson.id,
+              affectedSection: `Stage 5 · ${label}`,
+              recommendedFix:
+                'Rewrite the duplicated section so Worked Examples demonstrate complete input/output reasoning while Guided Activity and Practical Application set distinct learner tasks.',
+            });
+          }
+        }
+      }
+
+      // 3. Generic or unauthored key-term definitions
+      for (const kt of lesson.keyTerminology || []) {
+        const term = String(kt.term || '').trim();
+        const def = String(kt.definition || '').trim();
+        const normTerm = term.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+        const normDef = def.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+        const isGeneric =
+          Boolean(kt.needsAuthoring) ||
+          !def ||
+          countWords(def) < 4 ||
+          (normTerm.length > 0 && normDef === normTerm) ||
+          /^(?:domain term introduced|core concept defined|accurate,?\s*actionable|accurate domain definition|key concept|glossary term|to be (?:defined|confirmed|authored)|placeholder|definition pending)/i.test(
+            def
+          );
+
+        if (isGeneric) {
+          addIssue({
+            id: `blk-generic-term-${mod.moduleNumber}-${lesson.id}`,
+            severity: 'blocking',
+            prioritySeverity: 'critical',
+            verificationOrigin: 'automated',
+            rule: 'Generic or Missing Key-Term Definition',
+            description: `${label} key term "${term || 'Unnamed'}" has a generic, empty, or unauthored definition.`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            lessonId: lesson.id,
+            affectedSection: `Stage 5 · ${label} Key Terminology`,
+            exampleExcerpt: def || term,
+            recommendedFix: 'Replace generic glossary placeholders with precise, workplace-accurate definitions.',
+          });
+          break;
+        }
+      }
+
+      // 4. Synthetic placeholder text in lesson fields
+      const lessonTexts = [
+        { name: 'Lesson Body', text: explanation },
+        { name: 'Practical Application', text: String(lesson.practicalApplication || '') },
+        { name: 'Guided Activity', text: String(lesson.guidedActivity || '') },
+        ...(lesson.workedExamples || []).map((ex, idx) => ({
+          name: `Worked Example ${idx + 1}`,
+          text: String(ex || ''),
+        })),
+      ];
+      for (const part of lessonTexts) {
+        const hit = SYNTHETIC_PLACEHOLDER_PATTERNS.find(p => p.regex.test(part.text));
+        const tbcHit = /\bto be confirmed\b/i.test(part.text);
+        if (hit || tbcHit) {
+          addIssue({
+            id: `blk-placeholder-content-m${mod.moduleNumber}-${lesson.id}`,
+            severity: 'blocking',
+            prioritySeverity: 'critical',
+            verificationOrigin: 'automated',
+            rule: 'Placeholder or Synthetic Filler Text in Learner Content',
+            description: `${label} (${part.name}) contains synthetic fallback or unresolved placeholder text (${hit ? hit.label : 'To Be Confirmed'}).`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            lessonId: lesson.id,
+            affectedSection: `Stage 5 · ${label}`,
+            exampleExcerpt: part.text.slice(0, 140),
+            recommendedFix: 'Expand or regenerate this lesson section so learners never see template hints, stubs, or fallback strings.',
+          });
+          break;
+        }
+      }
+    }
+
+    // 5. Scenario completeness (concrete situation, decisionPrompt, modelDebrief, commonMistakes)
+    for (const sc of mod.scenarios || []) {
+      const scLabel = `Module ${mod.moduleNumber} · Scenario "${sc.title}"`;
+      const missing: string[] = [];
+      if (!sc.situation?.trim() || countWords(sc.situation) < 10) {
+        missing.push('concrete situation (>=10 words)');
+      }
+      if (!sc.decisionPrompt?.trim() || countWords(sc.decisionPrompt) < 5) {
+        missing.push('decision prompt');
+      }
+      if (!sc.modelDebrief?.trim() || countWords(sc.modelDebrief) < 10) {
+        missing.push('model debrief (>=10 words)');
+      }
+      const validMistakes = Array.isArray(sc.commonMistakes)
+        ? sc.commonMistakes.filter(m => String(m || '').trim().length >= 5)
+        : [];
+      if (validMistakes.length === 0) {
+        missing.push('common mistakes');
+      }
+
+      if (sc.needsAuthoring || missing.length > 0) {
+        addIssue({
+          id: `blk-incomplete-scenario-${mod.moduleNumber}-${sc.id}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Incomplete Workplace Scenario',
+          description: sc.needsAuthoring
+            ? `${scLabel} is an unexpanded stub flagged as needing authoring.`
+            : `${scLabel} is missing required deliverable scenario components: ${missing.join(', ')}.`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          affectedSection: `Stage 5 · ${scLabel}`,
+          recommendedFix:
+            'Expand this scenario with a realistic workplace situation, concrete decision prompt, common practitioner mistakes, and detailed model debrief.',
+        });
+      }
+
+      const scCorpus = [
+        sc.situation,
+        sc.challenge,
+        sc.decisionPrompt,
+        sc.modelDebrief,
+        ...(sc.commonMistakes || []),
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const scSynthetic = SYNTHETIC_PLACEHOLDER_PATTERNS.find(p => p.regex.test(scCorpus));
+      if (scSynthetic || /\bto be confirmed\b/i.test(scCorpus)) {
+        addIssue({
+          id: `blk-placeholder-content-sc-${mod.moduleNumber}-${sc.id}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Placeholder Text in Scenario',
+          description: `${scLabel} contains synthetic fallback or unresolved placeholder text (${scSynthetic ? scSynthetic.label : 'To Be Confirmed'}).`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          affectedSection: `Stage 5 · ${scLabel}`,
+          recommendedFix: 'Replace synthetic scenario filler with authentic domain-specific decision framing.',
+        });
+      }
+    }
+
+    // 6. Case studies must include a concrete background paragraph (>= 20 words)
+    for (const cs of mod.workplaceCaseStudies || []) {
+      const csLabel = `Module ${mod.moduleNumber} · Case Study "${cs.title}"`;
+      const bg = String(cs.background || '').trim();
+      const missingBg = cs.needsAuthoring || !bg || countWords(bg) < 20;
+      if (missingBg) {
+        addIssue({
+          id: `blk-incomplete-case-study-${mod.moduleNumber}-${cs.id}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Case Study Missing Background Paragraph',
+          description: cs.needsAuthoring
+            ? `${csLabel} is an unexpanded stub flagged as needing authoring.`
+            : `${csLabel} has no substantial background paragraph (${countWords(bg)} words; minimum 20 words required).`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          affectedSection: `Stage 5 · ${csLabel}`,
+          recommendedFix:
+            'Author or expand a concrete case-study background paragraph detailing stakeholders, operational context, and workplace data.',
+        });
+      }
+
+      const csCorpus = [cs.background, ...(cs.analysisQuestions || []), cs.facilitatorNotes]
+        .filter(Boolean)
+        .join('\n');
+      const csSynthetic = SYNTHETIC_PLACEHOLDER_PATTERNS.find(p => p.regex.test(csCorpus));
+      if (csSynthetic || /\bto be confirmed\b/i.test(csCorpus)) {
+        addIssue({
+          id: `blk-placeholder-content-cs-${mod.moduleNumber}-${cs.id}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Placeholder Text in Case Study',
+          description: `${csLabel} contains synthetic fallback or unresolved placeholder text (${csSynthetic ? csSynthetic.label : 'To Be Confirmed'}).`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          affectedSection: `Stage 5 · ${csLabel}`,
+          recommendedFix: 'Expand this case study with real narrative context and facilitator debrief guidance.',
+        });
+      }
+    }
+  }
+
+  // 7. Scan Stage 4 assessment learner-facing copy for "To Be Confirmed" / synthetic filler
+  for (const item of project.assessments?.items || []) {
+    const assCopy = [
+      item.instructions,
+      item.promptOrQuestion,
+      ...(item.options || []),
+      item.modelAnswer,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const hit = SYNTHETIC_PLACEHOLDER_PATTERNS.find(p => p.regex.test(assCopy));
+    if (hit || /\bto be confirmed\b/i.test(assCopy)) {
+      addIssue({
+        id: `blk-placeholder-content-ass-${item.id}`,
+        severity: 'blocking',
+        prioritySeverity: 'critical',
+        verificationOrigin: 'automated',
+        rule: 'Placeholder Text in Assessment Item',
+        description: `Stage 4 assessment "${item.title}" contains synthetic placeholder text (${hit ? hit.label : 'To Be Confirmed'}).`,
+        stage: 4,
+        affectedSection: `Stage 4 · ${item.title}`,
+        recommendedFix: 'Replace placeholder text in Stage 4 with concrete learner tasks and model answers.',
+      });
+    }
+  }
+
+  return issues;
+}
+
+export function detectAccreditationContradictions(project: CourseProject): QAIssueItem[] {
+  const issues: QAIssueItem[] = [];
+  const sa = project.brief?.saCompliance;
+  const fieldStatuses = project.brief?.fieldStatuses || {};
+
+  const parseNqfLevels = (text: string): number[] => {
+    const matches = Array.from(text.matchAll(/\bNQF\s*(?:Level|Lvl\.?)\s*(\d{1,2})\b/gi));
+    return Array.from(new Set(matches.map(m => Number(m[1])).filter(n => n >= 1 && n <= 10)));
+  };
+
+  const declaredNqfRaw = String(sa?.nqfLevel || '').trim();
+  const declaredNums = parseNqfLevels(declaredNqfRaw);
+  const bareMatch = declaredNqfRaw.match(/^\s*(\d{1,2})\s*$/);
+  const declaredNqf =
+    declaredNums[0] ??
+    (bareMatch && Number(bareMatch[1]) >= 1 && Number(bareMatch[1]) <= 10
+      ? Number(bareMatch[1])
+      : undefined);
+
+  const downstreamCorpora: Array<{ stage: 3 | 4 | 5; label: string; text: string }> = [
+    {
+      stage: 3,
+      label: 'Stage 3 · Learning Outcomes NQF Notes',
+      text: [
+        project.outcomes?.nqfSummaryNote || '',
+        ...(project.outcomes?.courseOutcomes || []).map(o => `${o.statement} ${o.nqfAlignmentNote || ''}`),
+        ...(project.outcomes?.moduleOutcomes || []).map(o => `${o.statement} ${o.nqfAlignmentNote || ''}`),
+      ].join('\n'),
+    },
+    {
+      stage: 4,
+      label: 'Stage 4 · Assessment Strategy',
+      text: project.assessments?.strategySummary || '',
+    },
+    {
+      stage: 5,
+      label: 'Stage 5 · Course Introduction & Lessons',
+      text: [
+        project.content?.courseIntroduction?.outcomesOverview || '',
+        project.content?.courseIntroduction?.structureRoadmap || '',
+        ...(project.content?.modules || []).flatMap(m => [
+          m.introduction,
+          ...(m.lessons || []).map(l => l.explanation),
+        ]),
+      ].join('\n'),
+    },
+  ];
+
+  // 1. NQF level contradictions across brief vs downstream stages
+  if (declaredNqf !== undefined) {
+    for (const part of downstreamCorpora) {
+      const foundLevels = parseNqfLevels(part.text);
+      const mismatched = foundLevels.filter(lvl => lvl !== declaredNqf);
+      if (mismatched.length > 0) {
+        issues.push({
+          id: `blk-nqf-level-contradiction-stage-${part.stage}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Accreditation & NQF Level Contradiction',
+          description: `${part.label} states NQF Level ${mismatched.join('/')} while Stage 1 Brief declares NQF Level ${declaredNqf}.`,
+          stage: part.stage,
+          affectedSection: part.label,
+          recommendedFix: `Reconcile all downstream references to match Stage 1 (NQF Level ${declaredNqf}) or mark as To Be Confirmed until formally evaluated.`,
+        });
+      }
+    }
+  } else {
+    const downstreamNqfMentions = downstreamCorpora.flatMap(p =>
+      parseNqfLevels(p.text).map(lvl => ({ stage: p.stage, label: p.label, lvl }))
+    );
+    const uniqueDownstream = Array.from(new Set(downstreamNqfMentions.map(x => x.lvl)));
+    if (uniqueDownstream.length > 1) {
+      issues.push({
+        id: 'blk-nqf-level-mismatch-downstream',
+        severity: 'blocking',
+        prioritySeverity: 'critical',
+        verificationOrigin: 'automated',
+        rule: 'Conflicting Unconfirmed NQF Levels',
+        description: `Downstream stages cite conflicting NQF Levels (${uniqueDownstream.join(' vs ')}) when Stage 1 NQF Level is unspecified.`,
+        stage: 3,
+        affectedSection: 'Stage 1 vs Stage 3/5 NQF Level',
+        recommendedFix: 'Set a single verified NQF Level in Stage 1 or remove conflicting NQF level assertions.',
+      });
+    }
+  }
+
+  // 2. Formal SAQA/QCTO/SETA accreditation claims when accreditation is non-accredited / unconfirmed
+  const accreditationUnconfirmed =
+    !sa?.enabled ||
+    (!sa?.saqaRelevant && !sa?.qctoRelevant && !String(sa?.setaName || '').trim()) ||
+    fieldStatuses.setaSaqaQcto === 'to_be_confirmed' ||
+    fieldStatuses.setaSaqaQcto === 'requires_sme_validation';
+
+  if (accreditationUnconfirmed) {
+    const claimRx =
+      /\b(?:formally accredited|saqa[- ]accredited|qcto[- ]accredited|seta[- ]accredited|carries\s+\d+\s+(?:nqf|saqa|cpd)\s+credits|registered qualification)\b/i;
+    for (const part of downstreamCorpora) {
+      const m = part.text.match(claimRx);
+      if (m) {
+        issues.push({
+          id: `blk-accreditation-contradiction-stage-${part.stage}`,
+          severity: 'blocking',
+          prioritySeverity: 'critical',
+          verificationOrigin: 'automated',
+          rule: 'Accreditation Status Contradiction',
+          description: `${part.label} claims formal accreditation/credit-bearing status ("${m[0]}"), contradicting the Stage 1 brief where formal SAQA/QCTO/SETA accreditation is unconfirmed or disabled.`,
+          stage: part.stage,
+          affectedSection: part.label,
+          exampleExcerpt: excerptAround(part.text, m.index || 0),
+          recommendedFix:
+            'Remove unverified accreditation/credit claims and use non-accredited "alignment-ready" wording unless verified accreditation evidence exists.',
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+function splitMarkdownSubsections(text: string): Array<{ heading: string; body: string }> {
+  const lines = String(text || '').split('\n');
+  const sections: Array<{ heading: string; body: string }> = [];
+  let currentHeading = '';
+  let currentLines: string[] = [];
+
+  for (const line of lines) {
+    const hMatch = line.match(/^###\s+(.+)/);
+    if (hMatch) {
+      if (currentHeading && currentLines.length > 0) {
+        sections.push({ heading: currentHeading, body: currentLines.join('\n').trim() });
+      }
+      currentHeading = hMatch[1].trim();
+      currentLines = [];
+    } else if (currentHeading) {
+      currentLines.push(line);
+    }
+  }
+  if (currentHeading && currentLines.length > 0) {
+    sections.push({ heading: currentHeading, body: currentLines.join('\n').trim() });
+  }
+  return sections;
+}
+
+export function detectCrossLessonDuplicates(project: CourseProject): QAIssueItem[] {
+  const issues: QAIssueItem[] = [];
+  const seenIds = new Set<string>();
+  const addIssue = (issue: QAIssueItem) => {
+    if (seenIds.has(issue.id)) return;
+    seenIds.add(issue.id);
+    issues.push(issue);
+  };
+
+  const modules = project.content?.modules || [];
+  const subsectionRecords: Array<{
+    moduleNumber: number;
+    lessonId: string;
+    lessonTitle: string;
+    heading: string;
+    body: string;
+  }> = [];
+  const workedExampleRecords: Array<{
+    moduleNumber: number;
+    lessonId: string;
+    lessonTitle: string;
+    text: string;
+  }> = [];
+  const pitfallRecords: Array<{
+    moduleNumber: number;
+    lessonId?: string;
+    label: string;
+    text: string;
+  }> = [];
+
+  for (const mod of modules) {
+    for (const lesson of mod.lessons || []) {
+      for (const sec of splitMarkdownSubsections(lesson.explanation || '')) {
+        if (countWords(sec.body) >= 18) {
+          subsectionRecords.push({
+            moduleNumber: mod.moduleNumber,
+            lessonId: lesson.id,
+            lessonTitle: lesson.title,
+            heading: sec.heading,
+            body: sec.body,
+          });
+        }
+        if (/\b(?:mistake|pitfall|failure|avoid|watch out|antipattern)\b/i.test(sec.heading)) {
+          pitfallRecords.push({
+            moduleNumber: mod.moduleNumber,
+            lessonId: lesson.id,
+            label: `M${mod.moduleNumber}: ${lesson.title} (${sec.heading})`,
+            text: sec.body,
+          });
+        }
+      }
+      for (const ex of lesson.workedExamples || []) {
+        const cleanEx = String(ex || '').trim();
+        if (countWords(cleanEx) >= 16) {
+          workedExampleRecords.push({
+            moduleNumber: mod.moduleNumber,
+            lessonId: lesson.id,
+            lessonTitle: lesson.title,
+            text: cleanEx,
+          });
+        }
+      }
+    }
+    for (const sc of mod.scenarios || []) {
+      const mistakesText = (sc.commonMistakes || []).join(' ').trim();
+      if (countWords(mistakesText) >= 15) {
+        pitfallRecords.push({
+          moduleNumber: mod.moduleNumber,
+          label: `M${mod.moduleNumber} Scenario: ${sc.title}`,
+          text: mistakesText,
+        });
+      }
+    }
+  }
+
+  // 1. Cross-lesson repeated ### subsection blocks (>60% overlap)
+  for (let i = 0; i < subsectionRecords.length; i++) {
+    for (let j = i + 1; j < subsectionRecords.length; j++) {
+      const a = subsectionRecords[i];
+      const b = subsectionRecords[j];
+      if (a.lessonId === b.lessonId) continue;
+      const overlap = computeIntraLessonOverlapRatio(a.body, b.body);
+      if (overlap > 0.6) {
+        addIssue({
+          id: `warn-cross-lesson-section-dup-${b.lessonId}`,
+          severity: 'warning',
+          prioritySeverity: 'high',
+          verificationOrigin: 'automated',
+          rule: 'Cross-Lesson Boilerplate Section Repetition',
+          description: `M${b.moduleNumber} "${b.lessonTitle}" ("### ${b.heading}") shares ${Math.round(overlap * 100)}% identical text with M${a.moduleNumber} "${a.lessonTitle}" ("### ${a.heading}").`,
+          stage: 5,
+          moduleNumber: b.moduleNumber,
+          lessonId: b.lessonId,
+          affectedSection: `Stage 5 · M${b.moduleNumber}: ${b.lessonTitle}`,
+          recommendedFix:
+            'Rewrite repeated sub-sections so each lesson teaches fresh domain concepts, examples, and pitfalls rather than recycling boilerplate paragraphs.',
+        });
+      }
+    }
+  }
+
+  // 2. Cross-lesson duplicated worked examples (>65% overlap)
+  for (let i = 0; i < workedExampleRecords.length; i++) {
+    for (let j = i + 1; j < workedExampleRecords.length; j++) {
+      const a = workedExampleRecords[i];
+      const b = workedExampleRecords[j];
+      if (a.lessonId === b.lessonId) continue;
+      const overlap = computeIntraLessonOverlapRatio(a.text, b.text);
+      if (overlap > 0.65) {
+        addIssue({
+          id: `warn-cross-lesson-worked-example-dup-${b.lessonId}`,
+          severity: 'warning',
+          prioritySeverity: 'high',
+          verificationOrigin: 'automated',
+          rule: 'Repeated Worked Example Across Lessons',
+          description: `Worked example in M${b.moduleNumber} "${b.lessonTitle}" closely duplicates a worked example in M${a.moduleNumber} "${a.lessonTitle}" (${Math.round(overlap * 100)}% overlap).`,
+          stage: 5,
+          moduleNumber: b.moduleNumber,
+          lessonId: b.lessonId,
+          affectedSection: `Stage 5 · M${b.moduleNumber}: ${b.lessonTitle}`,
+          recommendedFix:
+            'Replace the repeated worked example with a distinct workplace scenario, inputs, and decision reasoning.',
+        });
+      }
+    }
+  }
+
+  // 3. Repeated common mistakes / pitfall blocks across lessons or scenarios (>65% overlap)
+  for (let i = 0; i < pitfallRecords.length; i++) {
+    for (let j = i + 1; j < pitfallRecords.length; j++) {
+      const a = pitfallRecords[i];
+      const b = pitfallRecords[j];
+      if (a.lessonId && b.lessonId && a.lessonId === b.lessonId) continue;
+      const overlap = computeIntraLessonOverlapRatio(a.text, b.text);
+      if (overlap > 0.65) {
+        addIssue({
+          id: `warn-cross-lesson-pitfall-dup-${b.moduleNumber}-${j}`,
+          severity: 'warning',
+          prioritySeverity: 'medium',
+          verificationOrigin: 'automated',
+          rule: 'Repeated Pitfall / Common-Mistake Block Across Lessons',
+          description: `Pitfalls in "${b.label}" share ${Math.round(overlap * 100)}% identical wording with "${a.label}".`,
+          stage: 5,
+          moduleNumber: b.moduleNumber,
+          ...(b.lessonId ? { lessonId: b.lessonId } : {}),
+          affectedSection: `Stage 5 · ${b.label}`,
+          recommendedFix:
+            'Author distinct, topic-specific practitioner mistakes for each lesson and scenario.',
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+
 

@@ -33,6 +33,7 @@ import {
   runPreExportCompletenessCheck,
   runStructuralAndConsistencyAudit,
 } from '../../utils/courseValidation';
+import { autoFixStage4Assessments } from '../../utils/stage4Helpers';
 import {
   runAccessibilityChecks,
   runTechnicalValidationChecks,
@@ -69,7 +70,7 @@ interface Stage6QAProps {
   onOpenTeamSettings?: () => void;
   onJumpToStage: (
     stage: WorkflowStage,
-    context?: { moduleNumber?: number; reason?: string }
+    context?: { moduleNumber?: number; lessonId?: string; reason?: string }
   ) => void;
   onProceedToPublish: (alreadySyncedStage7?: boolean) => void;
 }
@@ -489,76 +490,15 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const handleAutoRepairAlignment = () => {
     if (isReadOnly) return;
     setRepairNotice(null);
-    onUpdateProject(prev => {
-      const courseOutcomeIds = prev.outcomes.courseOutcomes.map(c => c.id);
-      const modOutcomesByMod = new Map<string, string[]>();
-      for (const mo of prev.outcomes.moduleOutcomes) {
-        if (!mo.moduleId) continue;
-        const list = modOutcomesByMod.get(mo.moduleId) || [];
-        list.push(mo.id);
-        modOutcomesByMod.set(mo.moduleId, list);
-      }
-
-      const nextCurriculumModules = prev.curriculum.modules.map(pm => {
-        const modMos = modOutcomesByMod.get(pm.id) || [];
-        const fallbackIds = Array.from(new Set([...modMos, ...courseOutcomeIds]));
-        return {
-          ...pm,
-          lessons: pm.lessons.map(pl => ({
-            ...pl,
-            outcomeIds: Array.from(new Set([...(Array.isArray(pl.outcomeIds) ? pl.outcomeIds : []), ...fallbackIds])),
-          })),
-        };
-      });
-
-      const nextContentModules = prev.content.modules.map(cm => {
-        const modMos = modOutcomesByMod.get(cm.moduleId) || [];
-        const fallbackIds = Array.from(new Set([...modMos, ...courseOutcomeIds]));
-        return {
-          ...cm,
-          lessons: cm.lessons.map(gl => ({
-            ...gl,
-            outcomeIds: Array.from(new Set([...(Array.isArray(gl.outcomeIds) ? gl.outcomeIds : []), ...fallbackIds])),
-          })),
-        };
-      });
-
-      const nextItems = [...prev.assessments.items];
-      if (nextItems.length > 0) {
-        const allOuts = [...prev.outcomes.courseOutcomes, ...prev.outcomes.moduleOutcomes];
-        for (const out of allOuts) {
-          const alreadyAssessed = nextItems.some(
-            it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id)
-          );
-          if (!alreadyAssessed) {
-            const targetIdx = out.moduleId
-              ? nextItems.findIndex(it => it.moduleId === out.moduleId)
-              : 0;
-            const idx = targetIdx >= 0 ? targetIdx : 0;
-            const existingOutcomeIds = Array.isArray(nextItems[idx].outcomeIds)
-              ? nextItems[idx].outcomeIds
-              : [];
-            nextItems[idx] = {
-              ...nextItems[idx],
-              outcomeIds: Array.from(new Set([...existingOutcomeIds, out.id])),
-            };
-          }
-        }
-      }
-
-      const updated: CourseProject = {
-        ...prev,
-        curriculum: { ...prev.curriculum, modules: nextCurriculumModules },
-        content: { ...prev.content, modules: nextContentModules },
-        assessments: { ...prev.assessments, items: nextItems },
-      };
-      const report = computeFullAlignmentReport(updated);
-      updated.assessments.alignmentFlags = report.flags;
-      updated.assessments.alignmentScorePercent = report.scorePercent;
-      return updated;
-    });
+    onUpdateProject(prev =>
+      autoFixStage4Assessments(prev, {
+        createStarterIfEmpty: true,
+        rebalanceWeights: true,
+        alignTo100: true,
+      })
+    );
     setRepairNotice(
-      'Linked all course & module outcomes to lessons and assessments. Click "Re-run Quality Assurance" above to refresh your QA score and verdict.'
+      'Repaired 3-way constructive alignment across outcomes, authored lessons, assessments, rubrics, and weightings. Click "Re-run Quality Assurance" above to refresh your QA score and verdict.'
     );
   };
 
@@ -912,6 +852,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                     onClick={() =>
                       onJumpToStage(activeBlockingErrors[0].stage, {
                         moduleNumber: activeBlockingErrors[0].moduleNumber,
+                        lessonId: activeBlockingErrors[0].lessonId,
                         reason: `${activeBlockingErrors[0].rule}: ${activeBlockingErrors[0].description}`,
                       })
                     }
@@ -1164,6 +1105,69 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           <p className="text-[11px] text-slate-600 leading-relaxed">
             {liveStructural.durationValidation.summary}
           </p>
+          {liveStructural.durationValidation.status !== 'aligned' && !isReadOnly && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {liveStructural.durationValidation.declaredMinutes &&
+                liveStructural.durationValidation.plannedLessonMinutes > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dv = liveStructural.durationValidation;
+                      const targetLessonMinutes = Math.max(
+                        30,
+                        (dv.declaredMinutes || 60) - dv.assessmentMinutes
+                      );
+                      const ratio = targetLessonMinutes / Math.max(1, dv.plannedLessonMinutes);
+                      onUpdateProject(prev => ({
+                        ...prev,
+                        curriculum: {
+                          ...prev.curriculum,
+                          modules: (prev.curriculum.modules || []).map(m => ({
+                            ...m,
+                            lessons: (m.lessons || []).map(l => ({
+                              ...l,
+                              durationMinutes: Math.max(10, Math.round((l.durationMinutes || 30) * ratio)),
+                            })),
+                          })),
+                        },
+                        content: {
+                          ...prev.content,
+                          modules: (prev.content?.modules || []).map(cm => ({
+                            ...cm,
+                            lessons: (cm.lessons || []).map(l => ({
+                              ...l,
+                              durationMinutes: Math.max(10, Math.round((l.durationMinutes || 30) * ratio)),
+                            })),
+                          })),
+                        },
+                      }));
+                    }}
+                    className="px-2 py-1 rounded bg-primary text-primary-contrast font-bold text-[10px] cursor-pointer"
+                  >
+                    Scale Lessons
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => {
+                  const hours = Math.max(
+                    0.5,
+                    Math.round((liveStructural.durationValidation.totalReconciledMinutes / 60) * 10) / 10
+                  );
+                  onUpdateProject(prev => ({
+                    ...prev,
+                    brief: {
+                      ...prev.brief,
+                      estimatedDuration: `${hours} hours`,
+                    },
+                  }));
+                }}
+                className="px-2 py-1 rounded bg-white border border-amber-300 text-primary font-bold text-[10px] cursor-pointer"
+              >
+                Update Declared Hours
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1.5 text-xs">
@@ -1262,6 +1266,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 onClick={() =>
                   onJumpToStage(err.stage, {
                     moduleNumber: err.moduleNumber,
+                    lessonId: err.lessonId,
                     reason: `${err.rule}: ${err.description}`,
                   })
                 }
@@ -1311,6 +1316,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                     onClick={() =>
                       onJumpToStage(w.stage, {
                         moduleNumber: w.moduleNumber,
+                        lessonId: w.lessonId,
                         reason: `${w.rule}: ${w.description}`,
                       })
                     }

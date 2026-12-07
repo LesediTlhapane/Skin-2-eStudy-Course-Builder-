@@ -16,6 +16,7 @@ import type {
   LearningOutcome,
   LearningOutcomesPlan,
   SourceDocument,
+  TemplateImportExpansionStub,
   WorkflowStage,
 } from '../../types.js';
 
@@ -30,8 +31,33 @@ export interface ParsedFilledTemplateResult {
   outcomes: Partial<LearningOutcomesPlan>;
   assessments: Partial<AssessmentPlan>;
   content: Partial<LearningContentPlan>;
+  expansionQueue?: TemplateImportExpansionStub[];
   populatedCount: number;
   populatedStages: WorkflowStage[];
+}
+
+function countTextWords(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+function isNotApplicableModuleField(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.replace(/^\[+|\]+$/g, '').trim();
+  if (!trimmed) return false;
+  if (/^(?:not\s+applicable|n\/a|none\s+applicable)(?:[\s.:;—–-].*)?$/i.test(trimmed)) {
+    return true;
+  }
+  const items = trimmed
+    .split(/[\n,;]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (
+    items.length > 0 &&
+    items.every(it => /^(?:not\s+applicable|n\/a|none)(?:[.:;\s].*)?$/i.test(it))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isPlaceholderValue(val: string): boolean {
@@ -431,7 +457,7 @@ function parseScenariosFromBlock(
   rawText: string,
   contextType: 'Workplace' | 'AI Application'
 ): GeneratedScenarioContent[] {
-  if (!rawText || isPlaceholderValue(rawText)) return [];
+  if (!rawText || isPlaceholderValue(rawText) || isNotApplicableModuleField(rawText)) return [];
   const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
   const entries: string[] = [];
   let current: string[] = [];
@@ -452,7 +478,7 @@ function parseScenariosFromBlock(
 
   const chunks = entries.length > 0 ? entries : [rawText.trim()];
   return chunks
-    .filter(c => !isPlaceholderValue(c))
+    .filter(c => !isPlaceholderValue(c) && !isNotApplicableModuleField(c))
     .map((chunk, idx) => {
       const firstLine = chunk.split('\n')[0].replace(/^\d+[.)]\s*/, '').replace(/^[-•*]\s*/, '').trim();
       const withoutScenarioPrefix = firstLine.replace(/^(?:AI\s+)?Scenario\s*\d+\s*[:\-–.]\s*/i, '').trim();
@@ -460,51 +486,89 @@ function parseScenariosFromBlock(
         withoutScenarioPrefix.split(/\s[—–-]\s|\s*(?:Situation|Context)\s*:/i)[0]?.trim() ||
         firstLine.split(/\s[—–-]\s/)[0]?.trim() ||
         `${contextType} Scenario ${idx + 1}`;
-      const sitMatch = chunk.match(/Situation\s*:\s*([^\n]+(?:\n(?!(?:Challenge|Decision|Debrief)\s*:)[^\n]+)*)/i);
-      const chalMatch = chunk.match(/Challenge\s*:\s*([^\n]+(?:\n(?!(?:Decision|Debrief)\s*:)[^\n]+)*)/i);
-      const decMatch = chunk.match(/Decision(?:\s+point)?\s*:\s*([^\n]+(?:\n(?!Debrief\s*:)[^\n]+)*)/i);
-      const debMatch = chunk.match(/Debrief\s*:\s*([\s\S]+)$/i);
+      const sitMatch = chunk.match(/Situation\s*:\s*([^\n]+(?:\n(?!(?:Challenge|Decision|Debrief|Common\s+mistakes?)\s*:)[^\n]+)*)/i);
+      const chalMatch = chunk.match(/Challenge\s*:\s*([^\n]+(?:\n(?!(?:Decision|Debrief|Common\s+mistakes?)\s*:)[^\n]+)*)/i);
+      const decMatch = chunk.match(/Decision(?:\s+point)?\s*:\s*([^\n]+(?:\n(?!(?:Debrief|Common\s+mistakes?)\s*:)[^\n]+)*)/i);
+      const debMatch = chunk.match(/Debrief\s*:\s*([^\n]+(?:\n(?!Common\s+mistakes?\s*:)[^\n]+)*)/i);
+      const mistakesMatch = chunk.match(/Common\s+mistakes?\s*:\s*([\s\S]+)$/i);
+
+      const isTitleOrHeadingOnly =
+        !sitMatch &&
+        !chalMatch &&
+        !decMatch &&
+        !debMatch &&
+        chunk.split('\n').length === 1 &&
+        countTextWords(chunk) < 16;
+
+      const situation = sitMatch
+        ? sitMatch[1].trim()
+        : isTitleOrHeadingOnly
+          ? ''
+          : chunk;
+      const challenge = chalMatch ? chalMatch[1].trim() : '';
+      const decisionPrompt = decMatch ? decMatch[1].trim() : '';
+      const modelDebrief = debMatch ? debMatch[1].trim() : '';
+      const commonMistakes = mistakesMatch
+        ? mistakesMatch[1]
+            .split(/[\n;]+/)
+            .map(s => s.replace(/^[-•*]\s*/, '').trim())
+            .filter(Boolean)
+        : [];
+
+      const missingParts: string[] = [];
+      if (!situation) missingParts.push('situation');
+      if (!decisionPrompt) missingParts.push('decision prompt');
+      if (!modelDebrief) missingParts.push('model debrief');
+      if (commonMistakes.length === 0) missingParts.push('common mistakes');
 
       return {
         id: `scen-v9-${contextType === 'AI Application' ? 'ai' : 'wp'}-${idx + 1}`,
         title: titlePart.slice(0, 120),
         contextType,
-        situation: sitMatch ? sitMatch[1].trim() : chunk,
-        challenge: chalMatch
-          ? chalMatch[1].trim()
-          : `Evaluate technical and operational trade-offs in "${titlePart.slice(0, 80)}".`,
-        decisionPrompt: decMatch
-          ? decMatch[1].trim()
-          : `What corrective engineering or governance action should be taken before proceeding?`,
-        modelDebrief: debMatch
-          ? debMatch[1].trim()
-          : `Debrief grounded in uploaded template: ${chunk}`,
-        keyTakeaway: firstLine.slice(0, 180),
+        situation,
+        challenge,
+        decisionPrompt,
+        commonMistakes,
+        modelDebrief,
+        keyTakeaway: '',
+        ...(missingParts.length > 0
+          ? {
+              needsAuthoring: true,
+              needsAuthoringReason: `Imported scenario stub requires authoring for: ${missingParts.join(', ')}.`,
+            }
+          : {}),
       };
     });
 }
 
-function parseTerminologyPairs(rawText: string): Array<{ term: string; definition: string }> {
-  if (!rawText || isPlaceholderValue(rawText)) return [];
+function parseTerminologyPairs(
+  rawText: string
+): Array<{ term: string; definition: string; needsAuthoring?: boolean }> {
+  if (!rawText || isPlaceholderValue(rawText) || isNotApplicableModuleField(rawText)) return [];
   const items = splitListItems(rawText);
   return items.slice(0, 12).map(item => {
     const colonIdx = item.indexOf(':');
     const dashMatch = item.match(/\s+[—–-]\s+/);
     if (colonIdx > 1 && colonIdx < 60) {
+      const def = item.slice(colonIdx + 1).trim();
       return {
         term: item.slice(0, colonIdx).trim(),
-        definition: item.slice(colonIdx + 1).trim() || item.trim(),
+        definition: def,
+        ...(def ? {} : { needsAuthoring: true }),
       };
     }
     if (dashMatch && dashMatch.index !== undefined && dashMatch.index > 1 && dashMatch.index < 60) {
+      const def = item.slice(dashMatch.index + dashMatch[0].length).trim();
       return {
         term: item.slice(0, dashMatch.index).trim(),
-        definition: item.slice(dashMatch.index + dashMatch[0].length).trim() || item.trim(),
+        definition: def,
+        ...(def ? {} : { needsAuthoring: true }),
       };
     }
     return {
-      term: item.slice(0, 70),
-      definition: `Core concept defined in the uploaded course specification (${item}).`,
+      term: item.slice(0, 80),
+      definition: '',
+      needsAuthoring: true,
     };
   });
 }
@@ -670,9 +734,17 @@ function parseSection4Modules(section4Text: string): ExtractedSection4Module[] {
       }
     }
 
+    const modTitle = markers[idx].title;
+    if (isNotApplicableModuleField(modTitle)) continue;
+
+    const fieldValues = Object.values(fields).filter(Boolean);
+    if (fieldValues.length > 0 && fieldValues.every(v => isNotApplicableModuleField(v))) {
+      continue;
+    }
+
     results.push({
       order: markers[idx].order,
-      title: markers[idx].title,
+      title: modTitle,
       fields,
       rawText: blockText,
     });
@@ -998,13 +1070,14 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
     }
   );
 
-  // Section 3.9 Module Overview Table
+  // Section 3.9 Module Overview Table (skipping any module marked Not Applicable / N/A)
   const modRows = extractStructuredTableRows(
     sec3Text,
     /^#\t\|\tModule Title\t\|\tPurpose\t\|\tKey Skills\t\|\t?\r?\n/im,
     4
   );
   const overviewModules: CurriculumModulePlan[] = [];
+  const skippedModuleOrders = new Set<number>();
   for (const mRow of modRows) {
     const rowNumMatch = (mRow[0] || '').match(/(\d+)/);
     if (!rowNumMatch) continue;
@@ -1014,6 +1087,14 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
     const modPurpose = (mRow[2] || '').trim();
     const modSkills = (mRow[3] || '').trim();
     if (isPlaceholderValue(modTitle)) continue;
+    if (
+      isNotApplicableModuleField(modTitle) ||
+      isNotApplicableModuleField(modPurpose) ||
+      isNotApplicableModuleField(modSkills)
+    ) {
+      skippedModuleOrders.add(order);
+      continue;
+    }
 
     const topicList = isPlaceholderValue(modSkills) ? [] : splitListItems(modSkills);
     overviewModules.push({
@@ -1021,7 +1102,7 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
       order,
       title: modTitle,
       qctoModuleType: 'Standard Module',
-      purpose: isPlaceholderValue(modPurpose) ? `Module ${order}: ${modTitle}` : modPurpose,
+      purpose: isPlaceholderValue(modPurpose) ? '' : modPurpose,
       objectives: [],
       competencies: topicList,
       topics: topicList.map((t, idx) => ({
@@ -1033,8 +1114,18 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
     });
   }
 
-  // Section 4 Module Structure (previously missed completely)
-  const section4Modules = parseSection4Modules(sec4Text);
+  // Section 4 Module Structure (skipping any N/A modules)
+  const rawSection4Modules = parseSection4Modules(sec4Text);
+  // Also record N/A Section 4 headings explicitly so partial N/A modules never sneak back in
+  if (sec4Text) {
+    for (const rawLine of sec4Text.split('\n')) {
+      const m = cleanLine(rawLine).match(/^MODULE\s+(\d+)\s*[:\-–]\s*(.+)$/i);
+      if (m && isNotApplicableModuleField(m[2])) {
+        skippedModuleOrders.add(Number(m[1]));
+      }
+    }
+  }
+  const section4Modules = rawSection4Modules.filter(s4 => !skippedModuleOrders.has(s4.order));
   const sec4ByOrder = new Map<number, ExtractedSection4Module>();
   for (const s4 of section4Modules) {
     sec4ByOrder.set(s4.order, s4);
@@ -1043,168 +1134,263 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
   // Merge Section 3.9 + Section 4 into unified Stage 2 Curriculum Modules
   const allOrders = Array.from(
     new Set([...overviewModules.map(m => m.order), ...section4Modules.map(m => m.order)])
-  ).sort((a, b) => a - b);
+  )
+    .filter(order => !skippedModuleOrders.has(order))
+    .sort((a, b) => a - b);
 
   const pedagogicalParts: string[] = [];
   const scenarioNotesParts: string[] = [];
 
-  const suggestedModules: CurriculumModulePlan[] = allOrders.map(order => {
-    const ov = overviewModules.find(m => m.order === order);
-    const s4 = sec4ByOrder.get(order);
-    const title = ov?.title || s4?.title || `Module ${order}`;
-    const f = s4?.fields || {};
+  const suggestedModules: CurriculumModulePlan[] = allOrders
+    .map(order => {
+      const ov = overviewModules.find(m => m.order === order);
+      const s4 = sec4ByOrder.get(order);
+      const title = ov?.title || s4?.title || `Module ${order}`;
+      const f = s4?.fields || {};
 
-    // Build enriched topics & competencies
-    const topicTitles = new Set<string>(ov?.competencies || []);
-    if (f.coreTerms) {
-      for (const pair of parseTerminologyPairs(f.coreTerms).slice(0, 4)) {
-        topicTitles.add(pair.term);
+      if (isNotApplicableModuleField(title) || isNotApplicableModuleField(ov?.purpose)) {
+        return null;
       }
-    }
-    if (f.aiInDomain) topicTitles.add('AI Applications & Limitations in Domain');
-    if (f.toolsAndTechniques) topicTitles.add('Workplace Tools, Techniques & Procedures');
-    if (f.implementationStrategy) topicTitles.add('Workplace Implementation & Rollout');
-    if (f.aiGovernanceFramework) topicTitles.add('AI Governance & Continuous Learning');
 
-    const competencies = Array.from(topicTitles).filter(Boolean);
-    const topics = competencies.map((t, idx) => ({
-      id: `top-v9-${order}-${idx + 1}`,
-      title: t,
-      subtopics: [],
-    }));
+      // Build enriched topics & competencies (filtering N/A items)
+      const topicTitles = new Set<string>(
+        (ov?.competencies || []).filter(c => !isNotApplicableModuleField(c))
+      );
+      if (f.coreTerms && !isNotApplicableModuleField(f.coreTerms)) {
+        for (const pair of parseTerminologyPairs(f.coreTerms).slice(0, 4)) {
+          if (!isNotApplicableModuleField(pair.term)) topicTitles.add(pair.term);
+        }
+      }
+      if (f.aiInDomain && !isNotApplicableModuleField(f.aiInDomain)) {
+        topicTitles.add('AI Applications & Limitations in Domain');
+      }
+      if (f.toolsAndTechniques && !isNotApplicableModuleField(f.toolsAndTechniques)) {
+        topicTitles.add('Workplace Tools, Techniques & Procedures');
+      }
+      if (f.implementationStrategy && !isNotApplicableModuleField(f.implementationStrategy)) {
+        topicTitles.add('Workplace Implementation & Rollout');
+      }
+      if (f.aiGovernanceFramework && !isNotApplicableModuleField(f.aiGovernanceFramework)) {
+        topicTitles.add('AI Governance & Continuous Learning');
+      }
 
-    // Derive specific module objectives from authored Section 3.9 + Section 4 content
-    const objectives: string[] = [];
-    if (ov?.purpose && !ov.purpose.startsWith(`Module ${order}:`)) {
-      objectives.push(ov.purpose);
-    }
-    if (f.problemDefinition) objectives.push(`Define and contextualise ${title}: ${f.problemDefinition.slice(0, 140)}`);
-    if (f.procedureSteps) objectives.push(`Execute standard workplace procedures: ${f.procedureSteps.split('\n')[0].slice(0, 140)}`);
-    if (f.mandatoryDeliverables) objectives.push(`Produce deliverables: ${f.mandatoryDeliverables.split('\n')[0].slice(0, 140)}`);
-    if (objectives.length === 0 && competencies.length > 0) {
-      objectives.push(...competencies.slice(0, 3).map(c => `Apply ${c} in authentic workplace scenarios.`));
-    }
+      const competencies = Array.from(topicTitles).filter(Boolean);
+      const topics = competencies.map((t, idx) => ({
+        id: `top-v9-${order}-${idx + 1}`,
+        title: t,
+        subtopics: [],
+      }));
 
-    // Build planned lessons reflecting authored Section 4 subsections + Section 3.9 topics
-    const lessons: CurriculumLessonPlan[] = [];
-    if (f.problemDefinition || f.workplaceContext || f.coreTerms || f.causesAndFactors) {
-      lessons.push({
-        id: `les-v9-${order}-1`,
-        title: `${title}: Core Concepts & Workplace Context`,
-        durationMinutes: 45,
-        purpose:
-          f.problemDefinition || ov?.purpose || `Establish core domain foundations for ${title}.`,
-        keyTerms: parseTerminologyPairs(f.coreTerms || '').map(p => p.term),
-      });
-    }
-    if (f.aiDemystification || f.aiInDomain || f.aiToolsOverview || f.responsibleAiPrinciples) {
-      lessons.push({
-        id: `les-v9-${order}-${lessons.length + 1}`,
-        title: `${title}: AI Literacy, Tools & Responsible Use`,
-        durationMinutes: 45,
-        purpose: f.aiInDomain || f.aiDemystification || 'Build domain-specific AI literacy and ethical awareness.',
-        keyTerms: splitListItems(f.aiToolsOverview || '').slice(0, 6),
-      });
-    }
-    if (f.toolsAndTechniques || f.procedureSteps || f.roleResponsibilities) {
-      lessons.push({
-        id: `les-v9-${order}-${lessons.length + 1}`,
-        title: `${title}: Tools, Techniques & Step-by-Step Procedures`,
-        durationMinutes: 60,
-        purpose: f.toolsAndTechniques || f.procedureSteps || 'Translate concepts into repeatable workplace procedures.',
-        keyTerms: splitListItems(f.toolsAndTechniques || '').slice(0, 6),
-      });
-    }
-    if (f.workplaceScenarios || f.aiScenarios) {
-      lessons.push({
-        id: `les-v9-${order}-${lessons.length + 1}`,
-        title: `${title}: Applied Workplace & AI Decision Scenarios`,
-        durationMinutes: 60,
-        purpose: 'Analyse realistic operational challenges and verify AI outputs with human engineering judgment.',
-        keyTerms: [],
-      });
-    }
-    if (f.implementationStrategy || f.rolloutMethod || f.mandatoryDeliverables) {
-      lessons.push({
-        id: `les-v9-${order}-${lessons.length + 1}`,
-        title: `${title}: Workplace Rollout, Deliverables & M&E`,
-        durationMinutes: 50,
-        purpose: f.implementationStrategy || f.mandatoryDeliverables || 'Operationalise workflows and audit deliverables.',
-        keyTerms: [],
-      });
-    }
-    if (f.continuousAiLearning || f.aiGovernanceFramework || f.aiFeedbackLoop) {
-      lessons.push({
-        id: `les-v9-${order}-${lessons.length + 1}`,
-        title: `${title}: AI Governance & Continuous Monitoring`,
-        durationMinutes: 40,
-        purpose: f.aiGovernanceFramework || f.continuousAiLearning || 'Maintain human oversight and performance review loops.',
-        keyTerms: [],
-      });
-    }
-    if (f.customBody) {
-      lessons.push({
-        id: `les-v9-${order}-${lessons.length + 1}`,
-        title: `${title}: Specialist Application`,
-        durationMinutes: 60,
-        purpose: f.customBody.split('\n')[0].slice(0, 180),
-        keyTerms: [],
-      });
-    }
+      // Derive specific module objectives from authored Section 3.9 + Section 4 content
+      const objectives: string[] = [];
+      if (ov?.purpose && !ov.purpose.startsWith(`Module ${order}:`)) {
+        objectives.push(ov.purpose);
+      }
+      if (f.problemDefinition && !isNotApplicableModuleField(f.problemDefinition)) {
+        objectives.push(`Define and contextualise ${title}: ${f.problemDefinition.slice(0, 140)}`);
+      }
+      if (f.procedureSteps && !isNotApplicableModuleField(f.procedureSteps)) {
+        objectives.push(`Execute standard workplace procedures: ${f.procedureSteps.split('\n')[0].slice(0, 140)}`);
+      }
+      if (f.mandatoryDeliverables && !isNotApplicableModuleField(f.mandatoryDeliverables)) {
+        objectives.push(`Produce deliverables: ${f.mandatoryDeliverables.split('\n')[0].slice(0, 140)}`);
+      }
+      if (objectives.length === 0 && competencies.length > 0) {
+        objectives.push(...competencies.slice(0, 3).map(c => `Apply ${c} in authentic workplace scenarios.`));
+      }
 
-    if (lessons.length === 0) {
-      if (competencies.length > 0) {
-        competencies.forEach((comp, cIdx) => {
-          lessons.push({
-            id: `les-v9-${order}-${cIdx + 1}`,
-            title: comp,
-            durationMinutes: 45,
-            purpose: `Develop practical capability in ${comp}.`,
-            keyTerms: [comp],
-          });
-        });
-      } else {
+      const buildSpecContext = (parts: Array<[string, string | undefined]>) =>
+        parts
+          .filter(([, val]) => Boolean(val && !isNotApplicableModuleField(val)))
+          .map(([label, val]) => `${label}: ${val}`)
+          .join('\n\n');
+
+      // Build planned lessons reflecting authored Section 4 subsections + Section 3.9 topics
+      const lessons: CurriculumLessonPlan[] = [];
+      if (f.problemDefinition || f.workplaceContext || f.coreTerms || f.causesAndFactors) {
         lessons.push({
           id: `les-v9-${order}-1`,
-          title: `${title} — Core Concepts & Application`,
-          durationMinutes: 60,
-          purpose: ov?.purpose || `Core content for ${title}.`,
-          keyTerms: [],
+          title: `${title}: Core Concepts & Workplace Context`,
+          durationMinutes: 45,
+          purpose:
+            f.problemDefinition || ov?.purpose || `Establish core domain foundations for ${title}.`,
+          keyTerms: parseTerminologyPairs(f.coreTerms || '').map(p => p.term),
+          sourceSpecContext: buildSpecContext([
+            ['Problem Definition', f.problemDefinition],
+            ['Workplace Context', f.workplaceContext],
+            ['Core Concepts & Terminology', f.coreTerms],
+            ['Causes & Contributing Factors', f.causesAndFactors],
+            ['Early Warning Signs', f.warningSigns],
+            ['Organisational Impact', f.organisationalImpact],
+          ]),
+          needsAuthoring: true,
+          needsAuthoringReason: 'Lesson plan seeded from Section 4 template specification inputs.',
         });
       }
-    }
+      if (f.aiDemystification || f.aiInDomain || f.aiToolsOverview || f.responsibleAiPrinciples) {
+        lessons.push({
+          id: `les-v9-${order}-${lessons.length + 1}`,
+          title: `${title}: AI Literacy, Tools & Responsible Use`,
+          durationMinutes: 45,
+          purpose: f.aiInDomain || f.aiDemystification || 'Build domain-specific AI literacy and ethical awareness.',
+          keyTerms: splitListItems(f.aiToolsOverview || '').slice(0, 6),
+          sourceSpecContext: buildSpecContext([
+            ['What AI Is and Is Not', f.aiDemystification],
+            ['How AI Is Used in This Domain', f.aiInDomain],
+            ['Relevant AI Tools', f.aiToolsOverview],
+            ['Responsible & Ethical AI Principles', f.responsibleAiPrinciples],
+          ]),
+          needsAuthoring: true,
+          needsAuthoringReason: 'Lesson plan seeded from Section 4 AI literacy specification inputs.',
+        });
+      }
+      if (f.toolsAndTechniques || f.procedureSteps || f.roleResponsibilities) {
+        lessons.push({
+          id: `les-v9-${order}-${lessons.length + 1}`,
+          title: `${title}: Tools, Techniques & Step-by-Step Procedures`,
+          durationMinutes: 60,
+          purpose: f.toolsAndTechniques || f.procedureSteps || 'Translate concepts into repeatable workplace procedures.',
+          keyTerms: splitListItems(f.toolsAndTechniques || '').slice(0, 6),
+          sourceSpecContext: buildSpecContext([
+            ['Tools & Techniques', f.toolsAndTechniques],
+            ['Step-by-Step Workplace Procedures', f.procedureSteps],
+            ['Role Responsibilities (Manager vs Employee)', f.roleResponsibilities],
+            ['Communication Approaches', f.communicationApproach],
+            ['Support Mechanisms', f.supportMechanisms],
+          ]),
+          needsAuthoring: true,
+          needsAuthoringReason: 'Lesson plan seeded from Section 4 tools/procedures specification inputs.',
+        });
+      }
+      if (f.workplaceScenarios || f.aiScenarios) {
+        lessons.push({
+          id: `les-v9-${order}-${lessons.length + 1}`,
+          title: `${title}: Applied Workplace & AI Decision Scenarios`,
+          durationMinutes: 60,
+          purpose: 'Analyse realistic operational challenges and verify AI outputs before workplace action.',
+          keyTerms: [],
+          sourceSpecContext: buildSpecContext([
+            ['Workplace Scenarios Input', f.workplaceScenarios],
+            ['AI Application Scenarios Input', f.aiScenarios],
+          ]),
+          needsAuthoring: true,
+          needsAuthoringReason: 'Scenario analysis lesson requires full teaching prose and debrief authoring.',
+        });
+      }
+      if (f.implementationStrategy || f.rolloutMethod || f.mandatoryDeliverables) {
+        lessons.push({
+          id: `les-v9-${order}-${lessons.length + 1}`,
+          title: `${title}: Workplace Rollout, Deliverables & M&E`,
+          durationMinutes: 50,
+          purpose: f.implementationStrategy || f.mandatoryDeliverables || 'Operationalise workflows and audit deliverables.',
+          keyTerms: [],
+          sourceSpecContext: buildSpecContext([
+            ['Implementation Strategies', f.implementationStrategy],
+            ['Workplace Rollout Methods', f.rolloutMethod],
+            ['Monitoring & Evaluation', f.monitoringEvaluation],
+            ['Continuous Improvement Practices', f.improvementCycle],
+            ['Mandatory Deliverables', f.mandatoryDeliverables],
+          ]),
+          needsAuthoring: true,
+          needsAuthoringReason: 'Rollout lesson seeded from Section 4 implementation inputs.',
+        });
+      }
+      if (f.continuousAiLearning || f.aiGovernanceFramework || f.aiFeedbackLoop) {
+        lessons.push({
+          id: `les-v9-${order}-${lessons.length + 1}`,
+          title: `${title}: AI Governance & Continuous Monitoring`,
+          durationMinutes: 40,
+          purpose: f.aiGovernanceFramework || f.continuousAiLearning || 'Maintain human oversight and performance review loops.',
+          keyTerms: [],
+          sourceSpecContext: buildSpecContext([
+            ['Continuous AI Learning', f.continuousAiLearning],
+            ['Organisational AI Governance Framework', f.aiGovernanceFramework],
+            ['AI Performance Feedback Loop', f.aiFeedbackLoop],
+            ['Responsible AI Controls (Section 6.2)', templateFieldValues.aiResponsibleUseNotes],
+          ]),
+          needsAuthoring: true,
+          needsAuthoringReason: 'Governance lesson seeded from Section 4/6 inputs.',
+        });
+      }
+      if (f.customBody) {
+        lessons.push({
+          id: `les-v9-${order}-${lessons.length + 1}`,
+          title: `${title}: Specialist Application`,
+          durationMinutes: 60,
+          purpose: f.customBody.split('\n')[0].slice(0, 180),
+          keyTerms: [],
+          sourceSpecContext: f.customBody,
+          needsAuthoring: countTextWords(f.customBody) < 350,
+          ...(countTextWords(f.customBody) < 350
+            ? { needsAuthoringReason: 'Custom module text is under 350 words and requires full lesson expansion.' }
+            : {}),
+        });
+      }
 
-    // Summarize into Stage 1 templateFieldValues
-    const modPedSummary = [
-      f.toolsAndTechniques ? `Tools/Techniques: ${f.toolsAndTechniques}` : '',
-      f.procedureSteps ? `Procedures: ${f.procedureSteps}` : '',
-      f.implementationStrategy ? `Implementation: ${f.implementationStrategy}` : '',
-      f.mandatoryDeliverables ? `Deliverables: ${f.mandatoryDeliverables}` : '',
-      f.customBody ? `${title}: ${f.customBody}` : '',
-    ]
-      .filter(Boolean)
-      .join(' | ');
-    if (modPedSummary) pedagogicalParts.push(`Module ${order} (${title}): ${modPedSummary}`);
+      if (lessons.length === 0) {
+        if (competencies.length > 0) {
+          competencies.forEach((comp, cIdx) => {
+            lessons.push({
+              id: `les-v9-${order}-${cIdx + 1}`,
+              title: comp,
+              durationMinutes: 45,
+              purpose: `Develop practical capability in ${comp}.`,
+              keyTerms: [comp],
+              sourceSpecContext: `Module competency: ${comp}`,
+              needsAuthoring: true,
+              needsAuthoringReason: 'Lesson plan generated from competency heading only.',
+            });
+          });
+        } else {
+          lessons.push({
+            id: `les-v9-${order}-1`,
+            title: `${title} — Core Concepts & Application`,
+            durationMinutes: 60,
+            purpose: ov?.purpose || '',
+            keyTerms: [],
+            sourceSpecContext: ov?.purpose || title,
+            needsAuthoring: true,
+            needsAuthoringReason: 'Lesson plan stub requires full authoring.',
+          });
+        }
+      }
 
-    if (f.workplaceScenarios) {
-      scenarioNotesParts.push(`Module ${order} Workplace Scenarios:\n${f.workplaceScenarios}`);
-    }
-    if (f.aiScenarios) {
-      scenarioNotesParts.push(`Module ${order} AI Scenarios:\n${f.aiScenarios}`);
-    }
+      // Summarize into Stage 1 templateFieldValues
+      const modPedSummary = [
+        f.toolsAndTechniques ? `Tools/Techniques: ${f.toolsAndTechniques}` : '',
+        f.procedureSteps ? `Procedures: ${f.procedureSteps}` : '',
+        f.implementationStrategy ? `Implementation: ${f.implementationStrategy}` : '',
+        f.mandatoryDeliverables ? `Deliverables: ${f.mandatoryDeliverables}` : '',
+        f.customBody ? `${title}: ${f.customBody}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      if (modPedSummary) pedagogicalParts.push(`Module ${order} (${title}): ${modPedSummary}`);
 
-    return {
-      id: ov?.id || `mod-v9-${order}`,
-      order,
-      title,
-      qctoModuleType: 'Standard Module',
-      purpose: ov?.purpose || f.problemDefinition || `Module ${order}: ${title}`,
-      objectives,
-      competencies,
-      topics,
-      lessons,
-    };
-  });
+      if (f.workplaceScenarios) {
+        scenarioNotesParts.push(`Module ${order} Workplace Scenarios:\n${f.workplaceScenarios}`);
+      }
+      if (f.aiScenarios) {
+        scenarioNotesParts.push(`Module ${order} AI Scenarios:\n${f.aiScenarios}`);
+      }
+
+      return {
+        id: ov?.id || `mod-v9-${order}`,
+        order,
+        title,
+        qctoModuleType: 'Standard Module' as const,
+        purpose: ov?.purpose || f.problemDefinition || '',
+        objectives,
+        competencies,
+        topics,
+        lessons,
+      };
+    })
+    .filter((m): m is NonNullable<typeof m> => m !== null)
+    .map((mod, idx) => ({
+      ...mod,
+      order: idx + 1,
+    }));
 
   if (pedagogicalParts.length > 0) {
     templateFieldValues.pedagogicalApproach = pedagogicalParts.join('\n\n');
@@ -2014,21 +2200,28 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
   ];
 
   const domainCaseStudies = isConcreteValue(templateFieldValues.industryCaseStudies)
-    ? splitListItems(templateFieldValues.industryCaseStudies).map((cs, idx) => ({
-        id: `case-v9-${idx + 1}`,
-        title: cs.split(/\s[—–-]\s|:\s/)[0]?.slice(0, 110) || `Industry Case Study ${idx + 1}`,
-        background: cs,
-        analysisQuestions: [
-          'What operational or technical failure risks arise in this case?',
-          'Which human verification and governance controls prevent recurrence?',
-        ],
-        facilitatorNotes: `Imported from Section 2.3 Industry Case Studies: ${cs}`,
-      }))
+    ? splitListItems(templateFieldValues.industryCaseStudies).map((cs, idx) => {
+        const titlePart = cs.split(/\s[—–-]\s|:\s/)[0]?.slice(0, 110) || `Industry Case Study ${idx + 1}`;
+        const hasNarrativeBackground = countTextWords(cs) >= 20 && /[.!?]/.test(cs);
+        return {
+          id: `case-v9-${idx + 1}`,
+          title: titlePart,
+          background: hasNarrativeBackground ? cs : '',
+          analysisQuestions: [],
+          facilitatorNotes: '',
+          needsAuthoring: true,
+          needsAuthoringReason: hasNarrativeBackground
+            ? 'Case study lacks analysis questions and facilitator notes.'
+            : 'Case study is a title/one-line heading only and requires a full background paragraph, analysis questions, and facilitator notes.',
+        };
+      })
     : [];
 
+  const expansionQueue: TemplateImportExpansionStub[] = [];
   const contentModules: GeneratedModuleContent[] = [];
+
   suggestedModules.forEach((mod, modIdx) => {
-    const s4 = sec4ByOrder.get(mod.order);
+    const s4 = sec4ByOrder.get(mod.order) || section4Modules.find(s => s.title.toLowerCase() === mod.title.toLowerCase());
     const f = s4?.fields || {};
     const hasSection4Details = Boolean(s4 && Object.keys(f).length > 0);
     const hasModContentSignals =
@@ -2040,110 +2233,115 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
     const modOutIds = moduleOutcomes.filter(mo => mo.moduleId === mod.id).map(mo => mo.id);
     const genLessons: GeneratedLessonContent[] = mod.lessons.map((planLes, lIdx) => {
       const lowerTitle = planLes.title.toLowerCase();
-      let explanationParts: string[] = [];
-      let practicalApp = templateFieldValues.realWorkplaceApplication || '';
-      let guidedAct = templateFieldValues.aiEnhancedActivities || '';
       let terms = parseTerminologyPairs(f.coreTerms || '');
-      const workedExamples: string[] = [];
-
-      if (lowerTitle.includes('core concepts')) {
-        explanationParts = [
-          f.problemDefinition ? `**Problem Definition**\n${f.problemDefinition}` : '',
-          f.workplaceContext ? `**Workplace Context**\n${f.workplaceContext}` : '',
-          f.causesAndFactors ? `**Causes & Contributing Factors**\n${f.causesAndFactors}` : '',
-          f.warningSigns ? `**Early Warning Signs & Indicators**\n${f.warningSigns}` : '',
-          f.organisationalImpact ? `**Organisational Impact**\n${f.organisationalImpact}` : '',
-        ].filter(Boolean);
-        if (f.warningSigns) workedExamples.push(`Early warning sign diagnostic: ${f.warningSigns}`);
-      } else if (lowerTitle.includes('ai literacy')) {
-        explanationParts = [
-          f.aiDemystification ? `**What AI Is and Is Not**\n${f.aiDemystification}` : '',
-          f.aiInDomain ? `**How AI Is Used in This Domain**\n${f.aiInDomain}` : '',
-          f.aiToolsOverview ? `**Relevant AI Tools**\n${f.aiToolsOverview}` : '',
-          f.responsibleAiPrinciples ? `**Responsible & Ethical AI Principles**\n${f.responsibleAiPrinciples}` : '',
-        ].filter(Boolean);
-        practicalApp = f.aiInDomain || f.aiToolsOverview || practicalApp;
-      } else if (lowerTitle.includes('tools, techniques')) {
-        explanationParts = [
-          f.toolsAndTechniques ? `**Tools & Techniques**\n${f.toolsAndTechniques}` : '',
-          f.procedureSteps ? `**Step-by-Step Workplace Procedures**\n${f.procedureSteps}` : '',
-          f.roleResponsibilities ? `**Role Responsibilities (Manager vs Employee)**\n${f.roleResponsibilities}` : '',
-          f.communicationApproach ? `**Communication Approaches**\n${f.communicationApproach}` : '',
-          f.supportMechanisms ? `**Support Mechanisms**\n${f.supportMechanisms}` : '',
-        ].filter(Boolean);
-        practicalApp = f.procedureSteps || f.toolsAndTechniques || practicalApp;
-        if (f.procedureSteps) workedExamples.push(`Procedure walkthrough: ${f.procedureSteps}`);
-      } else if (lowerTitle.includes('applied workplace & ai decision')) {
-        explanationParts = [
-          f.workplaceScenarios ? `**Workplace Scenarios Overview**\n${f.workplaceScenarios}` : '',
-          f.aiScenarios ? `**AI Application Scenarios**\n${f.aiScenarios}` : '',
-        ].filter(Boolean);
-        guidedAct = f.aiScenarios || f.workplaceScenarios || guidedAct;
-      } else if (lowerTitle.includes('workplace rollout')) {
-        explanationParts = [
-          f.implementationStrategy ? `**Implementation Strategies**\n${f.implementationStrategy}` : '',
-          f.rolloutMethod ? `**Workplace Rollout Methods**\n${f.rolloutMethod}` : '',
-          f.monitoringEvaluation ? `**Monitoring & Evaluation Approach**\n${f.monitoringEvaluation}` : '',
-          f.improvementCycle ? `**Continuous Improvement Practices**\n${f.improvementCycle}` : '',
-          f.mandatoryDeliverables ? `**Mandatory Deliverables (Section 4.3.2)**\n${f.mandatoryDeliverables}` : '',
-        ].filter(Boolean);
-        practicalApp = f.mandatoryDeliverables || f.implementationStrategy || practicalApp;
-        guidedAct = f.mandatoryDeliverables || guidedAct;
-      } else if (lowerTitle.includes('ai governance')) {
-        explanationParts = [
-          f.continuousAiLearning ? `**Continuous AI Learning**\n${f.continuousAiLearning}` : '',
-          f.aiGovernanceFramework ? `**Organisational AI Governance Framework**\n${f.aiGovernanceFramework}` : '',
-          f.aiFeedbackLoop ? `**AI Performance Feedback Loop**\n${f.aiFeedbackLoop}` : '',
-        ].filter(Boolean);
-        if (templateFieldValues.aiResponsibleUseNotes) {
-          explanationParts.push(`**Responsible AI Controls (Section 6.2)**\n${templateFieldValues.aiResponsibleUseNotes}`);
-        }
-      } else if (f.customBody) {
-        explanationParts = [f.customBody];
-      }
-
-      if (explanationParts.length === 0) {
-        explanationParts = [planLes.purpose || `Core instructional material for ${planLes.title}.`];
-      }
-
       if (terms.length === 0 && planLes.keyTerms.length > 0) {
         terms = planLes.keyTerms.map(kt => ({
           term: kt,
-          definition: `Domain term introduced in ${mod.title}.`,
+          definition: '',
+          needsAuthoring: true,
         }));
       }
 
-      return {
-        id: `gen-les-v9-${mod.order}-${lIdx + 1}`,
+      // Template spec fields (Procedures, Tools & Techniques, Implementation Strategies, etc.)
+      // are preserved in sourceSpecContext as author INPUT — never pasted as the lesson body
+      // or duplicated across Worked Example, Practical Application, and Guided Activity.
+      const specContext = planLes.sourceSpecContext || '';
+      const isCustomNarrativeLesson = lowerTitle.includes('specialist application') && Boolean(f.customBody);
+      const customExplanation = isCustomNarrativeLesson ? f.customBody : '';
+      const hasFullExplanation = countTextWords(customExplanation) >= 350;
+      const needsAuthoring = !hasFullExplanation;
+      const lessonId = `gen-les-v9-${mod.order}-${lIdx + 1}`;
+
+      const lessonObj: GeneratedLessonContent = {
+        id: lessonId,
         lessonPlanId: planLes.id,
         outcomeIds: planLes.outcomeIds || modOutIds,
         title: planLes.title,
         durationMinutes: planLes.durationMinutes,
-        explanation: explanationParts.join('\n\n'),
+        explanation: customExplanation,
         keyTerminology: terms,
-        workedExamples:
-          workedExamples.length > 0
-            ? workedExamples
-            : [`Applied workplace example grounded in ${mod.title}: ${planLes.purpose}`],
-        practicalApplication:
-          practicalApp || `Apply ${planLes.title} in day-to-day ${brief.industryDomain || 'workplace'} operations.`,
-        guidedActivity:
-          guidedAct ||
-          `Complete the guided workplace exercise for ${planLes.title} and document human verification checks.`,
+        workedExamples: [],
+        practicalApplication: '',
+        guidedActivity: '',
         sourceClaims: [],
         editStatus: 'human_edited',
+        sourceSpecContext: specContext || planLes.purpose || '',
+        needsAuthoring,
+        ...(needsAuthoring
+          ? {
+              needsAuthoringReason: isCustomNarrativeLesson
+                ? 'Custom module summary is brief (<350 words) and requires full lesson authoring.'
+                : 'Section 4 specification fields captured as author input; full lesson body, worked examples, and exercises require authoring.',
+            }
+          : {}),
       };
+
+      if (needsAuthoring) {
+        expansionQueue.push({
+          targetType: 'lesson',
+          moduleId: mod.id,
+          moduleOrder: mod.order,
+          targetId: lessonId,
+          title: planLes.title,
+          reason: lessonObj.needsAuthoringReason || 'Lesson stub requires full authoring.',
+          templateFieldContext: specContext || planLes.purpose || mod.purpose || '',
+        });
+      }
+
+      for (const kt of terms) {
+        if (kt.needsAuthoring || !kt.definition.trim()) {
+          expansionQueue.push({
+            targetType: 'key_term',
+            moduleId: mod.id,
+            moduleOrder: mod.order,
+            targetId: `${lessonId}::${kt.term}`,
+            title: kt.term,
+            reason: 'Key term lacks a domain-specific definition.',
+            templateFieldContext: specContext || mod.purpose || mod.title,
+          });
+        }
+      }
+
+      return lessonObj;
     });
 
     const modScenarios: GeneratedScenarioContent[] = [
       ...parseScenariosFromBlock(f.workplaceScenarios || '', 'Workplace'),
       ...parseScenariosFromBlock(f.aiScenarios || '', 'AI Application'),
     ];
+    for (const sc of modScenarios) {
+      if (sc.needsAuthoring) {
+        expansionQueue.push({
+          targetType: 'scenario',
+          moduleId: mod.id,
+          moduleOrder: mod.order,
+          targetId: sc.id,
+          title: sc.title,
+          reason: sc.needsAuthoringReason || 'Scenario stub requires authoring.',
+          templateFieldContext: [sc.situation, sc.decisionPrompt, f.workplaceScenarios, f.aiScenarios]
+            .filter(Boolean)
+            .join('\n'),
+        });
+      }
+    }
 
     const modCaseStudies =
       modIdx === 0 || mod.order === 2
         ? domainCaseStudies.map(c => ({ ...c, id: `${c.id}-m${mod.order}` }))
         : [];
+    for (const cs of modCaseStudies) {
+      if (cs.needsAuthoring) {
+        expansionQueue.push({
+          targetType: 'case_study',
+          moduleId: mod.id,
+          moduleOrder: mod.order,
+          targetId: cs.id,
+          title: cs.title,
+          reason: cs.needsAuthoringReason || 'Case study stub requires authoring.',
+          templateFieldContext: cs.background || templateFieldValues.industryCaseStudies || cs.title,
+        });
+      }
+    }
 
     contentModules.push({
       id: `gen-mod-v9-${mod.order}`,
@@ -2154,7 +2352,7 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
         [mod.purpose, f.problemDefinition, f.workplaceContext]
           .filter(Boolean)
           .slice(0, 2)
-          .join('\n\n') || `Module ${mod.order}: ${mod.title}`,
+          .join('\n\n') || '',
       learningObjectives: mod.objectives,
       lessons: genLessons,
       workplaceCaseStudies: modCaseStudies,
@@ -2164,7 +2362,7 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
         f.mandatoryDeliverables ||
         f.organisationalImpact ||
         mod.purpose ||
-        `Completed Module ${mod.order}: ${mod.title}.`,
+        '',
       furtherLearningResources: furtherRefs,
       editStatus: 'human_edited',
       lastGeneratedAt: nowIso,
@@ -2223,6 +2421,7 @@ function parseMasterV9OfficialDocx(extractedText: string): ParsedFilledTemplateR
     outcomes,
     assessments,
     content,
+    expansionQueue,
     populatedCount:
       briefCount +
       sources.length +
@@ -2327,13 +2526,14 @@ export function parseFilledTemplateTextDeterministically(
       const modDurationRaw = (segments[i + 3] || '').trim();
 
       if (isPlaceholderValue(modTitle)) continue;
+      if (isNotApplicableModuleField(modTitle) || isNotApplicableModuleField(modTopicsRaw)) continue;
 
       const topicList = isPlaceholderValue(modTopicsRaw)
         ? []
         : modTopicsRaw
             .split(/[\n,;]+/)
             .map(s => s.trim())
-            .filter(Boolean);
+            .filter(s => Boolean(s) && !isNotApplicableModuleField(s));
 
       const minsMatch = modDurationRaw.match(/(\d+)\s*(min|hour|hr)/i);
       let durationMinutes = 60;
@@ -2342,36 +2542,38 @@ export function parseFilledTemplateTextDeterministically(
         durationMinutes = minsMatch[2].toLowerCase().startsWith('h') ? n * 60 : n;
       }
 
+      const nextOrder = suggestedModules.length + 1;
       suggestedModules.push({
-        id: `mod-doc-${order}`,
-        order,
+        id: `mod-doc-${nextOrder}`,
+        order: nextOrder,
         title: modTitle,
         qctoModuleType: 'Standard Module',
-        purpose:
-          topicList.length > 0 ? `Cover ${topicList.join(', ')}` : `Module ${order}: ${modTitle}`,
+        purpose: topicList.length > 0 ? `Cover ${topicList.join(', ')}` : '',
         objectives: [],
         competencies: topicList,
         topics: topicList.map((t, tIdx) => ({
-          id: `top-doc-${order}-${tIdx + 1}`,
+          id: `top-doc-${nextOrder}-${tIdx + 1}`,
           title: t,
           subtopics: [],
         })),
         lessons:
           topicList.length > 0
             ? topicList.map((t, lIdx) => ({
-                id: `les-doc-${order}-${lIdx + 1}`,
+                id: `les-doc-${nextOrder}-${lIdx + 1}`,
                 title: t,
                 durationMinutes: Math.max(15, Math.round(durationMinutes / topicList.length)),
                 purpose: `Develop practical understanding and workplace capability in ${t}.`,
                 keyTerms: [t],
+                needsAuthoring: true,
               }))
             : [
                 {
-                  id: `les-doc-${order}-1`,
+                  id: `les-doc-${nextOrder}-1`,
                   title: `${modTitle} — Core Concepts & Application`,
                   durationMinutes,
                   purpose: `Core instruction for ${modTitle}.`,
                   keyTerms: [],
+                  needsAuthoring: true,
                 },
               ],
       });

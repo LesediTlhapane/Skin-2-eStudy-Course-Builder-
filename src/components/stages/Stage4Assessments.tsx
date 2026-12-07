@@ -11,16 +11,24 @@ import {
 } from 'lucide-react';
 import type {
   AIProvider,
+  AlignmentFlag,
   AssessmentItem,
   AssessmentItemType,
   CourseProject,
+  TemplateImportExpansionStub,
 } from '../../types';
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
-import { apiFetchWithAiBackup, formatAiErrorMessage } from '../../utils/apiClient';
+import {
+  apiFetchWithAiBackup,
+  compactProjectForApi,
+  formatAiErrorMessage,
+} from '../../utils/apiClient';
 import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
 import { generateUniqueId } from '../../utils/id';
+import { validateAssessmentStrategyContract } from '../../utils/aiOutputValidation';
 import {
   autoFixStage4Assessments,
+  fixSingleAlignmentFlag,
   hasStage4WeightMismatch,
   rebalanceRubricWeights,
   rebalanceStage4Weights,
@@ -62,6 +70,7 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   onApproveAndContinue,
 }) => {
   const [isDesigning, setIsDesigning] = useState(false);
+  const [isExpandingStubs, setIsExpandingStubs] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
@@ -101,6 +110,10 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   const weightMismatch = useMemo(
     () => hasStage4WeightMismatch(assessments),
     [assessments]
+  );
+  const strategyContract = useMemo(
+    () => validateAssessmentStrategyContract(assessments, project.brief),
+    [assessments, project.brief]
   );
 
   const updateAssessments = (patch: Partial<typeof assessments>) => {
@@ -302,14 +315,140 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   const criticalFlags = liveFlags.filter(f => f.severity === 'critical');
   const canApprove = !readOnly && assessments.items.length > 0 && criticalFlags.length === 0;
 
-  const handleAutoLinkAlignment = (createStarterIfEmpty = false) => {
+  const stage5Stubs = useMemo<TemplateImportExpansionStub[]>(() => {
+    const stubs: TemplateImportExpansionStub[] = [];
+    for (const cm of project.content?.modules || []) {
+      const pm = project.curriculum?.modules?.find(m => m.id === cm.moduleId);
+      const moduleOrder = pm?.order ?? cm.moduleNumber;
+      for (const gl of cm.lessons || []) {
+        if (gl.needsAuthoring) {
+          stubs.push({
+            targetType: 'lesson',
+            moduleId: cm.moduleId,
+            moduleOrder,
+            targetId: gl.id,
+            title: gl.title,
+            reason: gl.needsAuthoringReason || 'Imported template lesson stub requires full authoring.',
+            templateFieldContext: gl.sourceSpecContext || pm?.purpose || cm.title,
+          });
+        }
+        for (const kt of gl.keyTerminology || []) {
+          if (kt.needsAuthoring) {
+            stubs.push({
+              targetType: 'key_term',
+              moduleId: cm.moduleId,
+              moduleOrder,
+              targetId: `${gl.id}::${kt.term}`,
+              title: kt.term,
+              reason: 'Key term stub requires plain-language definition.',
+              templateFieldContext: gl.title,
+            });
+          }
+        }
+      }
+      for (const sc of cm.scenarios || []) {
+        if (sc.needsAuthoring) {
+          stubs.push({
+            targetType: 'scenario',
+            moduleId: cm.moduleId,
+            moduleOrder,
+            targetId: sc.id,
+            title: sc.title,
+            reason: sc.needsAuthoringReason || 'Scenario stub requires full situation and model debrief.',
+            templateFieldContext: pm?.purpose || cm.title,
+          });
+        }
+      }
+      for (const cs of cm.workplaceCaseStudies || []) {
+        if (cs.needsAuthoring) {
+          stubs.push({
+            targetType: 'case_study',
+            moduleId: cm.moduleId,
+            moduleOrder,
+            targetId: cs.id,
+            title: cs.title,
+            reason: cs.needsAuthoringReason || 'Case study stub requires background and facilitator guide.',
+            templateFieldContext: pm?.purpose || cm.title,
+          });
+        }
+      }
+    }
+    return stubs;
+  }, [project.content, project.curriculum]);
+
+  const handleAutoLinkAlignment = (createStarterIfEmpty = false, alignTo100 = false) => {
     if (readOnly) return;
+    setErrorMsg(null);
     onUpdateProject(prev =>
       autoFixStage4Assessments(prev, {
         createStarterIfEmpty,
         rebalanceWeights: true,
+        alignTo100,
       })
     );
+  };
+
+  const handleFixSingleFlag = (flag: AlignmentFlag) => {
+    if (readOnly) return;
+    setErrorMsg(null);
+    onUpdateProject(prev => fixSingleAlignmentFlag(prev, flag));
+  };
+
+  const handleExpandStage5Stubs = async () => {
+    if (readOnly || isExpandingStubs || stage5Stubs.length === 0) return;
+    setIsExpandingStubs(true);
+    setErrorMsg(null);
+    setBackupNotice(null);
+    try {
+      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+        '/api/v2/templates/expand-stubs',
+        {
+          project: compactProjectForApi(project),
+          expansionQueue: stage5Stubs,
+          provider: selectedProvider,
+          model: selectedModel,
+        }
+      );
+      if (!res.ok || !data?.success || !data?.updatedContent) {
+        throw new Error(
+          formatAiErrorMessage(
+            res,
+            data,
+            usedBackupModel,
+            'Stub expansion failed. Existing lessons and assessments were preserved.'
+          )
+        );
+      }
+      onUpdateProject(
+        prev => {
+          const updated: CourseProject = {
+            ...prev,
+            content: {
+              ...prev.content,
+              ...data.updatedContent,
+              modules: data.updatedContent.modules || prev.content.modules,
+              approval: { approved: false },
+            },
+          };
+          return autoFixStage4Assessments(updated, {
+            createStarterIfEmpty: true,
+            rebalanceWeights: true,
+            alignTo100: true,
+          });
+        },
+        {
+          trigger: 'ai_generation',
+          summary: `Expanded ${data.expandedCount || stage5Stubs.length} Stage 5 stub(s) from Stage 4 alignment panel`,
+        }
+      );
+      setBackupNotice(
+        `Expanded ${data.expandedCount || 0} Stage 5 stub(s) with AI and refreshed 3-way alignment.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to expand Stage 5 stubs right now.');
+    } finally {
+      setIsExpandingStubs(false);
+    }
   };
 
   const handleRebalanceWeights = () => {
@@ -605,6 +744,61 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
             </div>
           );
         })()}
+
+        {assessments.items.length > 0 && (
+          <div className="p-3 rounded-lg bg-surface border border-slate-200 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold text-primary">Assessment Strategy Contract Status</span>
+              <span
+                className={`px-2 py-0.5 rounded font-bold text-[11px] ${
+                  strategyContract.passed
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                }`}
+              >
+                {strategyContract.passed
+                  ? 'All Strategy Contract Checks Passed'
+                  : `${strategyContract.violations.length} Contract Gap(s) Detected`}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+              {[
+                { label: 'Scenario MCQs (≥10)', ok: strategyContract.scenarioMcqCount >= 10 },
+                { label: 'Practical Tasks (≥2)', ok: strategyContract.practicalTaskCount >= 2 },
+                {
+                  label: '4-Criterion Rubrics',
+                  ok: !strategyContract.violations.some(i => i.toLowerCase().includes('rubric')),
+                },
+                { label: 'Capstone Synthesis', ok: strategyContract.hasCapstoneSynthesis },
+                {
+                  label: '100% Weight Math',
+                  ok:
+                    assessments.knowledgeWeightPercent + assessments.practicalWeightPercent === 100 &&
+                    !strategyContract.violations.some(i => i.toLowerCase().includes('weighting')),
+                },
+              ].map(chk => (
+                <div
+                  key={chk.label}
+                  className={`px-2.5 py-1.5 rounded border font-semibold flex items-center gap-1.5 ${
+                    chk.ok
+                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50/70 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${chk.ok ? 'text-emerald-600' : 'text-amber-500'}`} />
+                  <span className="truncate">{chk.label}</span>
+                </div>
+              ))}
+            </div>
+            {!strategyContract.passed && (
+              <ul className="list-disc pl-4 text-[11px] text-amber-900 space-y-0.5">
+                {strategyContract.violations.map((issue, idx) => (
+                  <li key={idx}>{issue}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </section>
 
       {/* 3-Way Alignment Score & Constructive Alignment Matrix */}
@@ -617,7 +811,7 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
             <p className="text-xs text-slate-500 mt-0.5">{alignmentReport.explanation}</p>
             <p className="text-[11px] text-slate-400 mt-0.5">{alignmentReport.disclaimer}</p>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <div
               className={`px-3.5 py-2 rounded-lg border text-right ${
                 alignmentReport.scorePercent >= 85 && criticalFlags.length === 0
@@ -632,6 +826,15 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                 {alignmentReport.scorePercent}%
               </div>
             </div>
+            {!readOnly && (alignmentReport.scorePercent < 100 || liveFlags.length > 0 || weightMismatch) && (
+              <button
+                type="button"
+                onClick={() => handleAutoLinkAlignment(true, true)}
+                className="px-3 py-2 text-xs font-bold bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent rounded-lg cursor-pointer"
+              >
+                Auto-Align Course to 100%
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowLessonLinker(v => !v)}
@@ -785,42 +988,105 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
           </table>
         </div>
 
-        {(liveFlags.length > 0 || weightMismatch) && (
+        {(liveFlags.length > 0 || weightMismatch || stage5Stubs.length > 0) && (
           <div className="space-y-2 pt-2">
-            {(criticalFlags.length > 0 || weightMismatch) && !readOnly && (
-              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
+            {(criticalFlags.length > 0 || weightMismatch || liveFlags.length > 0) && !readOnly && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border text-xs ${
+                  criticalFlags.length > 0 || weightMismatch
+                    ? 'bg-red-50 border-red-200 text-red-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
                 <span>
                   {criticalFlags.length > 0 ? (
                     <>
-                      <strong>{criticalFlags.length} critical alignment / integrity issue(s)</strong> block Stage 4 approval. Click <strong>Auto-Fix Critical Issues</strong> to repair stale links, untaught lessons, missing MCQ keys, and weightings.
+                      <strong>{criticalFlags.length} critical alignment / integrity issue(s)</strong> block Stage 4 approval. Click <strong>Auto-Fix Critical Issues</strong> to repair stale links, untaught lessons, missing MCQ keys, synthetic coverage markers, and weightings.
+                    </>
+                  ) : weightMismatch ? (
+                    <>
+                      <strong>Weighting mismatch detected:</strong> Rebalance item weights so Knowledge + Practical splits equal 100%.
                     </>
                   ) : (
                     <>
-                      <strong>Weighting mismatch detected:</strong> Rebalance item weights so Knowledge + Practical splits equal 100%.
+                      <strong>{liveFlags.length} alignment advisory warning(s)</strong> can be resolved automatically to bring 3-way alignment to 100%.
                     </>
                   )}
                 </span>
                 <button
                   type="button"
-                  onClick={() => handleAutoLinkAlignment(true)}
+                  onClick={() => handleAutoLinkAlignment(true, true)}
                   className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent text-[11px] font-bold shrink-0 cursor-pointer"
                 >
-                  Auto-Fix Critical Issues
+                  {criticalFlags.length > 0 ? 'Auto-Fix Critical Issues' : 'Auto-Align to 100%'}
                 </button>
               </div>
             )}
-            {liveFlags.map(flag => (
-              <div
-                key={flag.id}
-                className={`px-3 py-2 rounded-lg text-xs border ${
-                  flag.severity === 'critical'
-                    ? 'bg-red-50 border-red-200 text-red-800'
-                    : 'bg-amber-50 border-amber-200 text-amber-800'
-                }`}
-              >
-                <strong>[{flag.severity.toUpperCase()}]</strong> {flag.message}
+
+            {stage5Stubs.length > 0 && !readOnly && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">
+                <span>
+                  <strong>{stage5Stubs.length} imported Stage 5 stub item(s)</strong> require AI authoring before they can satisfy outcome coverage. Expand them with AI without losing curriculum fidelity.
+                </span>
+                <button
+                  type="button"
+                  disabled={isExpandingStubs}
+                  onClick={handleExpandStage5Stubs}
+                  className="px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast text-[11px] font-bold shrink-0 flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isExpandingStubs ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isExpandingStubs
+                      ? 'Expanding Stubs...'
+                      : `Expand ${stage5Stubs.length} Stage 5 Stub(s) with AI`}
+                  </span>
+                </button>
               </div>
-            ))}
+            )}
+
+            {liveFlags.map(flag => {
+              const isStubFlag =
+                flag.id.startsWith('flag-unauthored-lesson-') ||
+                (flag.category === 'untaught_outcome' && stage5Stubs.length > 0);
+              return (
+                <div
+                  key={flag.id}
+                  className={`px-3 py-2 rounded-lg text-xs border flex flex-wrap items-center justify-between gap-2 ${
+                    flag.severity === 'critical'
+                      ? 'bg-red-50 border-red-200 text-red-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  }`}
+                >
+                  <span>
+                    <strong>[{flag.severity.toUpperCase()}]</strong> {flag.message}
+                  </span>
+                  {!readOnly && (
+                    isStubFlag && stage5Stubs.length > 0 ? (
+                      <button
+                        type="button"
+                        disabled={isExpandingStubs}
+                        onClick={handleExpandStage5Stubs}
+                        className="px-2.5 py-1 rounded bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        {isExpandingStubs ? 'Expanding...' : 'Expand Stubs with AI'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleFixSingleFlag(flag)}
+                        className="px-2.5 py-1 rounded bg-white hover:bg-slate-50 border border-current text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Fix Issue
+                      </button>
+                    )
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>

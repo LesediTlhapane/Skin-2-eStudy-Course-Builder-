@@ -86,6 +86,49 @@ function para(text: string, boldPrefix?: string): Paragraph {
   return new Paragraph({ spacing: { after: 100 }, children });
 }
 
+export const UNVERIFIED_SOURCES_WATERMARK_TEXT =
+  'UNVERIFIED SOURCES — SME VALIDATION REQUIRED: One or more registered sources have not been marked VERIFIED (or the Source Register is empty). Confirm factual, statutory, and technical claims with a qualified SME before learner release.';
+
+export function hasUnverifiedSourcesForExport(project: CourseProject): boolean {
+  const sources = project.sources || [];
+  if (sources.length === 0) return true;
+  return sources.some(s => s.verificationStatus !== 'VERIFIED');
+}
+
+function buildDocxUnverifiedBanner(): Table {
+  return new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    rows: [
+      new TableRow({
+        children: [
+          new TableCell({
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: 'FEF3C7' },
+            borders: {
+              top: { style: BorderStyle.SINGLE, size: 8, color: 'D97706' },
+              bottom: { style: BorderStyle.SINGLE, size: 8, color: 'D97706' },
+              left: { style: BorderStyle.SINGLE, size: 8, color: 'D97706' },
+              right: { style: BorderStyle.SINGLE, size: 8, color: 'D97706' },
+            },
+            margins: { top: 100, bottom: 100, left: 140, right: 140 },
+            children: [
+              new Paragraph({
+                children: [
+                  new TextRun({
+                    text: UNVERIFIED_SOURCES_WATERMARK_TEXT,
+                    bold: true,
+                    size: 20,
+                    color: '92400E',
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
 function accreditationDisclaimerParagraph(project: CourseProject): Paragraph {
   const sa = project.brief.saCompliance;
   const note = sa?.enabled
@@ -293,12 +336,18 @@ function buildDocxChildren(
   const children: Array<Paragraph | Table> = [
     buildDocxBrandCoverHeader(project, type, brand),
     new Paragraph({ spacing: { after: 140 }, children: [] }),
+  ];
+  if (hasUnverifiedSourcesForExport(project)) {
+    children.push(buildDocxUnverifiedBanner());
+    children.push(new Paragraph({ spacing: { after: 120 }, children: [] }));
+  }
+  children.push(
     para(project.brief.industryDomain, 'Industry / Domain'),
     para(project.brief.targetAudience, 'Target Audience'),
     para(project.brief.estimatedDuration, 'Estimated Duration'),
     para(project.brief.language, 'Language'),
     accreditationDisclaimerParagraph(project),
-  ];
+  );
 
   if (type === 'complete_course') {
     children.push(h1('1. Course Brief & Workplace Specification'));
@@ -1123,6 +1172,7 @@ export function buildDeliverableHtmlDocument(
   th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }
   th { background: #${primaryHex}; color: #ffffff; }
   .page-break { page-break-before: always; }
+  .unverified-banner { border: 2px solid #d97706; background: #fef3c7; color: #92400e; padding: 10px 14px; border-radius: 6px; font-weight: 700; font-size: 13px; margin: 0 0 18px; }
   @media print { * { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
 </style>
 </head>
@@ -1137,6 +1187,11 @@ export function buildDeliverableHtmlDocument(
       </div>
     </div>
   </header>
+  ${
+    hasUnverifiedSourcesForExport(project)
+      ? `<div class="unverified-banner">${escapeHtml(UNVERIFIED_SOURCES_WATERMARK_TEXT)}</div>`
+      : ''
+  }
   ${bodyHtml}
 </body>
 </html>`;

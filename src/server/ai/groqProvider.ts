@@ -432,6 +432,8 @@ export class GroqProvider implements AIProviderAdapter {
       try {
         const completion = await Promise.race([callPromise, timeoutPromise]);
         const text = completion.choices?.[0]?.message?.content || '';
+        const finishReason =
+          String(completion.choices?.[0]?.finish_reason || '').trim() || undefined;
         if (!text.trim()) {
           throw new Error('Groq returned an empty response.');
         }
@@ -439,6 +441,7 @@ export class GroqProvider implements AIProviderAdapter {
           text,
           provider: 'groq' as const,
           model,
+          finishReason,
           failoverUsed: isBackupAttempt,
           triedModels: Array.from(triedModels),
           durationMs: Date.now() - startTime,

@@ -40,6 +40,11 @@ export class AIUnavailableError extends Error {
   }
 }
 
+export function isFinishReasonTruncated(finishReason?: string | null): boolean {
+  const normalized = String(finishReason || '').trim().toUpperCase();
+  return normalized === 'LENGTH' || normalized === 'MAX_TOKENS' || normalized === 'MAX_OUTPUT_TOKENS';
+}
+
 class AIRouter {
   private adapters: Map<AIProvider, AIProviderAdapter> = new Map();
   private backupAdaptersOverride: AIProviderAdapter[] | null = null;
@@ -70,9 +75,19 @@ class AIRouter {
     return candidates.filter(a => a && a.provider !== excludeProvider && a.isConfigured());
   }
 
-  public resolveProvider(requested?: AIProvider): AIProvider {
+  public resolveProvider(
+    requested?: AIProvider,
+    taskCategory?: AIRequest['taskCategory']
+  ): AIProvider {
     if (requested && this.adapters.has(requested) && this.adapters.get(requested)!.isConfigured()) {
       return requested;
+    }
+    if (
+      !requested &&
+      (taskCategory === 'long_form_content' || taskCategory === 'qa') &&
+      this.adapters.get('gemini')?.isConfigured()
+    ) {
+      return 'gemini';
     }
     return 'groq';
   }
@@ -91,16 +106,69 @@ class AIRouter {
     }
   }
 
+  private async recoverTruncatedResponse(
+    adapter: AIProviderAdapter,
+    provider: AIProvider,
+    model: string,
+    request: AIRequest,
+    initialResponse: AIResponse
+  ): Promise<AIResponse> {
+    // Attempt 1: If Groq truncated and Gemini is configured, escalate to Gemini with expanded token/timeout budget
+    const geminiAdapter = this.adapters.get('gemini');
+    if (provider !== 'gemini' && geminiAdapter?.isConfigured() && !request.preferBackupModel) {
+      try {
+        return await geminiAdapter.execute({
+          ...request,
+          provider: 'gemini',
+          model: getDefaultModelForProvider('gemini'),
+          maxTokens: Math.max(request.maxTokens || 8192, 16384),
+          timeoutMs: Math.max(request.timeoutMs || 45000, 65000),
+          preferBackupModel: false,
+        });
+      } catch {
+        // Fall through to continuation on same adapter
+      }
+    }
+
+    // Attempt 2: Continuation/expanded-budget retry on same provider
+    const expandedTokens =
+      provider === 'gemini'
+        ? Math.min(Math.max((request.maxTokens || 8192) * 2, 16384), 32768)
+        : Math.min(Math.max((request.maxTokens || 3200) * 2, 6000), 8192);
+
+    const continuationPrompt =
+      request.responseFormat === 'json'
+        ? `${request.prompt}\n\nIMPORTANT: The previous output was truncated before finishing cleanly. Return the COMPLETE, unabbreviated, valid JSON object from start to finish without omitting any closing braces or required fields.`
+        : `${request.prompt}\n\n[Continue cleanly from where the previous output stopped without repeating earlier paragraphs:]\n${initialResponse.text.slice(-500)}`;
+
+    const cont = await adapter.execute({
+      ...request,
+      provider,
+      model,
+      prompt: continuationPrompt,
+      maxTokens: expandedTokens,
+      timeoutMs: Math.max(request.timeoutMs || 40000, provider === 'gemini' ? 75000 : 45000),
+    });
+
+    if (request.responseFormat !== 'json') {
+      return {
+        ...cont,
+        text: `${initialResponse.text}\n${cont.text}`.trim(),
+      };
+    }
+    return cont;
+  }
+
   public async execute(request: AIRequest): Promise<AIResponse> {
     const usageCtx = aiUsageContextStorage.getStore();
     const preferBackupModel = Boolean(request.preferBackupModel || usageCtx?.preferBackupModel);
-    const provider = this.resolveProvider(request.provider);
+    const provider = this.resolveProvider(request.provider, request.taskCategory);
     const adapter = this.getAdapter(provider);
 
     // Validate model config up front — invalid/deprecated model configs fail fast cleanly
     const validatedPrimaryModel =
-      provider === 'groq'
-        ? validateModelSelection('groq', request.model)
+      provider === 'groq' || provider === 'gemini'
+        ? validateModelSelection(provider, request.model)
         : request.model?.trim() || getDefaultModelForProvider(provider);
 
     const model =
@@ -109,13 +177,28 @@ class AIRouter {
         : validatedPrimaryModel;
 
     try {
-      const response = await adapter.execute({
+      let response = await adapter.execute({
         ...request,
         preferBackupModel,
         failedPrimaryModel: preferBackupModel ? validatedPrimaryModel : request.failedPrimaryModel,
         provider,
         model,
       });
+
+      if (isFinishReasonTruncated(response.finishReason)) {
+        try {
+          response = await this.recoverTruncatedResponse(
+            adapter,
+            provider,
+            model,
+            request,
+            response
+          );
+        } catch {
+          // Preserve initial response if continuation retry hits transient limit; caller validates JSON
+        }
+      }
+
       this.recordTelemetry(usageCtx, response);
       return response;
     } catch (primaryErr: any) {
@@ -138,7 +221,10 @@ class AIRouter {
             provider: backupAdapter.provider,
             model: undefined,
             preferBackupModel: true,
-            timeoutMs: Math.min(request.timeoutMs || 20000, 24000),
+            timeoutMs:
+              backupAdapter.provider === 'gemini'
+                ? Math.min(Math.max(request.timeoutMs || 45000, 20000), 85000)
+                : Math.min(request.timeoutMs || 20000, 24000),
           });
           const enriched: AIResponse = {
             ...backupResponse,

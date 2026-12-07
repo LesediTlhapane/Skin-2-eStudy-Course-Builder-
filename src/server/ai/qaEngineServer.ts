@@ -25,6 +25,12 @@ import {
   getUnresolvedComplianceRequirements,
 } from '../../utils/complianceGovernance.js';
 import { generateUniqueId } from '../../utils/id.js';
+import {
+  buildCompliancePackPromptBlock,
+  buildDomainTechnicalAccuracyBlock,
+  isTechnicalMLDomain,
+  resolveCompliancePackForBrief,
+} from '../../data/compliancePacks.js';
 
 export function computeAssessmentAlignmentFlags(project: CourseProject): AlignmentFlag[] {
   return computeFullAlignmentReport(project).flags;
@@ -80,11 +86,12 @@ function applyDeterministicDimensionCaps(
         hasIdPrefix(params.blockingErrors, 'unsupported-regulated') ||
         hasIdPrefix(params.blockingErrors, 'unverified-accreditation-claim');
       const hasMissingDisclaimer = hasIdPrefix(params.warnings, 'missing-legal-disclaimer');
+      const hasPackCoverageGap = hasIdPrefix(params.warnings, 'marketing-pack');
       const hasUnresolvedCompliance = hasIdPrefix(params.warnings, 'unresolved-compliance-fields');
       if (hasCriticalReg) {
         capAt(42, 'Score capped due to critical statutory/POPIA/PEPUDA misattributions or unverified accreditation claims.');
-      } else if (hasMissingDisclaimer) {
-        capAt(68, 'Score capped because legal/regulatory topics lack an educational non-legal-advice disclaimer.');
+      } else if (hasMissingDisclaimer || hasPackCoverageGap) {
+        capAt(68, 'Score capped because legal/regulatory topics lack an educational non-legal-advice disclaimer or required compliance-pack coverage.');
       } else if (hasUnresolvedCompliance) {
         capAt(74, 'Score capped because regulatory/accreditation requirements remain To Be Confirmed or Require SME Validation.');
       }
@@ -92,8 +99,10 @@ function applyDeterministicDimensionCaps(
     }
     case 'factual_accuracy': {
       const hasUnverifiedStats = hasIdPrefix(params.warnings, 'unverified-stat');
-      if (params.unsupportedClaims > 0) {
-        capAt(48, 'Score capped due to explicitly tagged UNSUPPORTED factual claims.');
+      const hasPlaceholderContent = hasIdPrefix(params.blockingErrors, 'blk-placeholder-content-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-generic-term-');
+      if (params.unsupportedClaims > 0 || hasPlaceholderContent) {
+        capAt(48, 'Score capped due to explicitly tagged UNSUPPORTED claims or unresolved placeholder/generic terms.');
       } else if (hasUnverifiedStats) {
         capAt(56, 'Score capped due to unverified financial/statistical case-study claims lacking verified citations or hypothetical labels.');
       }
@@ -113,13 +122,23 @@ function applyDeterministicDimensionCaps(
       break;
     }
     case 'technical_accuracy': {
-      const hasCritTech = hasIdPrefix(params.blockingErrors, 'tech-');
-      const hasWarnTech = hasIdPrefix(params.warnings, 'tech-');
+      const hasCritTech =
+        hasIdPrefix(params.blockingErrors, 'tech-') ||
+        hasIdPrefix(params.blockingErrors, 'crit-genai-overclaim');
+      const hasWarnTech =
+        hasIdPrefix(params.warnings, 'tech-') ||
+        hasIdPrefix(params.warnings, 'warn-tech-inappropriate-ml-jargon') ||
+        hasIdPrefix(params.warnings, 'warn-unsupported-framework-claim');
       const hasTermConflict = hasIdPrefix(params.warnings, 'term-conflict');
+      const hasGenericOrPlaceholder =
+        hasIdPrefix(params.blockingErrors, 'blk-generic-term-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-placeholder-content-');
       if (hasCritTech) {
-        capAt(45, 'Score capped due to critical AI/ML conceptual misstatements (e.g., confidence calibration or SHAP causation).');
+        capAt(45, 'Score capped due to critical technical accuracy misstatements (ML calibration/SHAP or Generative AI confidence/hallucination overclaims).');
+      } else if (hasGenericOrPlaceholder) {
+        capAt(50, 'Score capped due to generic key-term definitions or unauthored placeholder text.');
       } else if (hasWarnTech) {
-        capAt(66, 'Score capped due to imprecise ML metric or statistical interval explanations.');
+        capAt(66, 'Score capped due to imprecise technical concepts, out-of-domain ML jargon, or unsupported framework claims.');
       } else if (hasTermConflict) {
         capAt(68, 'Score capped due to conflicting key terminology definitions across modules.');
       }
@@ -127,6 +146,7 @@ function applyDeterministicDimensionCaps(
     }
     case 'assessment_quality': {
       const hasBrokenMcqKey = hasIdPrefix(params.blockingErrors, 'mcq-key');
+      const hasAssPlaceholder = hasIdPrefix(params.blockingErrors, 'blk-placeholder-content-ass-');
       const hasWeakDistractors = hasIdPrefix(params.warnings, 'mcq-quality');
       const hasMissingAssGuide = hasIdPrefix(
         params.warnings,
@@ -136,8 +156,8 @@ function applyDeterministicDimensionCaps(
         params.warnings,
         'unconfirmed-assessment-thresholds'
       );
-      if (params.assessmentIssuesCount > 0 || hasBrokenMcqKey) {
-        capAt(48, 'Score capped due to critical assessment weighting/pass-mark mismatch or broken MCQ answer keys.');
+      if (params.assessmentIssuesCount > 0 || hasBrokenMcqKey || hasAssPlaceholder) {
+        capAt(48, 'Score capped due to critical assessment weighting/pass-mark mismatch, placeholder text, or broken MCQ answer keys.');
       } else if (hasWeakDistractors || hasMissingAssGuide) {
         capAt(68, 'Score capped due to weak MCQ distractors (<4 options or giveaways) or missing marking guides/model answers.');
       } else if (hasUnconfirmedThresholds) {
@@ -146,6 +166,12 @@ function applyDeterministicDimensionCaps(
       break;
     }
     case 'learning_experience': {
+      const hasCriticalDeliverabilityDefect =
+        hasIdPrefix(params.blockingErrors, 'blk-short-lesson-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-duplicate-lesson-sections-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-incomplete-scenario-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-incomplete-case-study-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-placeholder-content-');
       const hasPedagogicalDepthDefect =
         hasIdPrefix(params.warnings, 'ped-repetition') ||
         hasIdPrefix(params.warnings, 'ped-thin-lesson') ||
@@ -154,7 +180,9 @@ function applyDeterministicDimensionCaps(
         params.warnings,
         'missing-facilitator-separation'
       );
-      if (hasPedagogicalDepthDefect) {
+      if (hasCriticalDeliverabilityDefect) {
+        capAt(45, 'Score capped due to short/unauthored lessons (<350 words), duplicated intra-lesson sections, or incomplete scenarios/case studies.');
+      } else if (hasPedagogicalDepthDefect) {
         capAt(62, 'Score capped due to cross-module repetition, thin lesson explanations/missing worked examples, or outcome echoing.');
       } else if (hasMissingFacilitatorNotes) {
         capAt(72, 'Score capped because case studies, scenarios, or assessments lack separate facilitator/marking guidance.');
@@ -162,9 +190,15 @@ function applyDeterministicDimensionCaps(
       break;
     }
     case 'presentation_quality': {
+      const hasPlaceholderOrDup =
+        hasIdPrefix(params.blockingErrors, 'blk-placeholder-content-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-duplicate-lesson-sections-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-short-lesson-');
       const missingIntro = hasIdPrefix(params.warnings, 'missing-course-intro');
       const genericFiller = hasIdPrefix(params.warnings, 'generic-filler');
-      if (missingIntro || genericFiller) {
+      if (hasPlaceholderOrDup) {
+        capAt(48, 'Score capped due to unauthored stubs, duplicate intra-lesson sections, or placeholder text.');
+      } else if (missingIntro || genericFiller) {
         capAt(72, 'Score capped due to incomplete structured Course Introduction or generic AI filler phrasing.');
       }
       break;
@@ -181,8 +215,11 @@ function applyDeterministicDimensionCaps(
       break;
     }
     case 'curriculum_coverage': {
-      if (hasIdPrefix(params.blockingErrors, 'omitted-topics') || hasIdPrefix(params.blockingErrors, 'incomplete-content')) {
-        capAt(52, 'Score capped due to omitted curriculum topics or missing module content.');
+      const hasStubOrShort =
+        hasIdPrefix(params.blockingErrors, 'blk-short-lesson-') ||
+        hasIdPrefix(params.blockingErrors, 'blk-placeholder-content-');
+      if (hasIdPrefix(params.blockingErrors, 'omitted-topics') || hasIdPrefix(params.blockingErrors, 'incomplete-content') || hasStubOrShort) {
+        capAt(50, 'Score capped due to omitted curriculum topics, missing module content, or unauthored lesson stubs.');
       } else if (params.durationStatus === 'fail') {
         capAt(68, 'Score capped due to significant declared vs scheduled course duration mismatch.');
       }
@@ -336,6 +373,8 @@ export async function evaluateCourseQAWithAI(params: {
       learningRequirements: compactExcerpt(params.project?.brief?.learningRequirements, 160),
       aiMode: params.project?.brief?.aiIntegrationMode || 'optional',
       aiRequirements: compactExcerpt(params.project?.brief?.aiIntegrationRequirements, 140),
+      isTechnicalML: isTechnicalMLDomain(params.project?.brief),
+      compliancePack: resolveCompliancePackForBrief(params.project?.brief)?.id || null,
       hasPreCourseDiagnostics: Boolean(
         params.project?.brief?.templateFieldValues?.preCourseDiagnosticQuestions?.trim()
       ),
@@ -419,26 +458,26 @@ export async function evaluateCourseQAWithAI(params: {
       lessons: (m.lessons || []).map(l => ({
         title: l.title,
         durationMinutes: l.durationMinutes,
-        explanationExcerpt: compactExcerpt(l.explanation, explanationLimit),
-        activityExcerpt: compactExcerpt(l.guidedActivity, 130),
-        practicalExcerpt: compactExcerpt(l.practicalApplication, 130),
+        explanationExcerpt: compactExcerpt(l.explanation, Math.min(explanationLimit, 320)),
+        activityExcerpt: compactExcerpt(l.guidedActivity, 105),
+        practicalExcerpt: compactExcerpt(l.practicalApplication, 105),
         workedExamplesCount: l.workedExamples?.length || 0,
-        workedExampleExcerpt: compactExcerpt(l.workedExamples?.[0], 120),
+        workedExampleExcerpt: compactExcerpt(l.workedExamples?.[0], 105),
         keyTermsCount: l.keyTerminology?.length || 0,
         sourceClaims: (l.sourceClaims || []).slice(0, 2).map(c => ({
           status: c.status,
-          claim: compactExcerpt(c.claim, 95),
+          claim: compactExcerpt(c.claim, 90),
           sourceRef: c.sourceId || null,
         })),
       })),
       caseStudies: (m.workplaceCaseStudies || []).map(c => ({
         title: c.title,
-        backgroundExcerpt: compactExcerpt(c.background, 180),
+        backgroundExcerpt: compactExcerpt(c.background, 160),
         hasFacilitatorNotes: Boolean(c.facilitatorNotes?.trim()),
       })),
       scenarios: (m.scenarios || []).map(s => ({
         title: s.title,
-        situationExcerpt: compactExcerpt(s.situation, 130),
+        situationExcerpt: compactExcerpt(s.situation, 105),
         hasModelDebrief: Boolean(s.modelDebrief?.trim()),
       })),
       knowledgeChecksCount: (m.knowledgeChecks || []).length,
@@ -447,18 +486,31 @@ export async function evaluateCourseQAWithAI(params: {
       rule: e.rule,
       prioritySeverity: e.prioritySeverity || 'critical',
       affectedSection: e.affectedSection,
-      description: compactExcerpt(e.description, 150),
+      description: compactExcerpt(e.description, 125),
     })),
     deterministicWarnings: structuralAudit.warnings.map(w => ({
       rule: w.rule,
       prioritySeverity: w.prioritySeverity || 'medium',
       affectedSection: w.affectedSection,
-      description: compactExcerpt(w.description, 150),
+      description: compactExcerpt(w.description, 110),
     })),
   };
 
   const compactJson = JSON.stringify(compactCourseForAudit);
-  const isLargeCourse = totalLessonCount > 4 || compactJson.length > 7000;
+  const resolvedQaProvider = aiRouter.resolveProvider(params.provider, 'qa');
+  const isLargeCourse =
+    resolvedQaProvider === 'gemini'
+      ? compactJson.length > 45000
+      : totalLessonCount > 4 || compactJson.length > 7800;
+  const isTechnicalMlCourse = isTechnicalMLDomain(params.project?.brief);
+  const activeCompliancePack = resolveCompliancePackForBrief(params.project?.brief);
+
+  const domainAccuracyAuditRule = isTechnicalMlCourse
+    ? '5. Technical ML Domain: verify calibration, threshold/prevalence context for AUC, prediction intervals, and associational SHAP framing.'
+    : '5. Applied Non-ML Domain: do NOT penalise absence of SHAP/ROC-AUC/calibration metrics (those do not belong in applied practitioner courses); instead evaluate Generative AI practitioner accuracy (LLMs lack calibrated confidence scores, hallucination/citation checking, prompt injection & data leakage, bias, copyright/IP, AI disclosure, tool retention terms, human sign-off) and flag unverified frameworks called "recognised".';
+  const packAuditRule = activeCompliancePack
+    ? `6. Active Compliance Pack (${activeCompliancePack.name}): verify accurate SA statute/code coverage (${activeCompliancePack.statutesAndCodes.map(s => s.code).join(', ')}), "SME to verify" caveats, and educational non-legal-advice disclaimers.`
+    : '';
 
   const systemInstructionBase = `You are an independent Principal Quality Assurance Auditor for eStudy South Africa.
 CRITICAL RULES:
@@ -466,6 +518,8 @@ CRITICAL RULES:
 2. Honour deterministicBlockingErrors, deterministicWarnings, durationValidation, and assessmentValidation as verified automated facts. Never contradict them or hallucinate missing modules/outcomes when they exist.
 3. Explicitly distinguish verification origin: never claim external statutory or empirical verification unless the Source Register shows VERIFIED status.
 4. Only add aiAdditionalCriticalFailures if you detect a severe defect NOT already listed in deterministicBlockingErrors. Include prioritySeverity ("critical"|"high"), verificationOrigin ("automated"|"unverified"|"expert_review_required"), and exampleExcerpt.
+${domainAccuracyAuditRule}
+${packAuditRule}
 Keep per-dimension arrays concise (1-2 specific, actionable items per array) and return ONLY valid JSON.`;
 
   let rawDimensionsList: any[];
@@ -480,10 +534,11 @@ Keep per-dimension arrays concise (1-2 specific, actionable items per array) and
     const res = await aiRouter.execute({
       provider: params.provider,
       model: params.model,
+      taskCategory: 'qa',
       responseFormat: 'json',
       temperature: 0.15,
-      maxTokens: 2000,
-      timeoutMs: 36000,
+      maxTokens: resolvedQaProvider === 'gemini' ? 4096 : 2000,
+      timeoutMs: resolvedQaProvider === 'gemini' ? 65000 : 36000,
       reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.`,
       prompt: `Audit this course against ALL ${params.weights.length} QA dimensions and weights:
@@ -570,6 +625,7 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
     const res1 = await aiRouter.execute({
       provider: params.provider,
       model: params.model,
+      taskCategory: 'qa',
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: 1650,
@@ -608,6 +664,7 @@ Return JSON containing ALL ${batch1Weights.length} dimension IDs from WEIGHTS:
     const res2 = await aiRouter.execute({
       provider: res1.failoverUsed ? res1.provider : params.provider,
       model: res1.failoverUsed ? res1.model : params.model,
+      taskCategory: 'qa',
       preferBackupModel: false,
       responseFormat: 'json',
       temperature: 0.15,
@@ -699,7 +756,7 @@ Return JSON containing ALL ${batch2Weights.length} dimension IDs from WEIGHTS:
   });
 
   const totalWeight = dimensions.reduce((sum, d) => sum + d.weight, 0) || 100;
-  const weightedScore = Math.round(
+  const rawWeightedScore = Math.round(
     dimensions.reduce((sum, d) => sum + d.score * d.weight, 0) / totalWeight
   );
 
@@ -794,9 +851,25 @@ Return JSON containing ALL ${batch2Weights.length} dimension IDs from WEIGHTS:
   ];
   const highSeverityCount = structuralAudit.warnings.filter(w => w.prioritySeverity === 'high').length;
 
+  const hasUnexpandedNeedsAuthoringStub = (params.project.content?.modules || []).some(
+    cm =>
+      (cm.lessons || []).some(l => Boolean(l.needsAuthoring)) ||
+      (cm.scenarios || []).some(s => Boolean(s.needsAuthoring)) ||
+      (cm.workplaceCaseStudies || []).some(c => Boolean(c.needsAuthoring))
+  );
+  const CRITICAL_DELIVERABILITY_ID_PREFIX =
+    /^(?:blk-short-lesson-|blk-placeholder-content-|blk-duplicate-lesson-sections-|blk-generic-term-|blk-incomplete-scenario-|blk-incomplete-case-study-|blk-malformed-outcomes|blk-incomplete-content|blk-accreditation-contradiction-|blk-nqf-level-contradiction)/;
+  const hasCriticalDeliverabilityDefect =
+    hasUnexpandedNeedsAuthoringStub ||
+    blockingErrors.some(b => CRITICAL_DELIVERABILITY_ID_PREFIX.test(b.id));
+
+  const weightedScore = hasCriticalDeliverabilityDefect
+    ? Math.min(rawWeightedScore, 50)
+    : rawWeightedScore;
+
   // Strict Verdict Rule: unresolved critical/blocking issues NEVER allow PASS or PASS WITH RECOMMENDATIONS
   let verdict: QAVerdict = 'PASS';
-  if (blockingErrors.length > 0 || weightedScore < 55) {
+  if (hasCriticalDeliverabilityDefect || blockingErrors.length > 0 || weightedScore < 55) {
     verdict = 'FAIL';
   } else if (weightedScore < 75 || dimensions.some(d => d.score < 60) || highSeverityCount > 0) {
     verdict = 'REVISION REQUIRED';
@@ -811,14 +884,15 @@ Return JSON containing ALL ${batch2Weights.length} dimension IDs from WEIGHTS:
   const baseExplanation =
     parsed.verdictExplanation ||
     `Weighted QA score is ${weightedScore}% across ${dimensions.length} quality assurance dimensions.`;
-  const overrideNote =
-    blockingErrors.length > 0
-      ? ` Verdict set to FAIL due to ${blockingErrors.length} unresolved critical/blocking defect(s) that must be fixed before release.`
-      : highSeverityCount > 0
-      ? ` Verdict set to REVISION REQUIRED due to ${highSeverityCount} high-priority quality or evidence warning(s).`
-      : structuralAudit.warnings.length > 0
-      ? ` Zero critical errors remain; ${structuralAudit.warnings.length} advisory warning(s) remain for quality polish.`
-      : '';
+  const overrideNote = hasCriticalDeliverabilityDefect
+    ? ` Overall QA score capped at 50% and verdict set to FAIL due to critical deliverability defect(s) (incomplete/short/duplicate lessons, unexpanded stubs, or accreditation contradictions) that must be resolved before release.`
+    : blockingErrors.length > 0
+    ? ` Verdict set to FAIL due to ${blockingErrors.length} unresolved critical/blocking defect(s) that must be fixed before release.`
+    : highSeverityCount > 0
+    ? ` Verdict set to REVISION REQUIRED due to ${highSeverityCount} high-priority quality or evidence warning(s).`
+    : structuralAudit.warnings.length > 0
+    ? ` Zero critical errors remain; ${structuralAudit.warnings.length} advisory warning(s) remain for quality polish.`
+    : '';
 
   const verificationSummary = {
     automatedCount: allIssues.filter(i => (i.verificationOrigin || 'automated') === 'automated').length,
@@ -1130,12 +1204,12 @@ export async function remediateCourseQualityWithAI(params: {
 PRESERVATION RULES:
 - DO NOT remove, rename, or replace lessons, case studies, or scenarios. Retain all valid content.
 - ONLY apply targeted corrections for the flagged defects:
-  1. POPIA (Act 4 of 2013): Fix wrong sections (s8 Accountability; s11(1)(a)-(f) 6 lawful grounds — consent is NOT the sole ground; s16 Information Quality; s19-22 Security Safeguards; s23-25 Data Subject Participation; s71 Automated Decision-Making).
-  2. PEPUDA exact title: "Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000". Include educational non-legal-advice disclaimer if legal duties are discussed.
-  3. Unverified claims/ZAR figures/percentages (e.g. bank reducing false positives by 40% / R12m / R25m platinum mine): NEVER invent real citations; explicitly label them "Illustrative hypothetical scenario (not empirical data)".
-  4. ML Technical Accuracy: Clarify model confidence requires calibration; AUC > 0.8 depends on threshold/prevalence/error costs; separate confidence intervals from prediction intervals/model uncertainty; SHAP explains feature contribution, NOT causation.
+  1. ${buildCompliancePackPromptBlock(nextProject.brief)}
+  2. PEPUDA exact title: "Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000". Include "educational purposes only, not legal advice" disclaimer in Module 1 AND every lesson citing legislation.
+  3. Unverified claims/ZAR figures/percentages/time savings/ROI multipliers: NEVER invent real citations; explicitly label them "Invented for illustration — not real data" or "Illustrative hypothetical scenario (not empirical data)".
+  4. ${buildDomainTechnicalAccuracyBlock(nextProject.brief)}
   5. ${isExecutive ? 'Executive Audience: Convert any mandatory Python/Pandas/Fairlearn/coding tasks into executive governance interpretation, risk evaluation, and vendor interrogation exercises.' : 'Keep activities aligned to learner role.'}
-  6. Add plain-text alt descriptions ("This diagram illustrates...") for any referenced visual/diagram and cite registered sources inline where applicable.
+  6. Add plain-text alt descriptions ("This diagram illustrates...") for any referenced visual/diagram, label any bespoke heuristic "Course Working Model (not an industry standard)", and cite registered sources inline where applicable.
 Return ONLY valid JSON matching the exact module lessons/caseStudies/scenarios structure supplied.`,
       prompt: `FLAGGED QA ISSUES FOR MODULE ${mod.moduleNumber}:
 ${JSON.stringify(modFindings.map(f => ({ rule: f.rule, section: f.affectedSection, fix: f.recommendedFix, excerpt: f.exampleExcerpt })))}

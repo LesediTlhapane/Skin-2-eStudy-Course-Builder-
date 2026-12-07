@@ -30,6 +30,32 @@ function normalizeStr(v: unknown): string {
     .toLowerCase();
 }
 
+function normalizeCodeStr(v: unknown): string {
+  return normalizeStr(v).replace(/[-_\s]+/g, '');
+}
+
+function normalizeStringListField(val: unknown): string[] | undefined {
+  if (Array.isArray(val)) {
+    return val.map(v => String(v ?? '').trim()).filter(Boolean);
+  }
+  if (typeof val === 'string' && val.trim()) {
+    return val
+      .split(/\n+/)
+      .map(s => s.replace(/^\s*(?:\d+[.)]|[-*•])\s+/, '').trim())
+      .filter(Boolean);
+  }
+  return undefined;
+}
+
+function normalizeProseField(val: unknown): string | undefined {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    const joined = val.map(v => String(v ?? '').trim()).filter(Boolean).join('\n\n');
+    return joined || undefined;
+  }
+  return undefined;
+}
+
 function extractModuleNumberFromHints(
   project: CourseProject,
   proposal: CopilotProposedChange
@@ -67,6 +93,8 @@ function unwrapPatchPayload(proposal: CopilotProposedChange): Record<string, any
     'knowledge_check',
     'assessmentItem',
     'assessment_item',
+    'courseIntroduction',
+    'course_introduction',
     'item',
     'module',
     'brief',
@@ -163,9 +191,9 @@ export function applyCopilotProposal(
   /* -------------------- 1. OUTCOME -------------------- */
   if (proposal.targetType === 'outcome') {
     const codeMatch = `${proposal.targetId || ''} ${proposal.title} ${proposal.beforePreview || ''}`.match(
-      /\b((?:CLO|MLO)[-_ ]?\d+(?:\.\d+)?)\b/i
+      /\b((?:CLO|MLO|CO|MO)[-_ ]?\d+(?:\.\d+)?)\b/i
     );
-    const extractedCode = codeMatch ? normalizeStr(codeMatch[1]).replace(/\s+/g, '') : '';
+    const extractedCode = codeMatch ? normalizeCodeStr(codeMatch[1]) : '';
 
     const normalizedPatch: Record<string, any> = { ...patch };
     if (!normalizedPatch.statement) {
@@ -180,10 +208,13 @@ export function applyCopilotProposal(
     delete normalizedPatch.text;
 
     const matchesOutcome = (o: { id: string; code: string; statement: string }) => {
-      if (targetIdNorm && (normalizeStr(o.id) === targetIdNorm || normalizeStr(o.code) === targetIdNorm)) {
+      if (
+        targetIdNorm &&
+        (normalizeStr(o.id) === targetIdNorm || normalizeCodeStr(o.code) === normalizeCodeStr(targetIdNorm))
+      ) {
         return true;
       }
-      if (extractedCode && normalizeStr(o.code).replace(/\s+/g, '') === extractedCode) {
+      if (extractedCode && normalizeCodeStr(o.code) === extractedCode) {
         return true;
       }
       if (proposal.beforePreview) {
@@ -244,19 +275,45 @@ export function applyCopilotProposal(
   /* -------------------- 2. LESSON -------------------- */
   if (proposal.targetType === 'lesson') {
     const normalizedPatch: Record<string, any> = { ...patch };
-    if (!normalizedPatch.explanation) {
-      const altExp =
-        normalizedPatch.content ||
-        normalizedPatch.body ||
-        normalizedPatch.lessonText ||
-        (Object.keys(normalizedPatch).length === 0 ? proposal.afterPreview : undefined);
-      if (altExp && typeof altExp === 'string') {
-        normalizedPatch.explanation = altExp;
-      }
+    const proseExp = normalizeProseField(
+      normalizedPatch.explanation ??
+        normalizedPatch.content ??
+        normalizedPatch.body ??
+        normalizedPatch.lessonText
+    );
+    if (proseExp !== undefined) {
+      normalizedPatch.explanation = proseExp;
+    }
+    if (normalizedPatch.practicalApplication === undefined && normalizedPatch.practical !== undefined) {
+      normalizedPatch.practicalApplication = normalizeProseField(normalizedPatch.practical);
+    }
+    if (normalizedPatch.guidedActivity === undefined && normalizedPatch.activity !== undefined) {
+      normalizedPatch.guidedActivity = normalizeProseField(normalizedPatch.activity);
+    }
+    if (normalizedPatch.workedExamples === undefined && normalizedPatch.workedExample !== undefined) {
+      normalizedPatch.workedExamples = normalizedPatch.workedExample;
+    }
+    if (normalizedPatch.workedExamples !== undefined) {
+      const normalizedExamples = normalizeStringListField(normalizedPatch.workedExamples);
+      if (normalizedExamples) normalizedPatch.workedExamples = normalizedExamples;
+      else delete normalizedPatch.workedExamples;
     }
     delete normalizedPatch.content;
     delete normalizedPatch.body;
     delete normalizedPatch.lessonText;
+    delete normalizedPatch.practical;
+    delete normalizedPatch.activity;
+    delete normalizedPatch.workedExample;
+
+    if (Object.keys(normalizedPatch).length === 0 && proposal.afterPreview) {
+      if (titleNorm.includes('practical')) {
+        normalizedPatch.practicalApplication = proposal.afterPreview;
+      } else if (titleNorm.includes('activity') || titleNorm.includes('guided')) {
+        normalizedPatch.guidedActivity = proposal.afterPreview;
+      } else {
+        normalizedPatch.explanation = proposal.afterPreview;
+      }
+    }
 
     const modulePriorityFilter = (mod: { moduleId?: string; id: string; moduleNumber?: number; order?: number }) => {
       const num = mod.moduleNumber ?? mod.order;
@@ -264,6 +321,9 @@ export function applyCopilotProposal(
       if (loc.moduleNumber !== undefined && num === loc.moduleNumber) return true;
       return false;
     };
+
+    const lessonNumMatch = `${proposal.targetId || ''} ${proposal.title}`.match(/\b(?:lesson|l)\s*[-_#]?\s*(\d+)\b/i);
+    const lessonOrderIdx = lessonNumMatch ? Math.max(0, Number(lessonNumMatch[1]) - 1) : -1;
 
     const matchesLesson = (l: { id: string; lessonPlanId?: string; title: string }) => {
       if (targetIdNorm) {
@@ -276,7 +336,7 @@ export function applyCopilotProposal(
         }
       }
       const lt = normalizeStr(l.title);
-      if (lt.length >= 6 && titleNorm.includes(lt)) {
+      if (lt.length >= 5 && (titleNorm.includes(lt) || (titleNorm.length >= 5 && lt.includes(titleNorm)))) {
         return true;
       }
       return false;
@@ -299,7 +359,12 @@ export function applyCopilotProposal(
 
     let targetContentModId: string | undefined;
     for (const cm of candidateContentModules) {
-      const hit = cm.lessons.find(matchesLesson);
+      const hit =
+        cm.lessons.find(matchesLesson) ||
+        (modulePriorityFilter(cm) && lessonOrderIdx >= 0 && cm.lessons[lessonOrderIdx]
+          ? cm.lessons[lessonOrderIdx]
+          : undefined) ||
+        (modulePriorityFilter(cm) && cm.lessons.length === 1 ? cm.lessons[0] : undefined);
       if (hit) {
         targetContentModId = cm.moduleId;
         matchedLessonId = hit.id;
@@ -418,22 +483,44 @@ export function applyCopilotProposal(
   /* -------------------- 3. SCENARIO -------------------- */
   if (proposal.targetType === 'scenario') {
     const normalizedPatch: Record<string, any> = { ...patch };
+    if (typeof normalizedPatch.debrief === 'string' && !normalizedPatch.modelDebrief) {
+      normalizedPatch.modelDebrief = normalizedPatch.debrief;
+    }
+    if (typeof normalizedPatch.notes === 'string' && !normalizedPatch.modelDebrief) {
+      normalizedPatch.modelDebrief = normalizedPatch.notes;
+    }
+    if (normalizedPatch.decisionOptions !== undefined) {
+      const opts = normalizeStringListField(normalizedPatch.decisionOptions);
+      if (opts) normalizedPatch.decisionOptions = opts;
+      else delete normalizedPatch.decisionOptions;
+    }
+    if (normalizedPatch.commonMistakes !== undefined) {
+      const mistakes = normalizeStringListField(normalizedPatch.commonMistakes);
+      if (mistakes) normalizedPatch.commonMistakes = mistakes;
+      else delete normalizedPatch.commonMistakes;
+    }
+    delete normalizedPatch.debrief;
+    delete normalizedPatch.notes;
     if (
       !normalizedPatch.situation &&
       !normalizedPatch.challenge &&
       !normalizedPatch.decisionPrompt &&
       !normalizedPatch.modelDebrief &&
-      !normalizedPatch.keyTakeaway
+      !normalizedPatch.keyTakeaway &&
+      !normalizedPatch.recommendedAction
     ) {
-      if (typeof normalizedPatch.debrief === 'string') normalizedPatch.modelDebrief = normalizedPatch.debrief;
-      else if (typeof normalizedPatch.text === 'string') normalizedPatch.situation = normalizedPatch.text;
+      if (typeof normalizedPatch.text === 'string') normalizedPatch.situation = normalizedPatch.text;
       else if (proposal.afterPreview) normalizedPatch.situation = proposal.afterPreview;
     }
+    delete normalizedPatch.text;
 
     let matched = false;
     let matchedId: string | undefined;
     let resolvedModNum = loc.moduleNumber;
     let resolvedModId = loc.moduleId;
+
+    const scNumMatch = `${proposal.targetId || ''} ${proposal.title}`.match(/\bscenario\s*[-_#]?\s*(\d+)\b/i);
+    const scOrderIdx = scNumMatch ? Math.max(0, Number(scNumMatch[1]) - 1) : -1;
 
     const candidateMods =
       loc.moduleId || loc.moduleNumber
@@ -449,13 +536,18 @@ export function applyCopilotProposal(
 
     let targetModId: string | undefined;
     for (const cm of candidateMods) {
+      const isPriorityMod = cm.moduleId === loc.moduleId || cm.moduleNumber === loc.moduleNumber;
       const hit =
         cm.scenarios.find(
           s =>
             (targetIdNorm && normalizeStr(s.id) === targetIdNorm) ||
-            (normalizeStr(s.title).length >= 5 && titleNorm.includes(normalizeStr(s.title)))
+            (normalizeStr(s.title).length >= 5 &&
+              (titleNorm.includes(normalizeStr(s.title)) || normalizeStr(s.title).includes(titleNorm)))
         ) ||
-        (cm.moduleId === loc.moduleId && cm.scenarios.length === 1 ? cm.scenarios[0] : undefined);
+        (isPriorityMod && scOrderIdx >= 0 && cm.scenarios[scOrderIdx]
+          ? cm.scenarios[scOrderIdx]
+          : undefined) ||
+        (isPriorityMod && cm.scenarios.length === 1 ? cm.scenarios[0] : undefined);
       if (hit) {
         targetModId = cm.moduleId;
         matchedId = hit.id;
@@ -472,7 +564,7 @@ export function applyCopilotProposal(
           ? {
               ...cm,
               scenarios: cm.scenarios.map(s =>
-                s.id === matchedId ? { ...s, ...normalizedPatch } : s
+                s.id === matchedId ? { ...s, ...normalizedPatch, needsAuthoring: false } : s
               ),
             }
           : cm
@@ -504,23 +596,70 @@ export function applyCopilotProposal(
   /* -------------------- 4. CASE STUDY -------------------- */
   if (proposal.targetType === 'case_study') {
     const normalizedPatch: Record<string, any> = { ...patch };
-    if (!normalizedPatch.background && !normalizedPatch.facilitatorNotes && proposal.afterPreview && Object.keys(normalizedPatch).length === 0) {
-      normalizedPatch.background = proposal.afterPreview;
+    if (typeof normalizedPatch.notes === 'string' && !normalizedPatch.facilitatorNotes) {
+      normalizedPatch.facilitatorNotes = normalizedPatch.notes;
+    }
+    if (normalizedPatch.analysisQuestions === undefined && normalizedPatch.questions !== undefined) {
+      normalizedPatch.analysisQuestions = normalizedPatch.questions;
+    }
+    if (normalizedPatch.analysisQuestions !== undefined) {
+      const qList = normalizeStringListField(normalizedPatch.analysisQuestions);
+      if (qList) normalizedPatch.analysisQuestions = qList;
+      else delete normalizedPatch.analysisQuestions;
+    }
+    if (normalizedPatch.stakeholders !== undefined) {
+      const stList = normalizeStringListField(normalizedPatch.stakeholders);
+      if (stList) normalizedPatch.stakeholders = stList;
+      else delete normalizedPatch.stakeholders;
+    }
+    delete normalizedPatch.notes;
+    delete normalizedPatch.questions;
+
+    if (
+      !normalizedPatch.background &&
+      !normalizedPatch.facilitatorNotes &&
+      !normalizedPatch.analysisQuestions &&
+      proposal.afterPreview
+    ) {
+      if (titleNorm.includes('facilitator') || titleNorm.includes('debrief')) {
+        normalizedPatch.facilitatorNotes = proposal.afterPreview;
+      } else {
+        normalizedPatch.background = proposal.afterPreview;
+      }
     }
 
     let targetModId: string | undefined;
     let matchedId: string | undefined;
     let resolvedModNum = loc.moduleNumber;
     let resolvedModId = loc.moduleId;
+    const csNumMatch = `${proposal.targetId || ''} ${proposal.title}`.match(/\bcase\s*study\s*[-_#]?\s*(\d+)\b/i);
+    const csOrderIdx = csNumMatch ? Math.max(0, Number(csNumMatch[1]) - 1) : -1;
 
-    for (const cm of project.content.modules) {
+    const candidateMods =
+      loc.moduleId || loc.moduleNumber
+        ? [
+            ...project.content.modules.filter(
+              m => m.moduleId === loc.moduleId || m.moduleNumber === loc.moduleNumber
+            ),
+            ...project.content.modules.filter(
+              m => m.moduleId !== loc.moduleId && m.moduleNumber !== loc.moduleNumber
+            ),
+          ]
+        : project.content.modules;
+
+    for (const cm of candidateMods) {
+      const isPriorityMod = cm.moduleId === loc.moduleId || cm.moduleNumber === loc.moduleNumber;
       const hit =
         cm.workplaceCaseStudies.find(
           c =>
             (targetIdNorm && normalizeStr(c.id) === targetIdNorm) ||
-            (normalizeStr(c.title).length >= 5 && titleNorm.includes(normalizeStr(c.title)))
+            (normalizeStr(c.title).length >= 5 &&
+              (titleNorm.includes(normalizeStr(c.title)) || normalizeStr(c.title).includes(titleNorm)))
         ) ||
-        (cm.moduleId === loc.moduleId && cm.workplaceCaseStudies.length === 1
+        (isPriorityMod && csOrderIdx >= 0 && cm.workplaceCaseStudies[csOrderIdx]
+          ? cm.workplaceCaseStudies[csOrderIdx]
+          : undefined) ||
+        (isPriorityMod && cm.workplaceCaseStudies.length === 1
           ? cm.workplaceCaseStudies[0]
           : undefined);
       if (hit) {
@@ -538,7 +677,7 @@ export function applyCopilotProposal(
           ? {
               ...cm,
               workplaceCaseStudies: cm.workplaceCaseStudies.map(c =>
-                c.id === matchedId ? { ...c, ...normalizedPatch } : c
+                c.id === matchedId ? { ...c, ...normalizedPatch, needsAuthoring: false } : c
               ),
             }
           : cm
@@ -569,18 +708,56 @@ export function applyCopilotProposal(
 
   /* -------------------- 5. KNOWLEDGE CHECK -------------------- */
   if (proposal.targetType === 'knowledge_check') {
+    const normalizedPatch: Record<string, any> = { ...patch };
+    if (normalizedPatch.rationale && !normalizedPatch.explanation) {
+      normalizedPatch.explanation = normalizedPatch.rationale;
+    }
+    if (normalizedPatch.answerIndex !== undefined && normalizedPatch.correctIndex === undefined) {
+      normalizedPatch.correctIndex = Number(normalizedPatch.answerIndex);
+    }
+    if (normalizedPatch.options !== undefined) {
+      const opts = normalizeStringListField(normalizedPatch.options);
+      if (opts && opts.length >= 2) normalizedPatch.options = opts;
+      else delete normalizedPatch.options;
+    }
+    delete normalizedPatch.rationale;
+    delete normalizedPatch.answerIndex;
+
     let targetModId: string | undefined;
     let matchedId: string | undefined;
     let resolvedModNum = loc.moduleNumber;
     let resolvedModId = loc.moduleId;
+    const kcNumMatch = `${proposal.targetId || ''} ${proposal.title}`.match(
+      /\b(?:knowledge\s*check|kc|question|q)\s*[-_#]?\s*(\d+)\b/i
+    );
+    const kcOrderIdx = kcNumMatch ? Math.max(0, Number(kcNumMatch[1]) - 1) : -1;
 
-    for (const cm of project.content.modules) {
-      const hit = cm.knowledgeChecks.find(
-        k =>
-          (targetIdNorm &&
-            (normalizeStr(k.id) === targetIdNorm || normalizeStr(k.outcomeCode) === targetIdNorm)) ||
-          (titleNorm && normalizeStr(k.question).slice(0, 24) === titleNorm.slice(0, 24))
-      );
+    const candidateMods =
+      loc.moduleId || loc.moduleNumber
+        ? [
+            ...project.content.modules.filter(
+              m => m.moduleId === loc.moduleId || m.moduleNumber === loc.moduleNumber
+            ),
+            ...project.content.modules.filter(
+              m => m.moduleId !== loc.moduleId && m.moduleNumber !== loc.moduleNumber
+            ),
+          ]
+        : project.content.modules;
+
+    for (const cm of candidateMods) {
+      const isPriorityMod = cm.moduleId === loc.moduleId || cm.moduleNumber === loc.moduleNumber;
+      const hit =
+        cm.knowledgeChecks.find(
+          k =>
+            (targetIdNorm &&
+              (normalizeStr(k.id) === targetIdNorm ||
+                normalizeCodeStr(k.outcomeCode) === normalizeCodeStr(targetIdNorm))) ||
+            (titleNorm && normalizeStr(k.question).slice(0, 24) === titleNorm.slice(0, 24))
+        ) ||
+        (isPriorityMod && kcOrderIdx >= 0 && cm.knowledgeChecks[kcOrderIdx]
+          ? cm.knowledgeChecks[kcOrderIdx]
+          : undefined) ||
+        (isPriorityMod && cm.knowledgeChecks.length === 1 ? cm.knowledgeChecks[0] : undefined);
       if (hit) {
         targetModId = cm.moduleId;
         matchedId = hit.id;
@@ -595,9 +772,16 @@ export function applyCopilotProposal(
         cm.moduleId === targetModId
           ? {
               ...cm,
-              knowledgeChecks: cm.knowledgeChecks.map(k =>
-                k.id === matchedId ? { ...k, ...patch } : k
-              ),
+              knowledgeChecks: cm.knowledgeChecks.map(k => {
+                if (k.id !== matchedId) return k;
+                const merged = { ...k, ...normalizedPatch };
+                if (Array.isArray(merged.options) && merged.options.length > 0) {
+                  const idx = Number(merged.correctIndex);
+                  merged.correctIndex =
+                    Number.isInteger(idx) && idx >= 0 && idx < merged.options.length ? idx : 0;
+                }
+                return merged;
+              }),
             }
           : cm
       );
@@ -634,15 +818,33 @@ export function applyCopilotProposal(
     if (!normalizedPatch.modelAnswer && typeof normalizedPatch.answer === 'string') {
       normalizedPatch.modelAnswer = normalizedPatch.answer;
     }
+    if (!normalizedPatch.markingGuide && typeof normalizedPatch.guide === 'string') {
+      normalizedPatch.markingGuide = normalizedPatch.guide;
+    }
+    if (normalizedPatch.options !== undefined) {
+      const opts = normalizeStringListField(normalizedPatch.options);
+      if (opts && opts.length >= 2) normalizedPatch.options = opts;
+      else delete normalizedPatch.options;
+    }
     delete normalizedPatch.question;
     delete normalizedPatch.answer;
+    delete normalizedPatch.guide;
+
+    const assNumMatch = `${proposal.targetId || ''} ${proposal.title}`.match(
+      /\bassessment\s*[-_#]?\s*(\d+)\b/i
+    );
+    const assOrderIdx = assNumMatch ? Math.max(0, Number(assNumMatch[1]) - 1) : -1;
 
     const hit =
       project.assessments.items.find(
         it =>
           (targetIdNorm && normalizeStr(it.id) === targetIdNorm) ||
-          (normalizeStr(it.title).length >= 5 && titleNorm.includes(normalizeStr(it.title)))
+          (normalizeStr(it.title).length >= 5 &&
+            (titleNorm.includes(normalizeStr(it.title)) || normalizeStr(it.title).includes(titleNorm)))
       ) ||
+      (assOrderIdx >= 0 && project.assessments.items[assOrderIdx]
+        ? project.assessments.items[assOrderIdx]
+        : undefined) ||
       (loc.moduleId
         ? project.assessments.items.find(it => it.moduleId === loc.moduleId)
         : undefined);
@@ -883,9 +1085,74 @@ export function applyCopilotProposal(
     };
   }
 
-  /* -------------------- 9. MODULE CONTENT (INTRO / SUMMARY / OBJECTIVES) -------------------- */
+  /* -------------------- 9. MODULE CONTENT & COURSE INTRODUCTION -------------------- */
   if (proposal.targetType === 'module_content') {
     const normalizedPatch: Record<string, any> = { ...patch };
+    const introFields = [
+      'whyThisMatters',
+      'intendedLearners',
+      'prerequisitesSummary',
+      'outcomesOverview',
+      'structureRoadmap',
+      'assessmentOverview',
+    ] as const;
+    const hasIntroFields = introFields.some(k => typeof normalizedPatch[k] === 'string');
+    const isCourseIntroTarget =
+      hasIntroFields ||
+      targetIdNorm === 'course-intro' ||
+      targetIdNorm === 'course_introduction' ||
+      titleNorm.includes('course introduction');
+
+    if (isCourseIntroTarget) {
+      const existingIntro = project.content.courseIntroduction || {
+        whyThisMatters: '',
+        intendedLearners: '',
+        prerequisitesSummary: '',
+        outcomesOverview: '',
+        structureRoadmap: '',
+        assessmentOverview: '',
+      };
+      const introPatch: Record<string, string> = {};
+      for (const k of introFields) {
+        if (typeof normalizedPatch[k] === 'string') {
+          introPatch[k] = normalizedPatch[k];
+        }
+      }
+      if (Object.keys(introPatch).length === 0 && proposal.afterPreview) {
+        introPatch.whyThisMatters = proposal.afterPreview;
+      }
+      return {
+        ...loc,
+        stage: 5,
+        stageLabel: 'Stage 5 · Course Introduction',
+        nextProject: {
+          ...project,
+          content: {
+            ...project.content,
+            courseIntroduction: {
+              ...existingIntro,
+              ...introPatch,
+              editStatus: 'human_edited',
+            },
+            approval: { approved: false },
+          },
+        },
+        applied: true,
+        detail: 'Updated 6-part Course Introduction in Stage 5.',
+      };
+    }
+
+    if (normalizedPatch.learningObjectives !== undefined) {
+      const objs = normalizeStringListField(normalizedPatch.learningObjectives);
+      if (objs) normalizedPatch.learningObjectives = objs;
+      else delete normalizedPatch.learningObjectives;
+    }
+    if (normalizedPatch.furtherLearningResources !== undefined) {
+      const res = normalizeStringListField(normalizedPatch.furtherLearningResources);
+      if (res) normalizedPatch.furtherLearningResources = res;
+      else delete normalizedPatch.furtherLearningResources;
+    }
+
     if (
       normalizedPatch.introduction === undefined &&
       normalizedPatch.summary === undefined &&

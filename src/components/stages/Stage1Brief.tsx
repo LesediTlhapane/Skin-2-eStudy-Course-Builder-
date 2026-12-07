@@ -29,10 +29,15 @@ import {
 import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
 import { relinkContentModulesToCurriculum } from '../../utils/stage5Helpers';
 import {
+  buildTemplateTopicCoverageChecks,
   exportTemplateAsDocx,
   uploadAndParseFilledTemplateFile,
 } from '../../utils/templateDocx';
 
+import {
+  COMPLIANCE_PACKS,
+  resolveCompliancePackForBrief,
+} from '../../data/compliancePacks';
 import type { ExportBrandOptions } from '../../utils/exportBranding';
 
 interface Stage1BriefProps {
@@ -139,6 +144,7 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
         'language',
       ]);
 
+      let capturedMergedProject: CourseProject | null = null;
       onUpdateProject(
         prev => {
           const nextBrief = {
@@ -197,16 +203,7 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
                 ...prev.curriculum,
                 rationale: `Imported ${outcome.suggestedModules.length}-module structure from ${file.name}.`,
                 modules: outcome.suggestedModules,
-                coverageChecks: outcome.suggestedModules.flatMap(mod =>
-                  mod.topics.map((top, tIdx) => ({
-                    id: `cov-${mod.id}-${tIdx + 1}`,
-                    originalTopic: top.title,
-                    status: 'mapped' as const,
-                    mappedModuleId: mod.id,
-                    mappedLocation: `Module ${mod.order}: ${mod.title}`,
-                    notes: 'Imported directly from uploaded Word template.',
-                  }))
-                ),
+                coverageChecks: buildTemplateTopicCoverageChecks(outcome.suggestedModules),
                 approval: { approved: false },
               }
             : prev.curriculum;
@@ -281,6 +278,7 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
           const report = computeFullAlignmentReport(mergedProject);
           mergedProject.assessments.alignmentFlags = report.flags;
           mergedProject.assessments.alignmentScorePercent = report.scorePercent;
+          capturedMergedProject = mergedProject;
           return mergedProject;
         },
         { trigger: 'ai_generation', summary: `Imported filled Word template (${file.name})` }
@@ -297,11 +295,68 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
         importedDetails.push(`${outcome.parsedContent.modules?.length} content module(s)`);
       }
 
-      setCopilotNotice(
-        `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
-          importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
-        }.`
-      );
+      const stubs = outcome.expansionQueue || [];
+      if (stubs.length > 0 && capturedMergedProject) {
+        setCopilotNotice(
+          `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}". Expanding ${stubs.length} stub item(s) from template specification inputs...`
+        );
+        try {
+          const { res: expRes, data: expData } = await apiFetchWithAiBackup<any>(
+            '/api/v2/templates/expand-stubs',
+            {
+              project: capturedMergedProject,
+              expansionQueue: stubs,
+              provider: selectedProvider,
+              model: selectedModel,
+            }
+          );
+          if (expRes.ok && expData?.success && expData?.updatedContent) {
+            onUpdateProject(
+              prev => ({
+                ...prev,
+                content: {
+                  ...prev.content,
+                  ...expData.updatedContent,
+                  modules: expData.updatedContent.modules || prev.content.modules,
+                  approval: { approved: false },
+                },
+              }),
+              {
+                trigger: 'ai_generation',
+                summary: `Auto-expanded ${expData.expandedCount || 0} template stub(s) from ${file.name}`,
+              }
+            );
+            const remainingCount = Array.isArray(expData.remainingNeedsAuthoring)
+              ? expData.remainingNeedsAuthoring.length
+              : 0;
+            setCopilotNotice(
+              `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
+                importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
+              } and expanded ${expData.expandedCount || 0} stub item(s)${
+                remainingCount > 0 ? ` (${remainingCount} flagged needsAuthoring)` : ''
+              }.`
+            );
+          } else {
+            setCopilotNotice(
+              `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
+                importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
+              }. ${stubs.length} stub item(s) remain flagged needsAuthoring for Stage 5 authoring.`
+            );
+          }
+        } catch {
+          setCopilotNotice(
+            `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
+              importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
+            }. ${stubs.length} stub item(s) flagged needsAuthoring for Stage 5 expansion.`
+          );
+        }
+      } else {
+        setCopilotNotice(
+          `Imported ${outcome.populatedFieldCount} field(s) from "${file.name}"${
+            importedDetails.length > 0 ? ` (${importedDetails.join(', ')})` : ''
+          }.`
+        );
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Could not import filled Word document.');
     } finally {
@@ -902,6 +957,59 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
               </div>
             )}
           </div>
+
+          {(() => {
+            const resolvedPack = resolveCompliancePackForBrief(brief);
+            return (
+              <div className="pt-3 border-t border-slate-100 space-y-2">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Domain Compliance &amp; Terminology Pack
+                    </label>
+                    <select
+                      aria-label="Domain Compliance & Terminology Pack"
+                      value={brief.compliancePackId || ''}
+                      onChange={e =>
+                        updateBrief({
+                          compliancePackId: e.target.value || undefined,
+                        })
+                      }
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="">
+                        Auto-detect from course domain ({resolvedPack ? resolvedPack.shortLabel : 'General'})
+                      </option>
+                      {Object.values(COMPLIANCE_PACKS).map(pack => (
+                        <option key={pack.id} value={pack.id}>
+                          {pack.name}
+                        </option>
+                      ))}
+                      <option value="none">None / Custom Compliance Only</option>
+                    </select>
+                  </div>
+                  <div className="text-[11px] text-slate-600 pb-1">
+                    {resolvedPack ? (
+                      <span>
+                        Active pack: <strong className="text-primary">{resolvedPack.name}</strong> — statutory references tagged <strong>SME to verify</strong>.
+                      </span>
+                    ) : (
+                      <span>No domain compliance pack active (standard anti-fabrication &amp; legal-accuracy guardrails still apply).</span>
+                    )}
+                  </div>
+                </div>
+                {resolvedPack && (
+                  <div className="p-3 rounded-lg bg-surface border border-slate-200 text-[11px] text-slate-700 space-y-1">
+                    <div className="font-semibold text-primary">{resolvedPack.description}</div>
+                    <div>
+                      <strong>Scope ({resolvedPack.statutesAndCodes.length} codes/statutes, SME to verify):</strong>{' '}
+                      {resolvedPack.statutesAndCodes.map(s => s.code).join(' · ')}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="pt-4 border-t border-slate-100 space-y-3">

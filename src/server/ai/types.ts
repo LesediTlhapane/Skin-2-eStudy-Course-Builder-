@@ -3,6 +3,7 @@ import type { AIProvider } from '../../types.js';
 export interface AIRequest {
   provider?: AIProvider;
   model?: string;
+  taskCategory?: 'default' | 'long_form_content' | 'qa';
   preferBackupModel?: boolean;
   failedPrimaryModel?: string;
   systemInstruction?: string;
@@ -18,6 +19,7 @@ export interface AIResponse {
   text: string;
   provider: AIProvider;
   model: string;
+  finishReason?: string;
   failoverUsed?: boolean;
   triedModels?: string[];
   durationMs: number;

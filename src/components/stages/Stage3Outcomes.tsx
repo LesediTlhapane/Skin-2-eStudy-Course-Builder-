@@ -1,7 +1,11 @@
 import React, { useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, Plus, Sparkles, Trash2 } from 'lucide-react';
 import type { AIProvider, BloomLevel, CourseProject, LearningOutcome } from '../../types';
-import { detectVagueOutcomeWarning } from '../../utils/alignmentHelpers';
+import {
+  cleanOutcomeForGovernance,
+  detectOutcomeGrammarIssues,
+  detectVagueOutcomeWarning,
+} from '../../utils/alignmentHelpers';
 import { apiFetchWithAiBackup, formatAiErrorMessage } from '../../utils/apiClient';
 
 interface Stage3OutcomesProps {
@@ -180,9 +184,13 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
     }
   };
 
+  const activeCurriculumModules = (project.curriculum?.modules || []).filter(
+    m => !/^(?:not\s+applicable|n\/a)$/i.test(String(m.title || '').trim())
+  );
   const allOutcomes = [...outcomes.courseOutcomes, ...outcomes.moduleOutcomes];
   const shortOutcomes = allOutcomes.filter(o => o.statement.trim().length <= 5);
   const vagueWarnings = allOutcomes.filter(o => Boolean(detectVagueOutcomeWarning(o.statement)));
+  const grammarIssues = allOutcomes.filter(o => Boolean(detectOutcomeGrammarIssues(o)));
   const canApprove =
     !readOnly &&
     allOutcomes.length > 0 &&
@@ -201,6 +209,31 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
           ? { ...o, ...replaceVagueVerbInStatement(o.statement, o.bloomLevel) }
           : o
       ),
+    });
+  };
+
+  const handleCleanOutcomeSingle = (scope: 'course' | 'module', out: LearningOutcome) => {
+    const cleaned = cleanOutcomeForGovernance(out, project.brief?.industryDomain);
+    if (!cleaned) {
+      removeItem(scope, out.id);
+      return;
+    }
+    updateItem(scope, out.id, {
+      statement: cleaned.statement,
+      actionVerb: cleaned.actionVerb,
+      workplacePerformance: cleaned.workplacePerformance,
+    });
+  };
+
+  const handleCleanAllOutcomeSyntax = () => {
+    const domain = project.brief?.industryDomain;
+    updateOutcomes({
+      courseOutcomes: outcomes.courseOutcomes
+        .map(o => cleanOutcomeForGovernance(o, domain))
+        .filter((o): o is LearningOutcome => Boolean(o)),
+      moduleOutcomes: outcomes.moduleOutcomes
+        .map(o => cleanOutcomeForGovernance(o, domain))
+        .filter((o): o is LearningOutcome => Boolean(o)),
     });
   };
 
@@ -287,6 +320,7 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
 
         {outcomes.courseOutcomes.map(out => {
           const vague = detectVagueOutcomeWarning(out.statement);
+          const grammarIssue = detectOutcomeGrammarIssues(out);
           return (
             <div key={out.id} className="p-3.5 border border-slate-200 rounded-lg space-y-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -354,6 +388,20 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
                   )}
                 </div>
               )}
+              {grammarIssue && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 bg-amber-50/70 border border-amber-200 rounded px-2.5 py-1.5">
+                  <span>{grammarIssue}</span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => handleCleanOutcomeSingle('course', out)}
+                      className="px-2.5 py-1 rounded bg-white border border-amber-300 hover:border-accent text-primary text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Clean Syntax &amp; Casing
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
@@ -367,7 +415,7 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
           </h3>
           <button
             type="button"
-            onClick={() => addOutcome('module', project.curriculum.modules[0]?.id)}
+            onClick={() => addOutcome('module', activeCurriculumModules[0]?.id)}
             className="px-3 py-1.5 text-xs font-bold bg-accent-tint hover:bg-accent-soft border border-accent-border text-primary rounded-lg flex items-center gap-1 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5 text-accent-ink" />
@@ -377,6 +425,7 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
 
         {outcomes.moduleOutcomes.map(out => {
           const vague = detectVagueOutcomeWarning(out.statement);
+          const grammarIssue = detectOutcomeGrammarIssues(out);
           return (
             <div key={out.id} className="p-3.5 border border-slate-200 rounded-lg space-y-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -391,7 +440,7 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
                   onChange={e => updateItem('module', out.id, { moduleId: e.target.value })}
                   className="px-2 py-1 text-xs border border-slate-200 rounded bg-white max-w-[240px]"
                 >
-                  {project.curriculum.modules.map(m => (
+                  {activeCurriculumModules.map(m => (
                     <option key={m.id} value={m.id}>
                       M{m.order}: {m.title}
                     </option>
@@ -448,6 +497,20 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
                   )}
                 </div>
               )}
+              {grammarIssue && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 bg-amber-50/70 border border-amber-200 rounded px-2.5 py-1.5">
+                  <span>{grammarIssue}</span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => handleCleanOutcomeSingle('module', out)}
+                      className="px-2.5 py-1 rounded bg-white border border-amber-300 hover:border-accent text-primary text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Clean Syntax &amp; Casing
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
@@ -487,6 +550,21 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
                   className="px-2.5 py-1 rounded bg-amber-100 border border-amber-300 hover:border-accent text-amber-950 text-[11px] font-bold cursor-pointer"
                 >
                   Fix All Vague Verbs
+                </button>
+              )}
+            </div>
+          ) : grammarIssues.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 text-amber-800">
+              <span>
+                {grammarIssues.length} outcome(s) have syntax or acronym casing advisories ({grammarIssues.map(o => o.code).join(', ')}).
+              </span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={handleCleanAllOutcomeSyntax}
+                  className="px-2.5 py-1 rounded bg-amber-100 border border-amber-300 hover:border-accent text-amber-950 text-[11px] font-bold cursor-pointer"
+                >
+                  Clean All Syntax &amp; Casing
                 </button>
               )}
             </div>

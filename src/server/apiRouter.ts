@@ -1,5 +1,6 @@
 import express from 'express';
 import {
+  GEMINI_DEFAULT_MODEL,
   PRIMARY_GROQ_MODEL,
   SECONDARY_GROQ_MODEL,
   checkKeysConfigured,
@@ -14,11 +15,17 @@ import {
   auditCurriculumCoverageWithAI,
   generateOutcomesWithAI,
   designAssessmentsWithAI,
+  generateModuleCaseStudiesWithAI,
+  generateModuleScenariosWithAI,
+  generateModuleKnowledgeChecksWithAI,
+  generateLessonCoreWithAI,
+  generateLessonPracticeWithAI,
   generateModuleContentWithAI,
   generateModuleScaffoldWithAI,
   generateSingleLessonWithAI,
   generateCourseIntroductionWithAI,
   regenerateComponentWithAI,
+  expandTemplateStubsWithAI,
   processCopilotChatWithAI,
   draftCourseFromCopilotPromptWithAI,
   extractTemplateFromDocumentWithAI,
@@ -744,15 +751,24 @@ export function createApiRouter(options?: {
       primaryModel = PRIMARY_GROQ_MODEL;
       secondaryModel = SECONDARY_GROQ_MODEL;
     }
+    const geminiConfigured = Boolean(keys.gemini);
+    const models = [
+      ...getRegisteredModels('groq'),
+      ...(geminiConfigured ? getRegisteredModels('gemini') : []),
+    ];
     res.json({
       providers: [
         { id: 'groq', name: 'Groq Cloud', isConfigured: keys.groq, keyCount: keys.groqKeyCount },
-        ...(keys.gemini ? [{ id: 'gemini', name: 'Google Gemini (Backup)', isConfigured: true, keyCount: 1 }] : []),
+        ...(geminiConfigured
+          ? [{ id: 'gemini', name: 'Google Gemini (Long-Form & Backup)', isConfigured: true, keyCount: 1 }]
+          : []),
         ...(keys.openai ? [{ id: 'openai', name: 'OpenAI-Compatible (Backup)', isConfigured: true, keyCount: 1 }] : []),
       ],
-      models: getRegisteredModels('groq'),
+      models,
       keysConfigured: keys,
       defaultProvider: 'groq',
+      recommendedLongFormProvider: geminiConfigured ? 'gemini' : 'groq',
+      recommendedLongFormModel: geminiConfigured ? GEMINI_DEFAULT_MODEL : primaryModel,
       primaryModel,
       secondaryModel,
       backupModel: secondaryModel,
@@ -991,6 +1007,35 @@ export function createApiRouter(options?: {
   );
 
   router.post(
+    '/v2/templates/expand-stubs',
+    requireTenantAuth,
+    requireAuthorOrAdminRole,
+    requireAiConcurrencySlot,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { project, expansionQueue, provider, model } = req.body || {};
+        if (!project || typeof project !== 'object' || !Array.isArray(expansionQueue)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Missing project payload or expansionQueue array.',
+          });
+        }
+        const result = await runWithAiTelemetry(req, 'templates.expand_stubs', () =>
+          expandTemplateStubsWithAI({
+            project,
+            expansionQueue,
+            provider,
+            model,
+          })
+        );
+        return res.json({ success: true, ...result });
+      } catch (err: any) {
+        return sendAiError(res, err, 'Could not expand imported template stubs.');
+      }
+    }
+  );
+
+  router.post(
     '/v2/brief/analyse',
     requireTenantAuth,
     requireEditorRole,
@@ -1095,7 +1140,14 @@ export function createApiRouter(options?: {
           return res.status(400).json({ success: false, error: 'Missing brief, curriculum, or outcomes.' });
         }
         const design = await runWithAiTelemetry(req, 'assessments.design', () =>
-          designAssessmentsWithAI({ brief, curriculum, outcomes, provider, model })
+          designAssessmentsWithAI({
+            brief,
+            curriculum,
+            outcomes,
+            provider,
+            model,
+            enforceStrategyContract: true,
+          })
         );
         return res.json({ success: true, ...design });
       } catch (err: any) {
@@ -1111,7 +1163,17 @@ export function createApiRouter(options?: {
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
       try {
-        const { brief, modulePlan, allModules, outcomes, assessments, sources, provider, model } = req.body || {};
+        const {
+          brief,
+          modulePlan,
+          allModules,
+          outcomes,
+          assessments,
+          sources,
+          previousModuleSummaries,
+          provider,
+          model,
+        } = req.body || {};
         if (!brief || !modulePlan) {
           return res.status(400).json({ success: false, error: 'Missing brief or module plan.' });
         }
@@ -1123,6 +1185,9 @@ export function createApiRouter(options?: {
             outcomes,
             assessments: assessments || [],
             sources: sources || [],
+            previousModuleSummaries: Array.isArray(previousModuleSummaries)
+              ? previousModuleSummaries
+              : undefined,
             provider,
             model,
           })
@@ -1141,7 +1206,17 @@ export function createApiRouter(options?: {
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
       try {
-        const { brief, modulePlan, allModules, outcomes, assessments, sources, provider, model } = req.body || {};
+        const {
+          brief,
+          modulePlan,
+          allModules,
+          outcomes,
+          assessments,
+          sources,
+          previousModuleSummaries,
+          provider,
+          model,
+        } = req.body || {};
         if (!brief || !modulePlan) {
           return res.status(400).json({ success: false, error: 'Missing brief or module plan.' });
         }
@@ -1153,6 +1228,9 @@ export function createApiRouter(options?: {
             outcomes: outcomes || { courseOutcomes: [], moduleOutcomes: [], durationRealismNote: '', nqfSummaryNote: '', approval: { approved: false } },
             assessments: assessments || [],
             sources: sources || [],
+            previousModuleSummaries: Array.isArray(previousModuleSummaries)
+              ? previousModuleSummaries
+              : undefined,
             provider,
             model,
           })
@@ -1171,7 +1249,18 @@ export function createApiRouter(options?: {
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
       try {
-        const { brief, modulePlan, lessonPlan, lessonIndex, outcomes, sources, provider, model } = req.body || {};
+        const {
+          brief,
+          modulePlan,
+          lessonPlan,
+          lessonIndex,
+          outcomes,
+          sources,
+          previousLessonSummaries,
+          enforceQualityContract,
+          provider,
+          model,
+        } = req.body || {};
         if (!brief || !modulePlan || !lessonPlan) {
           return res.status(400).json({ success: false, error: 'Missing brief, module plan, or lesson plan.' });
         }
@@ -1183,6 +1272,10 @@ export function createApiRouter(options?: {
             lessonIndex: Number(lessonIndex) || 0,
             outcomes: outcomes || { courseOutcomes: [], moduleOutcomes: [], durationRealismNote: '', nqfSummaryNote: '', approval: { approved: false } },
             sources: sources || [],
+            previousLessonSummaries: Array.isArray(previousLessonSummaries)
+              ? previousLessonSummaries
+              : undefined,
+            enforceQualityContract: Boolean(enforceQualityContract),
             provider,
             model,
           })
@@ -1190,6 +1283,117 @@ export function createApiRouter(options?: {
         return res.json({ success: true, lesson });
       } catch (err: any) {
         return sendAiError(res, err, 'Lesson generation failed.');
+      }
+    }
+  );
+
+  router.post(
+    '/v2/content/generate-part',
+    requireTenantAuth,
+    requireEditorRole,
+    requireAiConcurrencySlot,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const {
+          partType,
+          brief,
+          modulePlan,
+          allModules,
+          lessonPlan,
+          lessonIndex,
+          coreLesson,
+          outcomes,
+          assessments,
+          sources,
+          previousModuleSummaries,
+          previousLessonSummaries,
+          provider,
+          model,
+        } = req.body || {};
+        if (!partType || !brief || !modulePlan) {
+          return res.status(400).json({ success: false, error: 'Missing partType, brief, or modulePlan.' });
+        }
+        const safeOutcomes = outcomes || {
+          courseOutcomes: [],
+          moduleOutcomes: [],
+          durationRealismNote: '',
+          nqfSummaryNote: '',
+          approval: { approved: false },
+        };
+        const partResult = await runWithAiTelemetry(req, `content.part.${String(partType)}`, async () => {
+          switch (partType) {
+            case 'overview_case_studies':
+              return generateModuleCaseStudiesWithAI({
+                brief,
+                modulePlan,
+                allModules: allModules || [modulePlan],
+                outcomes: safeOutcomes,
+                assessments: assessments || [],
+                sources: sources || [],
+                previousModuleSummaries,
+                provider,
+                model,
+              });
+            case 'scenarios':
+              return {
+                scenarios: await generateModuleScenariosWithAI({
+                  brief,
+                  modulePlan,
+                  outcomes: safeOutcomes,
+                  sources: sources || [],
+                  previousModuleSummaries,
+                  provider,
+                  model,
+                }),
+              };
+            case 'knowledge_checks':
+              return {
+                knowledgeChecks: await generateModuleKnowledgeChecksWithAI({
+                  brief,
+                  modulePlan,
+                  outcomes: safeOutcomes,
+                  sources: sources || [],
+                  provider,
+                  model,
+                }),
+              };
+            case 'lesson_core':
+              if (!lessonPlan) throw new Error('Missing lessonPlan for lesson_core.');
+              return (
+                await generateLessonCoreWithAI({
+                  brief,
+                  modulePlan,
+                  lessonPlan,
+                  lessonIndex: Number(lessonIndex) || 0,
+                  outcomes: safeOutcomes,
+                  sources: sources || [],
+                  previousLessonSummaries,
+                  provider,
+                  model,
+                })
+              ).parsed;
+            case 'lesson_practice':
+              if (!lessonPlan || !coreLesson) {
+                throw new Error('Missing lessonPlan or coreLesson for lesson_practice.');
+              }
+              return generateLessonPracticeWithAI({
+                brief,
+                modulePlan,
+                lessonPlan,
+                lessonIndex: Number(lessonIndex) || 0,
+                coreLesson,
+                sources: sources || [],
+                previousLessonSummaries,
+                provider,
+                model,
+              });
+            default:
+              throw new Error(`Unsupported partType: ${String(partType)}`);
+          }
+        });
+        return res.json({ success: true, partType, result: partResult });
+      } catch (err: any) {
+        return sendAiError(res, err, 'Focused content part generation failed.');
       }
     }
   );
@@ -1280,14 +1484,16 @@ export function createApiRouter(options?: {
 
       let routeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
-        const QA_ROUTE_DEADLINE_MS = 53_000;
+        const useExtendedGeminiDeadline =
+          Boolean(checkKeysConfigured().gemini) && provider !== 'groq';
+        const QA_ROUTE_DEADLINE_MS = useExtendedGeminiDeadline ? 85_000 : 53_000;
         const report = await runWithAiTelemetry(req, 'qa.evaluate', () =>
           Promise.race([
             evaluateCourseQAWithAI({ project, weights, provider, model }),
             new Promise<never>((_, reject) => {
               routeTimeoutHandle = setTimeout(() => {
                 const err: any = new Error(
-                  'Stage 6 QA evaluation reached the server execution budget (53s). Partial deterministic checks completed; existing course and QA history preserved.'
+                  `Stage 6 QA evaluation reached the server execution budget (${Math.round(QA_ROUTE_DEADLINE_MS / 1000)}s). Partial deterministic checks completed; existing course and QA history preserved.`
                 );
                 err.status = 504;
                 err.code = 'AI_SERVER_TIMEOUT';

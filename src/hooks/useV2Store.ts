@@ -442,19 +442,29 @@ export function useV2Store(options?: UseV2StoreOptions) {
   const [pendingRecoveryDrafts, setPendingRecoveryDrafts] = useState<CloudRecoveryDraft[]>([]);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
 
-  const [selectedProvider, setSelectedProviderState] = useState<AIProvider>('groq');
+  const [selectedProvider, setSelectedProviderState] = useState<AIProvider>(() => {
+    try {
+      const savedProv = localStorage.getItem(AI_PROVIDER_KEY);
+      if (savedProv === 'gemini' || savedProv === 'groq' || savedProv === 'openai') {
+        return savedProv;
+      }
+    } catch {
+      /* ignore localStorage unavailable */
+    }
+    return 'groq';
+  });
 
   const [selectedModel, setSelectedModelState] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(AI_MODEL_KEY);
       if (
         saved &&
-        !saved.toLowerCase().includes('gemini') &&
-        saved !== 'llama-3.1-8b-instant'
+        saved !== 'llama-3.1-8b-instant' &&
+        !/^gemini-(?:1\.5|2\.0|2\.5)-/i.test(saved)
       ) {
         return saved;
       }
-      if (saved === 'llama-3.1-8b-instant') {
+      if (saved === 'llama-3.1-8b-instant' || /^gemini-(?:1\.5|2\.0|2\.5)-/i.test(String(saved || ''))) {
         localStorage.setItem(AI_MODEL_KEY, 'openai/gpt-oss-120b');
       }
     } catch {
@@ -464,8 +474,9 @@ export function useV2Store(options?: UseV2StoreOptions) {
   });
 
   const [availableModels, setAvailableModels] = useState<AIModelMeta[]>([]);
-  const [keysStatus, setKeysStatus] = useState<{ groq: boolean }>({
+  const [keysStatus, setKeysStatus] = useState<{ groq: boolean; gemini: boolean }>({
     groq: false,
+    gemini: false,
   });
 
   const projectsRef = useRef<CourseProject[]>(projects);
@@ -572,11 +583,33 @@ export function useV2Store(options?: UseV2StoreOptions) {
     fetch('/api/ai/models')
       .then(r => parseApiJson<any>(r))
       .then(data => {
+        if (data.keysConfigured) {
+          setKeysStatus({
+            groq: Boolean(data.keysConfigured.groq),
+            gemini: Boolean(data.keysConfigured.gemini),
+          });
+        }
         if (Array.isArray(data.models)) {
           setAvailableModels(data.models);
           const validIds = new Set(data.models.map((m: AIModelMeta) => m.id));
+          const hasSavedProvider = (() => {
+            try {
+              return Boolean(localStorage.getItem(AI_PROVIDER_KEY));
+            } catch {
+              return false;
+            }
+          })();
+
+          if (!hasSavedProvider && data.recommendedLongFormProvider === 'gemini' && data.keysConfigured?.gemini) {
+            const recModel = String(data.recommendedLongFormModel || 'gemini-4-hydrogen');
+            setSelectedProviderState('gemini');
+            setSelectedModelState(recModel);
+            return;
+          }
+
           if (!validIds.has(selectedModel)) {
             const nextPrimary = String(data.primaryModel || 'openai/gpt-oss-120b');
+            setSelectedProviderState('groq');
             setSelectedModelState(nextPrimary);
             try {
               localStorage.setItem(AI_MODEL_KEY, nextPrimary);
@@ -584,11 +617,6 @@ export function useV2Store(options?: UseV2StoreOptions) {
               /* ignore localStorage unavailable */
             }
           }
-        }
-        if (data.keysConfigured) {
-          setKeysStatus({
-            groq: Boolean(data.keysConfigured.groq),
-          });
         }
       })
       .catch(err => {
@@ -1269,14 +1297,17 @@ export function useV2Store(options?: UseV2StoreOptions) {
   ];
   const activeProject = projects.find(p => p.id === activeProjectId) || null;
 
-  const setProvider = useCallback((_provider: AIProvider) => {
-    setSelectedProviderState('groq');
+  const setProvider = useCallback((provider: AIProvider) => {
+    const nextProvider: AIProvider =
+      provider === 'gemini' || provider === 'openai' ? provider : 'groq';
+    setSelectedProviderState(nextProvider);
     try {
-      localStorage.setItem(AI_PROVIDER_KEY, 'groq');
+      localStorage.setItem(AI_PROVIDER_KEY, nextProvider);
     } catch {
       /* ignore localStorage unavailable */
     }
-    const defaultModel = 'openai/gpt-oss-120b';
+    const defaultModel =
+      nextProvider === 'gemini' ? 'gemini-4-hydrogen' : 'openai/gpt-oss-120b';
     setSelectedModelState(defaultModel);
     try {
       localStorage.setItem(AI_MODEL_KEY, defaultModel);
@@ -1285,14 +1316,26 @@ export function useV2Store(options?: UseV2StoreOptions) {
     }
   }, []);
 
-  const setModel = useCallback((model: string) => {
-    setSelectedModelState(model);
-    try {
-      localStorage.setItem(AI_MODEL_KEY, model);
-    } catch {
-      /* ignore localStorage unavailable */
-    }
-  }, []);
+  const setModel = useCallback(
+    (model: string) => {
+      setSelectedModelState(model);
+      const matchedMeta = availableModels.find(m => m.id === model);
+      if (matchedMeta && matchedMeta.provider !== selectedProvider) {
+        setSelectedProviderState(matchedMeta.provider);
+        try {
+          localStorage.setItem(AI_PROVIDER_KEY, matchedMeta.provider);
+        } catch {
+          /* ignore localStorage unavailable */
+        }
+      }
+      try {
+        localStorage.setItem(AI_MODEL_KEY, model);
+      } catch {
+        /* ignore localStorage unavailable */
+      }
+    },
+    [availableModels, selectedProvider]
+  );
 
   const createProject = useCallback(
     async (project: CourseProject): Promise<boolean> => {

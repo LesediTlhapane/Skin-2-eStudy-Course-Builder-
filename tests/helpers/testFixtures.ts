@@ -337,18 +337,20 @@ export function buildSampleCourseProject(overrides?: Partial<CourseProject>): Co
               title: 'Applying Lawful Processing Beyond Consent',
               durationMinutes: 60,
               explanation:
-                'Under POPIA Section 11, consent is only one of several lawful justifications. Responsible parties may also process personal information where necessary for performing a contract, complying with a legal obligation, protecting a legitimate interest of the data subject, or pursuing legitimate business interests. Section 19 further requires reasonable technical and organisational safeguards overseen by the Information Regulator.',
+                'Under the Protection of Personal Information Act 4 of 2013 (POPIA), Section 11 establishes six distinct lawful justifications for processing personal information. Operational managers frequently make the costly operational mistake of requesting blanket permission for routine HR, payroll, or service-fulfilment workflows when stronger statutory grounds already apply. Under Section 11(1), processing is lawful when: (a) the data subject consents; (b) processing is necessary to carry out actions for the conclusion or performance of a contract to which the data subject is a party; (c) processing complies with an obligation imposed by law on the responsible party; (d) processing protects a legitimate interest of the data subject; (e) processing is necessary for the proper performance of a public law duty by a public body; or (f) processing is necessary for pursuing the legitimate interests of the responsible party or of a third party to whom the information is supplied.\n\nChoosing the correct lawful basis matters operationally because permission granted under Section 11(2) can be withdrawn by a data subject at any time, whereas statutory tax reporting or employment contract administration cannot be halted simply because a staff member revokes agreement. Managers must document the exact processing purpose prior to collection, check that only minimal necessary personal fields are requested under Section 10, and record the retention period tied to that purpose. Where a responsible party relies on Section 11(1)(f) legitimate interests, the team must complete a documented balancing test weighing operational necessity against the statutory rights and reasonable expectations of affected individuals.\n\nSection 19 further obliges every responsible party to secure the integrity and safe custody of personal information in its possession or under its control by taking appropriate, reasonable technical and organisational measures to prevent loss, damage, unauthorised destruction, or unlawful access. In daily workplace operations, appropriate safeguards include role-based access control, multi-factor authentication on human-resources repositories, encryption of portable media or exported spreadsheets, clear-desk discipline, and scheduled deletion of expired records. When a security compromise occurs and there are reasonable grounds to believe that personal information has been accessed or acquired by any unauthorised person, Section 22 requires the Responsible Party to notify both the Information Regulator and affected data subjects as soon as reasonably possible. Regulatory principles taught in this module are provided for educational purposes only and do not constitute formal legal advice.',
               keyTerminology: [
                 {
                   term: 'Responsible Party',
-                  definition: 'Public or private body determining the purpose and means of processing.',
+                  definition: 'Public or private body determining the purpose and means of processing personal information.',
                 },
               ],
               workedExamples: [
-                'HR Payroll Processing: Processed under contractual and legal tax obligations rather than relying solely on revocable employee consent.',
+                'HR Payroll Processing: An HR officer collects employee bank accounts and tax numbers under contractual necessity and SARS statutory obligations rather than relying on revocable consent.',
               ],
-              practicalApplication: 'Audit department spreadsheets for unnecessary personal fields.',
-              guidedActivity: 'Review an intake form and map each field to its lawful justification.',
+              practicalApplication:
+                'Audit department spreadsheets for unnecessary personal fields, record the specific Section 11 justification per column, and remove outdated copies from shared drives.',
+              guidedActivity:
+                'Examine the sample customer intake form, classify each field under its lawful processing condition, and propose two technical safeguards for storage.',
               sourceClaims: [
                 {
                   id: 'sc-1',
@@ -367,10 +369,16 @@ export function buildSampleCourseProject(overrides?: Partial<CourseProject>): Co
               id: 'scen-1',
               title: 'Unencrypted Export Incident',
               contextType: 'Workplace',
-              situation: 'An analyst emails an unencrypted spreadsheet of customer ID numbers externally.',
-              challenge: 'Determine containment and notification duties.',
-              decisionPrompt: 'What steps must the Information Officer take immediately?',
-              modelDebrief: 'Contain exposure, assess risk, notify the Information Regulator and affected data subjects as soon as reasonably possible under Section 22.',
+              situation:
+                'During month-end reconciliation, a junior operations analyst exports an unencrypted CSV file containing 420 customer South African ID numbers and residential addresses and emails it to an external billing contractor via personal webmail.',
+              challenge: 'Determine immediate containment, internal escalation, and statutory notification duties under POPIA.',
+              decisionPrompt: 'What sequence of immediate actions must the Information Officer execute within the first two hours?',
+              modelDebrief:
+                'Immediately contain the exposure by instructing the sender and external recipient to purge the unencrypted file with written confirmation, revoke temporary sharing links, assess forensic access logs, and prepare timely Section 22 notifications to the Information Regulator and affected data subjects.',
+              commonMistakes: [
+                'Waiting weeks for a quarterly audit before notifying the Information Officer.',
+                'Deleting local sent-mail logs instead of preserving incident evidence for forensic assessment.',
+              ],
               keyTakeaway: 'Section 22 requires timely security compromise notifications.',
             },
           ],

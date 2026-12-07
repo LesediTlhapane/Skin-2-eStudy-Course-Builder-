@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import type {
   AIProvider,
@@ -17,7 +18,9 @@ import type {
   CourseProject,
   GeneratedLessonContent,
   GeneratedModuleContent,
+  QAIssueItem,
   SourceVerificationStatus,
+  TemplateImportExpansionStub,
 } from '../../types';
 import {
   apiFetchWithAiBackup,
@@ -34,6 +37,13 @@ import {
   isLessonMatchedToPlan,
   relinkOrphanedContentModules,
 } from '../../utils/stage5Helpers';
+import {
+  applyAllSafeStage5QuickFixes,
+  applyStage5QuickFix,
+  classifyStage5IssueAction,
+  getStage5AuditIssues,
+  type Stage5IssueAction,
+} from '../../utils/stage5QuickFixes';
 
 interface Stage5ContentProps {
   project: CourseProject;
@@ -41,6 +51,7 @@ interface Stage5ContentProps {
   selectedProvider: AIProvider;
   selectedModel: string;
   initialModuleNumber?: number;
+  initialLessonId?: string;
   initialGuidance?: string;
   onUpdateProject: (
     updater: (prev: CourseProject) => CourseProject,
@@ -55,6 +66,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   selectedProvider,
   selectedModel,
   initialModuleNumber,
+  initialLessonId,
   initialGuidance,
   onUpdateProject,
   onApproveAndContinue,
@@ -69,6 +81,8 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isIntroOpen, setIsIntroOpen] = useState(true);
   const [isDraftingIntro, setIsDraftingIntro] = useState(false);
+  const [showWarningsPanel, setShowWarningsPanel] = useState(true);
+  const [isExpandingStubs, setIsExpandingStubs] = useState(false);
   const bulkInFlightRef = useRef(false);
   const introInFlightRef = useRef(false);
   const selectiveInFlightRef = useRef<Set<string>>(new Set());
@@ -92,6 +106,15 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       setRegenPrompt(initialGuidance);
     }
   }, [initialModuleNumber, initialGuidance, plannedModules]);
+
+  useEffect(() => {
+    if (!initialLessonId || typeof document === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`lesson-card-${initialLessonId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [initialLessonId, activeModIdx]);
   const generatedModules = Array.isArray(project.content?.modules)
     ? project.content.modules
     : [];
@@ -117,6 +140,72 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     () => analyzeStage5Completion(plannedModules, generatedModules),
     [plannedModules, generatedModules]
   );
+
+  const stage5AuditIssues = useMemo(
+    () => getStage5AuditIssues(project),
+    [project]
+  );
+
+  const stage5Stubs = useMemo<TemplateImportExpansionStub[]>(() => {
+    const stubs: TemplateImportExpansionStub[] = [];
+    for (const cm of generatedModules) {
+      const pm = plannedModules.find(m => m.id === cm.moduleId);
+      const moduleOrder = pm?.order ?? cm.moduleNumber;
+      for (const gl of cm.lessons || []) {
+        if (gl.needsAuthoring) {
+          stubs.push({
+            targetType: 'lesson',
+            moduleId: cm.moduleId,
+            moduleOrder,
+            targetId: gl.id,
+            title: gl.title,
+            reason: gl.needsAuthoringReason || 'Imported template lesson stub requires full authoring.',
+            templateFieldContext: gl.sourceSpecContext || pm?.purpose || cm.title,
+          });
+        }
+        for (const kt of gl.keyTerminology || []) {
+          if (kt.needsAuthoring) {
+            stubs.push({
+              targetType: 'key_term',
+              moduleId: cm.moduleId,
+              moduleOrder,
+              targetId: `${gl.id}::${kt.term}`,
+              title: kt.term,
+              reason: 'Key term stub requires plain-language definition.',
+              templateFieldContext: gl.title,
+            });
+          }
+        }
+      }
+      for (const sc of cm.scenarios || []) {
+        if (sc.needsAuthoring) {
+          stubs.push({
+            targetType: 'scenario',
+            moduleId: cm.moduleId,
+            moduleOrder,
+            targetId: sc.id,
+            title: sc.title,
+            reason: sc.needsAuthoringReason || 'Scenario stub requires full situation and model debrief.',
+            templateFieldContext: pm?.purpose || cm.title,
+          });
+        }
+      }
+      for (const cs of cm.workplaceCaseStudies || []) {
+        if (cs.needsAuthoring) {
+          stubs.push({
+            targetType: 'case_study',
+            moduleId: cm.moduleId,
+            moduleOrder,
+            targetId: cs.id,
+            title: cs.title,
+            reason: cs.needsAuthoringReason || 'Case study stub requires background and facilitator guide.',
+            templateFieldContext: pm?.purpose || cm.title,
+          });
+        }
+      }
+    }
+    return stubs;
+  }, [generatedModules, plannedModules]);
 
   const hasUpstreamChange = Boolean(
     generatedModules.length > 0 &&
@@ -332,11 +421,19 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       ...compactBrief
     } = project.brief as any;
 
+    const previousModuleSummaries = generatedModules
+      .filter(m => m.moduleNumber < modPlan.order)
+      .sort((a, b) => a.moduleNumber - b.moduleNumber)
+      .map(
+        m =>
+          `M${m.moduleNumber}: "${m.title}" — Lessons: [${(m.lessons || []).map(l => l.title).join(', ')}]; Case Studies: [${(m.workplaceCaseStudies || []).map(c => c.title).join(', ')}]`
+      );
+
     let workingModule: GeneratedModuleContent;
 
     if (!existing) {
       setGeneratingStatus(
-        `Module ${modPlan.order}/${plannedModules.length}: Drafting overview, scenarios & knowledge checks...`
+        `Module ${modPlan.order}/${plannedModules.length}: Authoring case studies, multi-sector scenarios & knowledge checks...`
       );
       const { res: scaffoldRes, data: scaffoldData, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/generate-module-scaffold',
@@ -347,6 +444,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           outcomes: compactOutcomes,
           assessments: compactAssessments,
           sources: compactSources,
+          previousModuleSummaries,
           provider: selectedProvider,
           model: selectedModel,
         },
@@ -393,8 +491,13 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       );
       if (alreadyHasLesson) continue;
 
+      const previousLessonSummaries = workingModule.lessons.map(
+        (prevL, pIdx) =>
+          `L${pIdx + 1}: "${prevL.title}" — Terms: [${(prevL.keyTerminology || []).map(k => k.term).slice(0, 5).join(', ')}]; Examples: [${(prevL.workedExamples || []).slice(0, 2).map(w => String(w || '').slice(0, 75)).join(' | ')}]`
+      );
+
       // Adaptive pacing pause between Groq requests to avoid bursting free-tier TPM/RPM
-      await sleep(usedAnyBackup ? 1500 : 950);
+      await sleep(selectedProvider === 'gemini' ? 350 : usedAnyBackup ? 1500 : 950);
       setGeneratingStatus(
         `Module ${modPlan.order}/${plannedModules.length} · Writing Lesson ${lIdx + 1}/${plannedLessons.length}: ${lp.title}...`
       );
@@ -409,6 +512,8 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
             lessonIndex: lIdx,
             outcomes: compactOutcomes,
             sources: compactSources,
+            previousLessonSummaries,
+            enforceQualityContract: true,
             provider: selectedProvider,
             model: selectedModel,
           },
@@ -597,9 +702,18 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
 
   const handleSelectiveRegen = async (
     targetType: 'lesson' | 'scenario' | 'case_study' | 'knowledge_check',
-    targetId: string
+    targetId: string,
+    overrideModuleId?: string,
+    overrideInstruction?: string
   ) => {
-    if (!activePlan || !activeGenerated) return;
+    const targetModPlan =
+      (overrideModuleId ? plannedModules.find(m => m.id === overrideModuleId) : undefined) ||
+      activePlan;
+    const targetModGen = targetModPlan
+      ? generatedModules.find(m => m.moduleId === targetModPlan.id)
+      : activeGenerated;
+    if (!targetModPlan || !targetModGen) return;
+
     const busyKey = `${targetType}-${targetId}`;
     if (selectiveInFlightRef.current.has(busyKey)) return;
     selectiveInFlightRef.current.add(busyKey);
@@ -607,14 +721,15 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     setErrorMsg(null);
     setRegenSuccessMsg(null);
     try {
+      const instructionText = (overrideInstruction ?? regenPrompt).trim() || undefined;
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/regenerate',
         {
-          project: compactProjectForApi(project, { onlyModuleId: activePlan.id }),
+          project: compactProjectForApi(project, { onlyModuleId: targetModPlan.id }),
           targetType,
-          moduleId: activePlan.id,
+          moduleId: targetModPlan.id,
           targetId,
-          instruction: regenPrompt.trim() || undefined,
+          instruction: instructionText,
           provider: selectedProvider,
           model: selectedModel,
         }
@@ -640,12 +755,14 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
               upstreamCurriculumSignature: sigs.curriculumSignature,
               upstreamOutcomesSignature: sigs.outcomesSignature,
               modules: prev.content.modules.map(m => {
-                if (m.moduleId !== activePlan.id) return m;
+                if (m.moduleId !== targetModPlan.id) return m;
                 if (targetType === 'lesson') {
                   return {
                     ...m,
                     lessons: m.lessons.map(l =>
-                      l.id === targetId ? { ...l, ...updated, editStatus: 'ai_draft' } : l
+                      l.id === targetId
+                        ? { ...l, ...updated, needsAuthoring: false, editStatus: 'ai_draft' }
+                        : l
                     ),
                   };
                 }
@@ -653,7 +770,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                   return {
                     ...m,
                     scenarios: m.scenarios.map(s =>
-                      s.id === targetId ? { ...s, ...updated } : s
+                      s.id === targetId ? { ...s, ...updated, needsAuthoring: false } : s
                     ),
                   };
                 }
@@ -661,7 +778,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                   return {
                     ...m,
                     workplaceCaseStudies: m.workplaceCaseStudies.map(c =>
-                      c.id === targetId ? { ...c, ...updated } : c
+                      c.id === targetId ? { ...c, ...updated, needsAuthoring: false } : c
                     ),
                   };
                 }
@@ -678,14 +795,16 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         },
         {
           trigger: 'ai_generation',
-          summary: `Regenerated ${targetType} in Module ${activePlan.order}`,
+          summary: `Regenerated ${targetType} in Module ${targetModPlan.order}`,
         }
       );
-      setRegenPrompt('');
+      if (!overrideInstruction) {
+        setRegenPrompt('');
+      }
       setRegenSuccessMsg(
-        `Regenerated ${targetType.replace('_', ' ')} in Module ${activePlan.order}${
+        `Regenerated ${targetType.replace('_', ' ')} in Module ${targetModPlan.order}${
           usedBackupModel ? ' (via backup AI model)' : ''
-        }. Return to Stage 6 to re-run QA or continue editing.`
+        }.`
       );
     } catch (err: any) {
       setErrorMsg(err?.message || 'Selective regeneration failed. Existing content was preserved.');
@@ -693,6 +812,138 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       selectiveInFlightRef.current.delete(busyKey);
       setRegenBusyKey(null);
     }
+  };
+
+  const handleExpandStage5Stubs = async (subset?: TemplateImportExpansionStub[]) => {
+    const queue = subset && subset.length > 0 ? subset : stage5Stubs;
+    if (readOnly || isExpandingStubs || queue.length === 0) return;
+    setIsExpandingStubs(true);
+    setErrorMsg(null);
+    setRegenSuccessMsg(null);
+    setBackupNotice(null);
+    try {
+      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+        '/api/v2/templates/expand-stubs',
+        {
+          project: compactProjectForApi(project),
+          expansionQueue: queue,
+          provider: selectedProvider,
+          model: selectedModel,
+        }
+      );
+      if (!res.ok || !data?.success || !data?.updatedContent) {
+        throw new Error(
+          formatAiErrorMessage(
+            res,
+            data,
+            usedBackupModel,
+            'Stub expansion failed. Existing lessons were preserved.'
+          )
+        );
+      }
+      onUpdateProject(
+        prev => ({
+          ...prev,
+          content: {
+            ...prev.content,
+            ...data.updatedContent,
+            modules: data.updatedContent.modules || prev.content.modules,
+            approval: { approved: false },
+          },
+        }),
+        {
+          trigger: 'ai_generation',
+          summary: `Expanded ${data.expandedCount || queue.length} Stage 5 stub(s) with AI`,
+        }
+      );
+      setRegenSuccessMsg(
+        `Expanded ${data.expandedCount || 0} stub item(s) with AI.${
+          usedBackupModel ? ' (via backup AI model)' : ''
+        }`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to expand stubs right now.');
+    } finally {
+      setIsExpandingStubs(false);
+    }
+  };
+
+  const handleQuickFixStage5Issue = (issue: QAIssueItem) => {
+    if (readOnly) return;
+    setErrorMsg(null);
+    setRegenSuccessMsg(null);
+    let feedbackDetail = '';
+    let wasApplied = false;
+    onUpdateProject(prev => {
+      const res = applyStage5QuickFix(prev, issue);
+      wasApplied = res.applied;
+      feedbackDetail = res.detail;
+      return res.applied ? res.nextProject : prev;
+    });
+    if (wasApplied && feedbackDetail) {
+      setRegenSuccessMsg(feedbackDetail);
+    } else if (feedbackDetail) {
+      setErrorMsg(feedbackDetail);
+    }
+  };
+
+  const handleBatchQuickFixStage5 = () => {
+    if (readOnly) return;
+    setErrorMsg(null);
+    setRegenSuccessMsg(null);
+    let count = 0;
+    onUpdateProject(prev => {
+      const res = applyAllSafeStage5QuickFixes(prev);
+      count = res.fixedCount;
+      return res.fixedCount > 0 ? res.nextProject : prev;
+    });
+    if (count > 0) {
+      setRegenSuccessMsg(
+        `Applied ${count} safe Stage 5 warning quick-fix(es). Review any remaining AI-regen items below.`
+      );
+    }
+  };
+
+  const navigateToStage5Location = (moduleNumber?: number, lessonId?: string) => {
+    if (moduleNumber) {
+      const idx = plannedModules.findIndex(m => m.order === moduleNumber);
+      if (idx >= 0) setActiveModIdx(idx);
+    }
+    if (lessonId && typeof document !== 'undefined') {
+      window.setTimeout(() => {
+        const el = document.getElementById(`lesson-card-${lessonId}`);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 90);
+    }
+  };
+
+  const handleWarningAction = (issue: QAIssueItem, action: Stage5IssueAction) => {
+    if (action.kind === 'quick_fix') {
+      handleQuickFixStage5Issue(issue);
+      return;
+    }
+    if (action.kind === 'draft_intro') {
+      void handleDraftCourseIntro();
+      return;
+    }
+    if (action.kind === 'expand_stubs') {
+      const matchingStubs = stage5Stubs.filter(
+        s => !action.moduleId || s.moduleId === action.moduleId
+      );
+      void handleExpandStage5Stubs(matchingStubs.length > 0 ? matchingStubs : stage5Stubs);
+      return;
+    }
+    if (action.kind === 'regenerate' && action.targetType && action.targetId && action.moduleId) {
+      navigateToStage5Location(action.moduleNumber, action.lessonId);
+      void handleSelectiveRegen(
+        action.targetType,
+        action.targetId,
+        action.moduleId,
+        action.instruction
+      );
+      return;
+    }
+    navigateToStage5Location(action.moduleNumber, action.lessonId);
   };
 
   const updateActiveModule = (patch: Partial<GeneratedModuleContent>) => {
@@ -1014,6 +1265,172 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         )}
       </section>
 
+      {/* Stage 5 Warnings & Deliverability Quick-Fix Panel */}
+      {(stage5AuditIssues.length > 0 || stage5Stubs.length > 0) && (() => {
+        const classified = stage5AuditIssues.map(issue => ({
+          issue,
+          action: classifyStage5IssueAction(issue, project),
+        }));
+        const safeFixCount = classified.filter(c => c.action.isSafeBatchFix).length;
+        const blockingCount = stage5AuditIssues.filter(i => i.severity === 'blocking').length;
+        const warningCount = stage5AuditIssues.length - blockingCount;
+
+        return (
+          <section className="bg-white border border-slate-200 border-t-[3px] border-t-amber-500 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 bg-amber-50/70 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setShowWarningsPanel(v => !v)}
+                className="flex items-center gap-2 text-left cursor-pointer"
+              >
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-bold text-primary flex flex-wrap items-center gap-2">
+                    <span>Stage 5 Warnings &amp; Deliverability Checks</span>
+                    {blockingCount > 0 && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-200">
+                        {blockingCount} Blocking
+                      </span>
+                    )}
+                    {warningCount > 0 && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                        {warningCount} Warning(s)
+                      </span>
+                    )}
+                  </h3>
+                  <p className="text-[11px] text-slate-600">
+                    Apply one-click quick fixes or targeted AI regenerations directly from each finding below without needing Copilot.
+                  </p>
+                </div>
+                {showWarningsPanel ? (
+                  <ChevronUp className="w-4 h-4 text-slate-500 ml-1" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-500 ml-1" />
+                )}
+              </button>
+
+              {!readOnly && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {safeFixCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleBatchQuickFixStage5}
+                      className="px-3 py-1.5 rounded-lg bg-primary hover:bg-primary-dark text-primary-contrast border-b-2 border-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Wrench className="w-3.5 h-3.5 text-accent" />
+                      <span>Quick-Fix All Safe Warnings ({safeFixCount})</span>
+                    </button>
+                  )}
+                  {stage5Stubs.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isExpandingStubs}
+                      onClick={() => void handleExpandStage5Stubs()}
+                      className="px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {isExpandingStubs ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isExpandingStubs
+                          ? 'Expanding Stubs...'
+                          : `Expand ${stage5Stubs.length} Stub(s) with AI`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {showWarningsPanel && (
+              <div className="p-4 space-y-2.5 max-h-[420px] overflow-y-auto">
+                {classified.map(({ issue, action }) => {
+                  const busy =
+                    (action.kind === 'regenerate' &&
+                      action.targetType &&
+                      action.targetId &&
+                      regenBusyKey === `${action.targetType}-${action.targetId}`) ||
+                    (action.kind === 'expand_stubs' && isExpandingStubs) ||
+                    (action.kind === 'draft_intro' && isDraftingIntro);
+
+                  return (
+                    <div
+                      key={issue.id}
+                      className={`p-3 rounded-lg border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        issue.severity === 'blocking'
+                          ? 'bg-red-50/70 border-red-200 text-red-950'
+                          : 'bg-amber-50/60 border-amber-200 text-amber-950'
+                      }`}
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              issue.severity === 'blocking'
+                                ? 'bg-red-200 text-red-900'
+                                : 'bg-amber-200 text-amber-900'
+                            }`}
+                          >
+                            {issue.severity}
+                          </span>
+                          <span className="font-bold">{issue.rule}</span>
+                          {issue.affectedSection && (
+                            <span className="text-[11px] opacity-75">· {issue.affectedSection}</span>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-relaxed">{issue.description}</p>
+                        {issue.recommendedFix && (
+                          <p className="text-[11px] opacity-80">
+                            <strong>Fix:</strong> {issue.recommendedFix}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {action.moduleNumber && action.kind !== 'navigate' && (
+                          <button
+                            type="button"
+                            onClick={() => navigateToStage5Location(action.moduleNumber, action.lessonId)}
+                            className="px-2.5 py-1.5 rounded bg-white border border-slate-300 hover:border-primary text-[11px] font-semibold text-slate-700 cursor-pointer"
+                          >
+                            View M{action.moduleNumber}
+                          </button>
+                        )}
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() => handleWarningAction(issue, action)}
+                            className={`px-3 py-1.5 rounded text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
+                              action.kind === 'quick_fix'
+                                ? 'bg-primary hover:bg-primary-dark text-primary-contrast'
+                                : action.kind === 'regenerate' || action.kind === 'expand_stubs' || action.kind === 'draft_intro'
+                                ? 'bg-accent hover:bg-accent-dark text-accent-contrast'
+                                : 'bg-white border border-slate-300 text-primary hover:border-accent'
+                            }`}
+                          >
+                            {busy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : action.kind === 'quick_fix' ? (
+                              <Wrench className="w-3 h-3" />
+                            ) : action.kind === 'navigate' ? null : (
+                              <Sparkles className="w-3 h-3" />
+                            )}
+                            <span>{busy ? 'Applying...' : action.label}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
       {/* Module Selector Tabs */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
         {plannedModules.map((pm, idx) => {
@@ -1217,8 +1634,13 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
 
             return (
               <section
+                id={`lesson-card-${lesson.id}`}
                 key={lesson.id}
-                className="bg-white border border-slate-200 border-t-[3px] border-t-accent/70 rounded-xl p-5 space-y-4"
+                className={`bg-white border rounded-xl p-5 space-y-4 ${
+                  initialLessonId === lesson.id
+                    ? 'border-amber-400 ring-2 ring-amber-200 border-t-[3px] border-t-amber-500'
+                    : 'border-slate-200 border-t-[3px] border-t-accent/70'
+                }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
                   <div className="flex flex-wrap items-center gap-2 flex-1">
@@ -1640,6 +2062,49 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                   className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded"
                 />
 
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Stakeholders (one per line)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={(cs.stakeholders || []).join('\n')}
+                      onChange={e =>
+                        updateActiveModule({
+                          workplaceCaseStudies: activeGenerated.workplaceCaseStudies.map(x =>
+                            x.id === cs.id
+                              ? { ...x, stakeholders: e.target.value.split('\n').filter(Boolean) }
+                              : x
+                          ),
+                        })
+                      }
+                      placeholder="Named roles & competing priorities..."
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Data Points (cited or labelled hypothetical, one per line)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={(cs.dataPoints || []).join('\n')}
+                      onChange={e =>
+                        updateActiveModule({
+                          workplaceCaseStudies: activeGenerated.workplaceCaseStudies.map(x =>
+                            x.id === cs.id
+                              ? { ...x, dataPoints: e.target.value.split('\n').filter(Boolean) }
+                              : x
+                          ),
+                        })
+                      }
+                      placeholder="Metrics/facts [Source N] or Invented for illustration — not real data..."
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded"
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-[11px] font-bold text-slate-600 mb-1">
                     Analysis Questions (one per line)
@@ -1727,6 +2192,62 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                       <span>Regenerate Scenario</span>
                     </button>
                   </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Role
+                      </label>
+                      <input
+                        type="text"
+                        value={sc.role || ''}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id ? { ...x, role: e.target.value } : x
+                            ),
+                          })
+                        }
+                        placeholder="Practitioner role"
+                        className="w-full px-2.5 py-1 text-xs border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Objective
+                      </label>
+                      <input
+                        type="text"
+                        value={sc.objective || ''}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id ? { ...x, objective: e.target.value } : x
+                            ),
+                          })
+                        }
+                        placeholder="Target decision goal"
+                        className="w-full px-2.5 py-1 text-xs border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Constraints
+                      </label>
+                      <input
+                        type="text"
+                        value={sc.constraints || ''}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id ? { ...x, constraints: e.target.value } : x
+                            ),
+                          })
+                        }
+                        placeholder="Time, budget, or legal limits"
+                        className="w-full px-2.5 py-1 text-xs border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                     <div>
                       <label className="block text-[11px] font-bold text-slate-600 mb-1">
@@ -1763,22 +2284,81 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                       />
                     </div>
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                      Decision Prompt
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={sc.decisionPrompt}
-                      onChange={e =>
-                        updateActiveModule({
-                          scenarios: activeGenerated.scenarios.map(x =>
-                            x.id === sc.id ? { ...x, decisionPrompt: e.target.value } : x
-                          ),
-                        })
-                      }
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded"
-                    />
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Decision Prompt
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={sc.decisionPrompt}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id ? { ...x, decisionPrompt: e.target.value } : x
+                            ),
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Decision Options (4 plausible actions, one per line)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={(sc.decisionOptions || []).join('\n')}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id
+                                ? { ...x, decisionOptions: e.target.value.split('\n').filter(Boolean) }
+                                : x
+                            ),
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Recommended Action
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={sc.recommendedAction || ''}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id ? { ...x, recommendedAction: e.target.value } : x
+                            ),
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded bg-surface"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                        Common Mistakes (one per line)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={(sc.commonMistakes || []).join('\n')}
+                        onChange={e =>
+                          updateActiveModule({
+                            scenarios: activeGenerated.scenarios.map(x =>
+                              x.id === sc.id
+                                ? { ...x, commonMistakes: e.target.value.split('\n').filter(Boolean) }
+                                : x
+                            ),
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded bg-surface"
+                      />
+                    </div>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                     <div>

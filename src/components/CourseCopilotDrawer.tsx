@@ -345,7 +345,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
     );
   };
 
-  const handleProposalDecision = (
+  const handleProposalDecision = async (
     msgId: string,
     prop: CopilotProposedChange,
     decision: 'accepted' | 'rejected'
@@ -366,7 +366,10 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
         ...prev,
         [prop.id]: { ok: true, message: result.detail },
       }));
-    } else if (selectedTextContext && onApplySelectedTextReplacement && prop.afterPreview) {
+      return;
+    }
+
+    if (selectedTextContext && onApplySelectedTextReplacement && prop.afterPreview) {
       const selResult = onApplySelectedTextReplacement(selectedTextContext, prop.afterPreview);
       if (selResult.applied) {
         updateProposalStatus(msgId, prop.id, 'accepted');
@@ -374,24 +377,26 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           ...prev,
           [prop.id]: { ok: true, message: selResult.detail },
         }));
-      } else {
-        setProposalFeedback(prev => ({
-          ...prev,
-          [prop.id]: { ok: false, message: result.detail },
-        }));
+        return;
       }
-    } else {
-      setProposalFeedback(prev => ({
-        ...prev,
-        [prop.id]: { ok: false, message: result.detail },
-      }));
     }
+
+    const stage5Fallback = findStage5Target(project, prop);
+    if (stage5Fallback) {
+      await handleRegenerateTargetSection(msgId, prop);
+      return;
+    }
+
+    setProposalFeedback(prev => ({
+      ...prev,
+      [prop.id]: { ok: false, message: result.detail },
+    }));
   };
 
-  const handleBatchAcceptPending = (msg: CopilotMessage) => {
+  const handleBatchAcceptPending = async (msg: CopilotMessage) => {
     const pending = (msg.proposedChanges || []).filter(p => p.status === 'pending');
     for (const prop of pending) {
-      handleProposalDecision(msg.id, prop, 'accepted');
+      await handleProposalDecision(msg.id, prop, 'accepted');
     }
   };
 

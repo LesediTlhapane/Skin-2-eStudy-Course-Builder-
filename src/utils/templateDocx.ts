@@ -19,10 +19,12 @@ import type {
   CourseBrief,
   CourseProject,
   CourseTemplate,
+  CoverageCheckItem,
   CurriculumModulePlan,
   LearningContentPlan,
   LearningOutcomesPlan,
   SourceDocument,
+  TemplateImportExpansionStub,
   WorkflowStage,
 } from '../types';
 import { createEmptyCourseProject } from '../data/benchmarks';
@@ -898,7 +900,49 @@ export interface UploadedFilledTemplateOutcome {
   parsedOutcomes: Partial<LearningOutcomesPlan>;
   parsedAssessments: Partial<AssessmentPlan>;
   parsedContent: Partial<LearningContentPlan>;
+  expansionQueue?: TemplateImportExpansionStub[];
   populatedStages: WorkflowStage[];
+}
+
+export function buildTemplateTopicCoverageChecks(
+  modules: CurriculumModulePlan[]
+): CoverageCheckItem[] {
+  return modules.flatMap(mod =>
+    (mod.topics || []).map((top, tIdx) => {
+      const topTokens = top.title
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 4);
+      const lessons = mod.lessons || [];
+      let matchedLesson =
+        lessons.find(l => {
+          const hay = `${l.title} ${l.purpose || ''} ${(l.keyTerms || []).join(' ')}`.toLowerCase();
+          return topTokens.some(tok => hay.includes(tok));
+        }) ||
+        lessons[Math.min(tIdx, Math.max(0, lessons.length - 1))] ||
+        lessons[0];
+
+      const lessonNum = matchedLesson
+        ? Math.max(1, lessons.findIndex(l => l.id === matchedLesson.id) + 1)
+        : 1;
+      const mappedLocation = matchedLesson
+        ? `Module ${mod.order}: ${mod.title} -> Lesson ${lessonNum}: ${matchedLesson.title}`
+        : `Module ${mod.order}: ${mod.title}`;
+      const notes = matchedLesson
+        ? `Mapped to Module ${mod.order} Lesson ${lessonNum} ("${matchedLesson.title}") from curriculum specification.`
+        : `Mapped to Module ${mod.order} ("${mod.title}") curriculum plan.`;
+
+      return {
+        id: `cov-${mod.id}-${tIdx + 1}`,
+        originalTopic: top.title,
+        status: 'mapped' as const,
+        mappedModuleId: mod.id,
+        mappedLocation,
+        notes,
+      };
+    })
+  );
 }
 
 export function buildCourseProjectFromParsedTemplate(params: {
@@ -967,16 +1011,7 @@ export function buildCourseProjectFromParsedTemplate(params: {
       ...project.curriculum,
       rationale: `Imported ${suggestedModules.length}-module structure from ${fileName} (${matchedTemplate.name}).`,
       modules: suggestedModules,
-      coverageChecks: suggestedModules.flatMap(mod =>
-        mod.topics.map((top, tIdx) => ({
-          id: `cov-${mod.id}-${tIdx + 1}`,
-          originalTopic: top.title,
-          status: 'mapped' as const,
-          mappedModuleId: mod.id,
-          mappedLocation: `Module ${mod.order}: ${mod.title}`,
-          notes: `Imported directly from uploaded Word template.`,
-        }))
-      ),
+      coverageChecks: buildTemplateTopicCoverageChecks(suggestedModules),
       approval: { approved: false },
     };
   }
@@ -1055,6 +1090,10 @@ export function buildCourseProjectFromParsedTemplate(params: {
     project.lifecycleStatus = 'in_development';
   }
 
+  const expansionQueue: TemplateImportExpansionStub[] = Array.isArray(data?.expansionQueue)
+    ? data.expansionQueue
+    : [];
+
   return {
     project,
     matchedTemplate,
@@ -1067,6 +1106,7 @@ export function buildCourseProjectFromParsedTemplate(params: {
     parsedOutcomes,
     parsedAssessments,
     parsedContent,
+    expansionQueue,
     populatedStages,
   };
 }

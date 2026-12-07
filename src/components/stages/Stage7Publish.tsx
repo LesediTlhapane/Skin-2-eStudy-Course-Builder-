@@ -25,6 +25,7 @@ import {
   exportDeliverableHtmlOrPrint,
   exportLmsPackageJson,
   exportScorm12PackageZip,
+  hasUnverifiedSourcesForExport,
 } from '../../utils/exportDeliverables';
 import { apiFetch, parseApiJson } from '../../utils/apiClient';
 import {
@@ -44,7 +45,10 @@ interface Stage7PublishProps {
   activeRole?: CompanyRole | null;
   activeGovernanceRoles?: GovernanceRole[];
   onSyncServerProject?: (project: CourseProject) => void;
-  onJumpToStage?: (stage: WorkflowStage, context?: { moduleNumber?: number; reason?: string }) => void;
+  onJumpToStage?: (
+    stage: WorkflowStage,
+    context?: { moduleNumber?: number; lessonId?: string; reason?: string }
+  ) => void;
 }
 
 const DELIVERABLES: Array<{
@@ -444,7 +448,13 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
                     {onJumpToStage && (
                       <button
                         type="button"
-                        onClick={() => onJumpToStage(issue.stage)}
+                        onClick={() =>
+                          onJumpToStage(issue.stage, {
+                            moduleNumber: issue.moduleNumber,
+                            lessonId: issue.lessonId,
+                            reason: `${issue.title}: ${issue.description}`,
+                          })
+                        }
                         className="px-2 py-0.5 rounded bg-white border border-red-200 text-red-800 font-semibold shrink-0 cursor-pointer"
                       >
                         Stage {issue.stage}
@@ -494,6 +504,26 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
           <strong>Standards & Accreditation Notice:</strong> Aligning a programme to NQF, SAQA, QCTO, SETA, or CPD guidelines prepares the programme for formal review and does not declare formal accreditation.
         </div>
       </div>
+
+      {hasUnverifiedSourcesForExport(project) && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <strong>UNVERIFIED SOURCES — SME VALIDATION REQUIRED:</strong> Because the Source Register has unverified or missing sources, all Word (.docx), HTML, Print, and SCORM 1.2 exports will carry an unverified-sources watermark banner until every source is verified in Stage 1.
+            </div>
+          </div>
+          {onJumpToStage && !isViewer && (
+            <button
+              type="button"
+              onClick={() => onJumpToStage(1)}
+              className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:border-accent text-primary font-bold shrink-0 cursor-pointer"
+            >
+              Verify Sources in Stage 1
+            </button>
+          )}
+        </div>
+      )}
 
       {exportNotice && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 flex items-center gap-2 font-medium">
