@@ -1,10 +1,17 @@
 import type {
   CopilotProposedChange,
   CourseProject,
+  QAIssueItem,
   SelectedTextContext,
   WorkflowStage,
 } from '../types';
 import { computeFullAlignmentReport } from './alignmentHelpers';
+import { runStructuralAndConsistencyAudit } from './courseValidation';
+import { autoFixStage4Assessments } from './stage4Helpers';
+import {
+  applyAllSafeStage5QuickFixes,
+  classifyStage5IssueAction,
+} from './stage5QuickFixes';
 
 export interface ProposalTargetLocation {
   stage: WorkflowStage;
@@ -1461,4 +1468,159 @@ export function applySelectedTextReplacement(
     applied: false,
     detail: 'Could not locate the exact selected snippet cleanly (it may be protected metadata or already modified).',
   };
+}
+
+export interface DeterministicBlockerFixResult {
+  nextProject: CourseProject;
+  changed: boolean;
+  resolvedBlockers: QAIssueItem[];
+  resolvedWarnings: QAIssueItem[];
+  remainingBlockers: QAIssueItem[];
+  remainingWarnings: QAIssueItem[];
+  notes: string[];
+}
+
+export function isBlockerFixPrompt(userMessage: string): boolean {
+  const lower = String(userMessage || '').trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    /\b(fix|resolve|clear|repair|address)\b.*\b(blocker|blockers|blocking|critical|qa|issues?|warnings?|errors?)\b/i.test(
+      lower
+    ) ||
+    /\b(critical\s+blockers?|blocking\s+errors?|failing\s+qa)\b/i.test(lower)
+  );
+}
+
+export function runLocalDeterministicBlockerFix(
+  project: CourseProject
+): DeterministicBlockerFixResult {
+  const beforeAudit = runStructuralAndConsistencyAudit(project);
+  let working: CourseProject = project;
+  const notes: string[] = [];
+
+  // 1. Apply all safe deterministic Stage 5 fixes (0 AI tokens)
+  const stage5Res = applyAllSafeStage5QuickFixes(working);
+  if (stage5Res.fixedCount > 0) {
+    working = stage5Res.nextProject;
+    notes.push(...stage5Res.summaryNotes);
+  }
+
+  // 2. Apply deterministic Stage 4 structural/weight/mapping/MCQ-cleanup repairs when Stage 4 issues exist (0 AI tokens)
+  const midAudit = runStructuralAndConsistencyAudit(working);
+  const hasStage4RepairableIssue =
+    midAudit.blockingErrors.some(
+      b =>
+        b.stage === 4 ||
+        b.id.startsWith('blk-mcq-key-ass-') ||
+        b.id.includes('weight') ||
+        b.id.includes('assessment')
+    ) ||
+    midAudit.warnings.some(
+      w =>
+        w.stage === 4 ||
+        w.id.includes('weight') ||
+        w.id.includes('align-flag') ||
+        w.id.includes('rubric')
+    );
+
+  if (hasStage4RepairableIssue && (working.assessments?.items?.length || 0) > 0) {
+    const stage4Repaired = autoFixStage4Assessments(working, {
+      createStarterIfEmpty: false,
+      rebalanceWeights: true,
+      alignTo100: false,
+    });
+    const postStage4Audit = runStructuralAndConsistencyAudit(stage4Repaired);
+    const reducedStage4Issues =
+      postStage4Audit.blockingErrors.length < midAudit.blockingErrors.length ||
+      postStage4Audit.warnings.length < midAudit.warnings.length;
+    if (reducedStage4Issues) {
+      working = stage4Repaired;
+      notes.push('Repaired Stage 4 assessment weights, rubrics, and outcome alignment deterministically.');
+    }
+  }
+
+  const afterAudit = runStructuralAndConsistencyAudit(working);
+  const afterBlockerIds = new Set(afterAudit.blockingErrors.map(b => b.id));
+  const afterWarningIds = new Set(afterAudit.warnings.map(w => w.id));
+
+  const resolvedBlockers = beforeAudit.blockingErrors.filter(b => !afterBlockerIds.has(b.id));
+  const resolvedWarnings = beforeAudit.warnings.filter(w => !afterWarningIds.has(w.id));
+  const changed =
+    stage5Res.fixedCount > 0 ||
+    resolvedBlockers.length > 0 ||
+    resolvedWarnings.length > 0;
+
+  return {
+    nextProject: changed ? working : project,
+    changed,
+    resolvedBlockers,
+    resolvedWarnings,
+    remainingBlockers: afterAudit.blockingErrors,
+    remainingWarnings: afterAudit.warnings,
+    notes,
+  };
+}
+
+export function buildLocalBlockerActionProposals(
+  project: CourseProject,
+  blockers: QAIssueItem[]
+): CopilotProposedChange[] {
+  return blockers.slice(0, 6).map((issue, idx) => {
+    const stageNum: WorkflowStage =
+      issue.stage && issue.stage >= 1 && issue.stage <= 7
+        ? (issue.stage as WorkflowStage)
+        : 5;
+
+    let targetType: CopilotProposedChange['targetType'] =
+      stageNum === 1
+        ? 'brief_note'
+        : stageNum === 2
+        ? 'curriculum_module'
+        : stageNum === 3
+        ? 'outcome'
+        : stageNum === 4
+        ? 'assessment_item'
+        : 'lesson';
+    let targetId: string | undefined = issue.lessonId;
+    let moduleId: string | undefined;
+    let moduleNumber: number | undefined = issue.moduleNumber;
+
+    if (stageNum === 5) {
+      const action = classifyStage5IssueAction(issue, project);
+      if (action.targetType) targetType = action.targetType;
+      if (action.targetId) targetId = action.targetId;
+      if (action.moduleId) moduleId = action.moduleId;
+      if (action.moduleNumber) moduleNumber = action.moduleNumber;
+    } else if (stageNum === 4) {
+      const assMatch = issue.id.match(/(?:ass|assessment)[-_](.+)$/i);
+      const matchedAss =
+        (assMatch && project.assessments.items.find(a => a.id === assMatch[1])) ||
+        project.assessments.items.find(a =>
+          issue.affectedSection?.toLowerCase().includes(a.title.toLowerCase())
+        );
+      if (matchedAss) {
+        targetId = matchedAss.id;
+        moduleId = matchedAss.moduleId;
+      }
+    }
+
+    return {
+      id: `local-blk-${idx}-${issue.id}`,
+      targetType,
+      targetId,
+      moduleId,
+      moduleNumber,
+      stageHint: stageNum,
+      executionMode: 'confirm',
+      title: issue.affectedSection
+        ? `${issue.rule} — ${issue.affectedSection}`
+        : issue.rule,
+      rationale: issue.description,
+      afterPreview:
+        issue.recommendedFix ||
+        'Use "Regenerate with AI" below for a single targeted repair, or jump directly to this section.',
+      patchPayload: { _actionOnly: true, issueId: issue.id },
+      status: 'pending',
+    };
+  });
 }

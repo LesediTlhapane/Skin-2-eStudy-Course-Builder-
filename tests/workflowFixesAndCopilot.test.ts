@@ -8,7 +8,13 @@ import {
   detectOutcomeGrammarIssues,
 } from '../src/utils/alignmentHelpers.js';
 import { apiFetchWithAiBackup, formatAiErrorMessage } from '../src/utils/apiClient.js';
-import { applyCopilotProposal } from '../src/utils/copilotApply.js';
+import {
+  applyCopilotProposal,
+  buildLocalBlockerActionProposals,
+  isBlockerFixPrompt,
+  runLocalDeterministicBlockerFix,
+} from '../src/utils/copilotApply.js';
+import { processCopilotChatWithAI } from '../src/server/ai/stageTasks.js';
 import {
   autoFixStage4Assessments,
   fixSingleAlignmentFlag,
@@ -1072,6 +1078,71 @@ describe('Workflow Fixes & Copilot Proposals', () => {
         clearGeminiCooldownsForTest();
         process.env = prevEnv;
       }
+    });
+
+    it('resolves deterministic blockers locally with 0 AI tokens and keeps Copilot blocker prompts compact using real client auditFindings', async () => {
+      expect(isBlockerFixPrompt('please fix all critical blockers')).toBe(true);
+      expect(isBlockerFixPrompt('Fix failing QA issues')).toBe(true);
+      expect(isBlockerFixPrompt('Explain Bloom taxonomy levels')).toBe(false);
+
+      const project = buildSampleCourseProject();
+      // Introduce a Stage 4 weight mismatch (deterministic) + short Stage 5 lesson (AI-needed)
+      project.assessments.knowledgeWeightPercent = 90;
+      project.assessments.practicalWeightPercent = 90;
+      project.content.modules[0].lessons[0].explanation = 'Too short explanation.';
+
+      const det = runLocalDeterministicBlockerFix(project);
+      expect(det.changed).toBe(true);
+      expect(
+        det.nextProject.assessments.knowledgeWeightPercent +
+          det.nextProject.assessments.practicalWeightPercent
+      ).toBe(100);
+      expect(det.remainingBlockers.some(b => b.id.startsWith('blk-short-lesson-'))).toBe(true);
+
+      const actionCards = buildLocalBlockerActionProposals(det.nextProject, det.remainingBlockers);
+      expect(actionCards.length).toBeGreaterThan(0);
+      expect(actionCards[0].patchPayload._actionOnly).toBe(true);
+      expect(actionCards[0].stageHint).toBe(5);
+      expect(actionCards[0].targetId).toBe(project.content.modules[0].lessons[0].id);
+
+      // Verify processCopilotChatWithAI respects client auditFindings (not false blockers from compacted lessons) and stays compact
+      const executeSpy = vi.spyOn(aiRouter, 'execute').mockResolvedValueOnce({
+        text: JSON.stringify({
+          reply: 'Targeted fix prepared.',
+          proposedChanges: [],
+        }),
+        provider: 'groq',
+        model: 'openai/gpt-oss-20b',
+        failoverUsed: false,
+        durationMs: 25,
+      });
+
+      await processCopilotChatWithAI({
+        project: det.nextProject,
+        messages: [{ role: 'user', content: 'please fix all critical blockers' }],
+        userMessage: 'please fix all critical blockers',
+        auditFindings: {
+          blockingErrors: [
+            {
+              id: 'blk-custom-1',
+              stage: 5,
+              moduleNumber: 1,
+              lessonId: project.content.modules[0].lessons[0].id,
+              rule: 'Short Lesson',
+              affectedSection: 'Module 1 · Lesson 1',
+              description: 'Lesson below 350 words',
+              recommendedFix: 'Expand lesson explanation to >= 350 words.',
+            },
+          ],
+          warnings: [],
+        },
+      });
+
+      expect(executeSpy).toHaveBeenCalledTimes(1);
+      const sentReq = executeSpy.mock.calls[0][0];
+      expect(sentReq.prompt).toContain('blk-custom-1');
+      expect(sentReq.prompt.length).toBeLessThan(6500);
+      expect(sentReq.maxTokens).toBeLessThanOrEqual(1500);
     });
   });
 });

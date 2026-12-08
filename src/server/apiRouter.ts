@@ -1783,7 +1783,16 @@ export function createApiRouter(options?: {
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
       try {
-        const { project, messages, userMessage, selectedTextContext, activeModuleId, provider, model } = req.body || {};
+        const {
+          project,
+          messages,
+          userMessage,
+          selectedTextContext,
+          activeModuleId,
+          auditFindings,
+          provider,
+          model,
+        } = req.body || {};
         if (!project || typeof project !== 'object' || !userMessage || !String(userMessage).trim()) {
           return res.status(400).json({ success: false, error: 'Missing project or userMessage.' });
         }
@@ -1794,6 +1803,7 @@ export function createApiRouter(options?: {
             userMessage: String(userMessage).slice(0, 8000),
             selectedTextContext,
             activeModuleId,
+            auditFindings,
             provider,
             model,
           })

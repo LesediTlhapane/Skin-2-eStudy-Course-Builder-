@@ -954,6 +954,12 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
           onClearSelectedTextContext={() => setSelectedTextContext(null)}
           onClose={() => setIsCopilotOpen(false)}
           onApplyProposedChange={handleApplyCopilotProposal}
+          onApplyProjectUpdate={(nextProject, summary) =>
+            onUpdateProject(() => nextProject, {
+              trigger: 'auto_save',
+              summary,
+            })
+          }
           onApplySelectedTextReplacement={handleApplySelectedTextReplacement}
           onApplyRegeneratedSection={handleApplyRegeneratedSection}
           onNavigateToSection={handleNavigateFromCopilot}

@@ -23,12 +23,17 @@ import type {
 import {
   apiFetchWithAiBackup,
   compactProjectForApi,
+  compactProjectForStage5Targeted,
   formatAiErrorMessage,
 } from '../utils/apiClient';
 import {
+  buildLocalBlockerActionProposals,
+  isBlockerFixPrompt,
   resolveProposalTargetLocation,
+  runLocalDeterministicBlockerFix,
   type ApplyProposalResult,
 } from '../utils/copilotApply';
+import { runStructuralAndConsistencyAudit } from '../utils/courseValidation';
 
 interface CourseCopilotDrawerProps {
   isOpen: boolean;
@@ -44,6 +49,7 @@ interface CourseCopilotDrawerProps {
   onClearSelectedTextContext?: () => void;
   onClose: () => void;
   onApplyProposedChange: (proposal: CopilotProposedChange) => ApplyProposalResult;
+  onApplyProjectUpdate?: (nextProject: CourseProject, summary: string) => void;
   onApplySelectedTextReplacement?: (
     ctx: SelectedTextContext,
     replacementText: string
@@ -182,6 +188,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
   onClearSelectedTextContext,
   onClose,
   onApplyProposedChange,
+  onApplyProjectUpdate,
   onApplySelectedTextReplacement,
   onApplyRegeneratedSection,
   onNavigateToSection,
@@ -229,20 +236,107 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
     if (!textOverride) setInput('');
     setIsSending(true);
 
+    let workingProject = project;
+    let deterministicPrefix = '';
+    const isBlockerRequest = !activeSelectionCtx?.text && isBlockerFixPrompt(text);
+
+    // 1. Zero-token deterministic pre-pass for blocker/QA fix requests
+    if (isBlockerRequest) {
+      const det = runLocalDeterministicBlockerFix(project);
+      if (det.changed && onApplyProjectUpdate) {
+        onApplyProjectUpdate(
+          det.nextProject,
+          `Copilot deterministic fix: resolved ${det.resolvedBlockers.length} blocker(s) and ${det.resolvedWarnings.length} warning(s) (0 AI tokens)`
+        );
+        workingProject = det.nextProject;
+      }
+
+      if (det.remainingBlockers.length === 0) {
+        const summaryLines: string[] = [];
+        if (det.changed) {
+          summaryLines.push(
+            `Resolved ${det.resolvedBlockers.length} critical blocker(s) and ${det.resolvedWarnings.length} warning(s) automatically with deterministic TypeScript repairs (0 AI tokens used).`
+          );
+          if (det.notes.length > 0) {
+            summaryLines.push(det.notes.slice(0, 4).map(n => `• ${n}`).join('\n'));
+          }
+        } else {
+          summaryLines.push(
+            'Your course currently has 0 critical blockers across Stages 1–6 (verified locally with 0 AI tokens).'
+          );
+        }
+        if (det.remainingWarnings.length > 0) {
+          summaryLines.push(
+            `${det.remainingWarnings.length} non-blocking warning(s) remain for optional polish — they do not block Stage 6 QA or publishing.`
+          );
+        } else {
+          summaryLines.push('All structural and quality checks are clear. You can proceed to Stage 6 QA.');
+        }
+        setLastFailedRequest(null);
+        setMessages(prev => [
+          ...prev,
+          {
+            id: `a-det-${Date.now()}`,
+            role: 'assistant',
+            content: summaryLines.join('\n\n'),
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        setIsSending(false);
+        return;
+      }
+
+      if (det.changed) {
+        deterministicPrefix = `Applied deterministic repairs first (0 AI tokens): cleared ${det.resolvedBlockers.length} blocker(s) and ${det.resolvedWarnings.length} warning(s). ${det.remainingBlockers.length} AI-assisted critical blocker(s) remain:\n\n`;
+      }
+    }
+
+    // Compute real full-course audit findings BEFORE compactProjectForApi strips non-focused lesson text
+    const realFullAudit = runStructuralAndConsistencyAudit(workingProject);
+    const clientAuditFindings = {
+      blockingErrors: realFullAudit.blockingErrors.slice(0, 8).map(b => ({
+        id: b.id,
+        stage: b.stage,
+        moduleNumber: b.moduleNumber,
+        lessonId: b.lessonId,
+        rule: b.rule,
+        affectedSection: b.affectedSection,
+        description: b.description,
+        recommendedFix: b.recommendedFix,
+      })),
+      warnings: realFullAudit.warnings.slice(0, 8).map(w => ({
+        id: w.id,
+        stage: w.stage,
+        moduleNumber: w.moduleNumber,
+        lessonId: w.lessonId,
+        rule: w.rule,
+        affectedSection: w.affectedSection,
+        description: w.description,
+        recommendedFix: w.recommendedFix,
+      })),
+    };
+
     try {
+      const firstBlockerModNum = realFullAudit.blockingErrors.find(b => b.moduleNumber)?.moduleNumber;
+      const blockerFocusModId = firstBlockerModNum
+        ? workingProject.content.modules.find(m => m.moduleNumber === firstBlockerModNum)?.moduleId
+        : undefined;
       const focusModuleId =
-        activeSelectionCtx?.moduleId || project.content.modules[0]?.moduleId;
+        activeSelectionCtx?.moduleId ||
+        blockerFocusModId ||
+        workingProject.content.modules[0]?.moduleId;
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/copilot/chat',
         {
-          project: compactProjectForApi(project, {
+          project: compactProjectForApi(workingProject, {
             focusModuleId,
             includeLessonText: false,
           }),
-          messages: nextHistory.map(m => ({ role: m.role, content: m.content })),
+          messages: nextHistory.slice(-5).map(m => ({ role: m.role, content: m.content })),
           userMessage: text,
           selectedTextContext: activeSelectionCtx || undefined,
           activeModuleId: focusModuleId,
+          auditFindings: clientAuditFindings,
           provider: selectedProvider,
           model: selectedModel,
         }
@@ -290,7 +384,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       const assistantMsg: CopilotMessage = {
         id: `a-${Date.now()}`,
         role: 'assistant',
-        content: data.reply,
+        content: `${deterministicPrefix}${data.reply}`,
         timestamp: new Date().toISOString(),
         proposedChanges: processedProposals,
       };
@@ -298,13 +392,23 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       setMessages(prev => [...prev, assistantMsg]);
     } catch (err: any) {
       setLastFailedRequest({ text, ctx: activeSelectionCtx });
+      const fallbackActionProposals =
+        isBlockerRequest && realFullAudit.blockingErrors.length > 0
+          ? buildLocalBlockerActionProposals(workingProject, realFullAudit.blockingErrors)
+          : undefined;
+      const errMessage = err?.message || 'Unable to reach Copilot AI service.';
+      const fallbackNote =
+        fallbackActionProposals && fallbackActionProposals.length > 0
+          ? `${deterministicPrefix}AI rate limit reached (${errMessage})\n\nWhile the rate limit clears, here are the ${realFullAudit.blockingErrors.length} verified critical blocker(s) detected locally (0 AI tokens). You can fix them one at a time using "Regenerate with AI" or jump directly to each section below:`
+          : `${deterministicPrefix}Error: ${errMessage}`;
       setMessages(prev => [
         ...prev,
         {
           id: `err-${Date.now()}`,
           role: 'assistant',
-          content: `Error: ${err?.message || 'Unable to reach Copilot AI service.'}`,
+          content: fallbackNote,
           timestamp: new Date().toISOString(),
+          proposedChanges: fallbackActionProposals,
         },
       ]);
     } finally {
@@ -394,7 +498,9 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
   };
 
   const handleBatchAcceptPending = async (msg: CopilotMessage) => {
-    const pending = (msg.proposedChanges || []).filter(p => p.status === 'pending');
+    const pending = (msg.proposedChanges || []).filter(
+      p => p.status === 'pending' && !p.patchPayload?._actionOnly
+    );
     for (const prop of pending) {
       await handleProposalDecision(msg.id, prop, 'accepted');
     }
@@ -416,7 +522,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/regenerate',
         {
-          project: compactProjectForApi(project, { onlyModuleId: target.moduleId }),
+          project: compactProjectForStage5Targeted(project, target.moduleId),
           targetType: target.targetType,
           moduleId: target.moduleId,
           targetId: target.targetId,
@@ -617,14 +723,15 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
 
               {msg.proposedChanges && msg.proposedChanges.length > 0 && (
                 <div className="space-y-2.5 text-left">
-                  {pendingProps.length > 1 && (
+                  {pendingProps.filter(p => !p.patchPayload?._actionOnly).length > 1 && (
                     <div className="flex justify-end">
                       <button
                         type="button"
                         onClick={() => handleBatchAcceptPending(msg)}
                         className="px-2.5 py-1 rounded bg-accent hover:bg-accent-dark text-accent-contrast text-[11px] font-bold cursor-pointer"
                       >
-                        Accept & Apply All Pending ({pendingProps.length})
+                        Accept & Apply All Pending (
+                        {pendingProps.filter(p => !p.patchPayload?._actionOnly).length})
                       </button>
                     </div>
                   )}
@@ -634,6 +741,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
                     const stage5Target = findStage5Target(project, prop);
                     const fb = proposalFeedback[prop.id];
                     const isRegenBusy = regenProposalId === prop.id;
+                    const isActionOnlyCard = Boolean(prop.patchPayload?._actionOnly);
 
                     return (
                       <div
@@ -681,7 +789,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
                         )}
 
                         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          {prop.status === 'pending' && (
+                          {prop.status === 'pending' && !isActionOnlyCard && (
                             <>
                               <button
                                 type="button"

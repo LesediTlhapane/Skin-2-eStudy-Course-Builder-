@@ -216,13 +216,17 @@ function isAuthFailureError(err: any): boolean {
 function isRequestTooLargeError(err: any): boolean {
   const status = err?.status || err?.statusCode;
   const msg = String(err?.message || '').toLowerCase();
+  const hasAccumulatedMinuteUsage = /\bused\s+[1-9]\d*\b/i.test(msg);
   return (
     status === 413 ||
     msg.includes('413') ||
     msg.includes('request too large') ||
     msg.includes('reduce your message') ||
     msg.includes('reduce max_tokens') ||
-    (msg.includes('requested') && msg.includes('limit') && (msg.includes('tpm') || msg.includes('otpm')))
+    (!hasAccumulatedMinuteUsage &&
+      msg.includes('requested') &&
+      msg.includes('limit') &&
+      (msg.includes('tpm') || msg.includes('otpm')))
   );
 }
 
@@ -441,7 +445,7 @@ export class GroqProvider implements AIProviderAdapter {
     const estPromptTokens = Math.ceil(
       (request.prompt.length + (request.systemInstruction?.length || 0)) / 3.5
     );
-    const tpmSafeCeiling = Math.max(1400, 7200 - estPromptTokens);
+    const tpmSafeCeiling = Math.max(800, 7000 - estPromptTokens);
     const requestedMaxTokens = Math.min(
       Math.max(request.maxTokens || 3200, 256),
       tpmSafeCeiling,
@@ -824,7 +828,12 @@ export class GroqProvider implements AIProviderAdapter {
       return null;
     };
 
-    const primaryLoopResult = await runExecutionLoop(executionPairs);
+    const usedDirectHighTpmFallback = executionPairs === readyHighTpmPairs;
+    const highTpmSafeCap = Math.min(2200, Math.max(800, 5600 - estPromptTokens));
+    const primaryLoopResult = await runExecutionLoop(
+      executionPairs,
+      usedDirectHighTpmFallback ? highTpmSafeCap : undefined
+    );
     if (primaryLoopResult) return primaryLoopResult;
 
     // 7. If primary/secondary hit per-model 429/413 TPM limits (not 404, not org-wide), try higher-TPM Groq models
@@ -838,7 +847,7 @@ export class GroqProvider implements AIProviderAdapter {
         p => !triedModels.has(p.model) && !deadKeys.has(p.apiKey) && !unavailableModels.has(p.model)
       );
       if (untriedHighTpmPairs.length > 0) {
-        const highTpmResult = await runExecutionLoop(untriedHighTpmPairs, 2600);
+        const highTpmResult = await runExecutionLoop(untriedHighTpmPairs, highTpmSafeCap);
         if (highTpmResult) return highTpmResult;
       }
     }

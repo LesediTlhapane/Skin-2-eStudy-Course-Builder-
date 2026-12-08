@@ -2241,6 +2241,28 @@ export async function processCopilotChatWithAI(params: {
   userMessage: string;
   selectedTextContext?: SelectedTextContext;
   activeModuleId?: string;
+  auditFindings?: {
+    blockingErrors?: Array<{
+      id: string;
+      stage?: number;
+      moduleNumber?: number;
+      lessonId?: string;
+      rule: string;
+      affectedSection?: string;
+      description: string;
+      recommendedFix?: string;
+    }>;
+    warnings?: Array<{
+      id: string;
+      stage?: number;
+      moduleNumber?: number;
+      lessonId?: string;
+      rule: string;
+      affectedSection?: string;
+      description: string;
+      recommendedFix?: string;
+    }>;
+  };
   provider?: AIProvider;
   model?: string;
 }): Promise<{
@@ -2274,40 +2296,85 @@ export async function processCopilotChatWithAI(params: {
   const activeModId = params.activeModuleId || params.selectedTextContext?.moduleId;
   const isSelectionFocused = Boolean(params.selectedTextContext?.text?.trim());
   const targetStage = params.selectedTextContext?.stage || activeStage;
-  const liveAudit = runStructuralAndConsistencyAudit(params.project);
+  const msgLower = String(params.userMessage || '').toLowerCase();
+
+  // Prefer client-computed real audit findings (computed on uncompacted project before stripping lesson text)
+  const rawAudit =
+    params.auditFindings &&
+    (Array.isArray(params.auditFindings.blockingErrors) ||
+      Array.isArray(params.auditFindings.warnings))
+      ? {
+          blockingErrors: params.auditFindings.blockingErrors || [],
+          warnings: params.auditFindings.warnings || [],
+        }
+      : runStructuralAndConsistencyAudit(params.project);
+
+  const isBlockerOrQaIntent =
+    /\b(blocker|blockers|blocking|critical|qa|warning|warnings|audit|fix|resolve|issue|issues|fail|failing|readiness|error|errors)\b/i.test(
+      msgLower
+    );
+  const isSourceIntent = /\b(source|sources|reference|references|document|documents|citation|citations|verify|uploaded)\b/i.test(
+    msgLower
+  );
+  const isAssessmentIntent = /\b(assessment|assessments|mcq|question|questions|rubric|quiz|stage\s*4|weighting|pass\s*mark)\b/i.test(
+    msgLower
+  );
+  const isOutcomeIntent = /\b(outcome|outcomes|clo|mlo|bloom|stage\s*3|alignment)\b/i.test(msgLower);
+  const mentionedModuleMatch = msgLower.match(/\b(?:module|mod|m)\s*(\d+)\b/i);
+  const mentionedModuleNumber = mentionedModuleMatch ? Number(mentionedModuleMatch[1]) : undefined;
+
   const compactAuditFindings = {
-    blockingErrors: liveAudit.blockingErrors.slice(0, 10).map(b => ({
+    blockingErrors: rawAudit.blockingErrors.slice(0, 6).map(b => ({
       id: b.id,
       stage: b.stage,
       moduleNumber: b.moduleNumber,
       lessonId: b.lessonId,
-      rule: b.rule,
-      affectedSection: b.affectedSection,
-      description: b.description.slice(0, 180),
-      recommendedFix: (b.recommendedFix || '').slice(0, 160),
+      rule: String(b.rule || '').slice(0, 80),
+      affectedSection: String(b.affectedSection || '').slice(0, 90),
+      description: String(b.description || '').slice(0, 140),
+      recommendedFix: String(b.recommendedFix || '').slice(0, 110),
     })),
-    warnings: liveAudit.warnings.slice(0, 15).map(w => ({
+    warnings: rawAudit.warnings.slice(0, isBlockerOrQaIntent ? 6 : 4).map(w => ({
       id: w.id,
       stage: w.stage,
       moduleNumber: w.moduleNumber,
       lessonId: w.lessonId,
-      rule: w.rule,
-      affectedSection: w.affectedSection,
-      description: w.description.slice(0, 180),
-      recommendedFix: (w.recommendedFix || '').slice(0, 160),
+      rule: String(w.rule || '').slice(0, 80),
+      affectedSection: String(w.affectedSection || '').slice(0, 90),
+      description: String(w.description || '').slice(0, 120),
     })),
+    totalBlockingErrors: rawAudit.blockingErrors.length,
+    totalWarnings: rawAudit.warnings.length,
+  };
+
+  // Identify only modules referenced by active findings or user prompt to stay well under Groq 8K/6K TPM ceilings
+  const referencedModNumbers = new Set<number>();
+  if (mentionedModuleNumber) referencedModNumbers.add(mentionedModuleNumber);
+  for (const finding of [...compactAuditFindings.blockingErrors, ...compactAuditFindings.warnings]) {
+    if (typeof finding.moduleNumber === 'number') {
+      referencedModNumbers.add(finding.moduleNumber);
+    }
+  }
+  const referencedLessonIds = new Set<string>(
+    [...compactAuditFindings.blockingErrors, ...compactAuditFindings.warnings]
+      .map(f => f.lessonId)
+      .filter((id): id is string => Boolean(id))
+  );
+
+  const briefHeader = {
+    title: params.project.brief.title,
+    code: params.project.brief.code,
+    domain: params.project.brief.industryDomain,
+    audience: params.project.brief.targetAudience,
+    level: params.project.brief.experienceLevel,
+    duration: params.project.brief.estimatedDuration,
+    metadataLocked: params.project.brief.metadataLocked,
   };
 
   const compactContext = isSelectionFocused
     ? {
         stage: targetStage,
-        brief: {
-          title: params.project.brief.title,
-          code: params.project.brief.code,
-          domain: params.project.brief.industryDomain,
-          audience: params.project.brief.targetAudience,
-          metadataLocked: params.project.brief.metadataLocked,
-        },
+        brief: briefHeader,
         ...(targetStage === 2
           ? {
               curriculumModules: params.project.curriculum.modules.map(m => ({
@@ -2323,19 +2390,19 @@ export async function processCopilotChatWithAI(params: {
                 ...params.project.outcomes.courseOutcomes,
                 ...params.project.outcomes.moduleOutcomes,
               ]
-                .slice(0, 25)
+                .slice(0, 16)
                 .map(o => ({
                   id: o.id,
                   code: o.code,
                   scope: o.scope,
                   moduleId: o.moduleId,
-                  statement: (o.statement || '').slice(0, 140),
+                  statement: (o.statement || '').slice(0, 110),
                 })),
             }
           : {}),
         ...(targetStage === 4
           ? {
-              assessments: params.project.assessments.items.slice(0, 20).map(a => ({
+              assessments: params.project.assessments.items.slice(0, 12).map(a => ({
                 id: a.id,
                 moduleId: a.moduleId,
                 title: a.title,
@@ -2345,15 +2412,10 @@ export async function processCopilotChatWithAI(params: {
           : {}),
         ...(targetStage === 5
           ? {
-              courseIntroduction: params.project.content.courseIntroduction
-                ? {
-                    whyThisMatters: (params.project.content.courseIntroduction.whyThisMatters || '').slice(0, 140),
-                    outcomesOverview: (params.project.content.courseIntroduction.outcomesOverview || '').slice(0, 140),
-                  }
-                : null,
-              contentModules: params.project.content.modules.map(cm => {
-                const isFocused = !activeModId || cm.moduleId === activeModId;
-                return {
+              contentModules: params.project.content.modules
+                .filter(cm => !activeModId || cm.moduleId === activeModId)
+                .slice(0, 2)
+                .map(cm => ({
                   id: cm.id,
                   moduleId: cm.moduleId,
                   moduleNumber: cm.moduleNumber,
@@ -2361,147 +2423,208 @@ export async function processCopilotChatWithAI(params: {
                   lessons: cm.lessons.map(l => ({
                     id: l.id,
                     title: l.title,
-                    explanationExcerpt: isFocused ? (l.explanation || '').slice(0, 180) : undefined,
+                    explanationExcerpt: (l.explanation || '').slice(0, 140),
                   })),
                   scenarios: cm.scenarios.map(s => ({ id: s.id, title: s.title })),
                   caseStudies: cm.workplaceCaseStudies.map(c => ({ id: c.id, title: c.title })),
-                  knowledgeChecks: cm.knowledgeChecks.map(k => ({
+                  knowledgeChecks: cm.knowledgeChecks.slice(0, 5).map(k => ({
                     id: k.id,
                     outcomeCode: k.outcomeCode,
-                    question: (k.question || '').slice(0, 90),
+                    question: (k.question || '').slice(0, 80),
                   })),
-                };
-              }),
+                })),
             }
           : {}),
         activeAuditFindings: compactAuditFindings,
-        ...(targetStage >= 6 && params.project.latestQA
-          ? {
-              latestQASummary: {
-                verdict: params.project.latestQA.verdict,
-                weightedScore: params.project.latestQA.weightedScore,
-                blockingErrors: (params.project.latestQA.blockingErrors || []).slice(0, 5),
-                warnings: (params.project.latestQA.warnings || []).slice(0, 5),
-              },
-            }
-          : {}),
         sources: (params.project.sources || []).slice(0, 2).map(s => ({
           id: s.id,
           title: s.title,
           status: s.verificationStatus,
-          excerpt: (s.summary || s.extractedText || '').slice(0, 280),
+          excerpt: (s.summary || s.extractedText || '').slice(0, 220),
         })),
       }
-    : {
+    : isBlockerOrQaIntent
+    ? {
         stage: activeStage,
-        brief: {
-          title: params.project.brief.title,
-          code: params.project.brief.code,
-          domain: params.project.brief.industryDomain,
-          purpose: (params.project.brief.purpose || '').slice(0, 280),
-          audience: params.project.brief.targetAudience,
-          level: params.project.brief.experienceLevel,
-          duration: params.project.brief.estimatedDuration,
-          aiMode: params.project.brief.aiIntegrationMode,
-          metadataLocked: params.project.brief.metadataLocked,
-          learningRequirements: (params.project.brief.learningRequirements || '').slice(0, 260),
-          subjectTopics: (params.project.brief.subjectTopicsInput || '').slice(0, 260),
-        },
-        courseIntroduction: params.project.content.courseIntroduction
+        brief: briefHeader,
+        activeAuditFindings: compactAuditFindings,
+        ...(params.project.latestQA
           ? {
-              whyThisMatters: (params.project.content.courseIntroduction.whyThisMatters || '').slice(0, 140),
-              intendedLearners: (params.project.content.courseIntroduction.intendedLearners || '').slice(0, 120),
-              outcomesOverview: (params.project.content.courseIntroduction.outcomesOverview || '').slice(0, 120),
+              latestQASummary: {
+                verdict: params.project.latestQA.verdict,
+                weightedScore: params.project.latestQA.weightedScore,
+                blockingErrors: (params.project.latestQA.blockingErrors || []).slice(0, 4).map(e => ({
+                  id: e.id,
+                  stage: e.stage,
+                  rule: String(e.rule || '').slice(0, 70),
+                  affectedSection: String(e.affectedSection || '').slice(0, 80),
+                })),
+              },
             }
-          : null,
-        curriculumModules: params.project.curriculum.modules.map(m => ({
-          id: m.id,
-          order: m.order,
-          title: m.title,
-          purpose: (m.purpose || '').slice(0, 120),
-          lessons: m.lessons.map(l => ({
-            id: l.id,
-            title: l.title,
-            outcomeIds: l.outcomeIds || [],
-          })),
-        })),
-        coverageGaps: params.project.curriculum.coverageChecks
-          .filter(c => c.status !== 'mapped')
-          .slice(0, 10),
-        outcomes: [
-          ...params.project.outcomes.courseOutcomes,
-          ...params.project.outcomes.moduleOutcomes,
-        ]
-          .slice(0, 30)
-          .map(o => ({
-            id: o.id,
-            code: o.code,
-            scope: o.scope,
-            moduleId: o.moduleId,
-            bloomLevel: o.bloomLevel,
-            statement: (o.statement || '').slice(0, 140),
-          })),
-        assessments: params.project.assessments.items.slice(0, 20).map(a => ({
-          id: a.id,
-          moduleId: a.moduleId,
-          title: a.title,
-          type: a.type,
-          outcomeIds: a.outcomeIds || [],
-        })),
-        contentModules: params.project.content.modules.map(cm => {
-          const isFocused = !activeModId || cm.moduleId === activeModId;
-          return {
+          : {}),
+        ...(compactAuditFindings.blockingErrors.some(b => b.stage === 3) || isOutcomeIntent
+          ? {
+              outcomes: [
+                ...params.project.outcomes.courseOutcomes,
+                ...params.project.outcomes.moduleOutcomes,
+              ]
+                .slice(0, 14)
+                .map(o => ({
+                  id: o.id,
+                  code: o.code,
+                  moduleId: o.moduleId,
+                  bloomLevel: o.bloomLevel,
+                  statement: (o.statement || '').slice(0, 100),
+                })),
+            }
+          : {}),
+        ...(compactAuditFindings.blockingErrors.some(b => b.stage === 4) || isAssessmentIntent
+          ? {
+              assessments: params.project.assessments.items.slice(0, 10).map(a => ({
+                id: a.id,
+                moduleId: a.moduleId,
+                title: a.title,
+                type: a.type,
+                outcomeIds: (a.outcomeIds || []).slice(0, 4),
+              })),
+            }
+          : {}),
+        contentModules: params.project.content.modules
+          .filter(
+            cm =>
+              referencedModNumbers.size === 0 ||
+              referencedModNumbers.has(cm.moduleNumber) ||
+              cm.moduleId === activeModId
+          )
+          .slice(0, 4)
+          .map(cm => ({
             id: cm.id,
             moduleId: cm.moduleId,
             moduleNumber: cm.moduleNumber,
             title: cm.title,
-            introduction: isFocused ? (cm.introduction || '').slice(0, 240) : undefined,
-            summary: isFocused ? (cm.summary || '').slice(0, 180) : undefined,
-            lessons: cm.lessons.map(l => ({
-              id: l.id,
-              lessonPlanId: l.lessonPlanId,
-              title: l.title,
-              outcomeIds: l.outcomeIds || [],
-              explanationExcerpt: isFocused ? (l.explanation || '').slice(0, 240) : undefined,
-            })),
-            scenarios: cm.scenarios.map(s => ({ id: s.id, title: s.title })),
-            caseStudies: cm.workplaceCaseStudies.map(c => ({ id: c.id, title: c.title })),
-            knowledgeChecks: cm.knowledgeChecks.map(k => ({
+            lessons: cm.lessons
+              .filter(
+                l =>
+                  referencedLessonIds.size === 0 ||
+                  referencedLessonIds.has(l.id) ||
+                  Boolean(l.needsAuthoring) ||
+                  referencedModNumbers.has(cm.moduleNumber)
+              )
+              .slice(0, 5)
+              .map(l => ({
+                id: l.id,
+                title: l.title,
+                needsAuthoring: Boolean(l.needsAuthoring),
+                explanationExcerpt: (l.explanation || '').slice(0, 140),
+              })),
+            scenarios: cm.scenarios.slice(0, 3).map(s => ({ id: s.id, title: s.title })),
+            caseStudies: cm.workplaceCaseStudies.slice(0, 3).map(c => ({ id: c.id, title: c.title })),
+            knowledgeChecks: cm.knowledgeChecks.slice(0, 4).map(k => ({
               id: k.id,
               outcomeCode: k.outcomeCode,
-              question: (k.question || '').slice(0, 90),
+              question: (k.question || '').slice(0, 70),
             })),
-          };
-        }),
-        alignmentFlags: params.project.assessments.alignmentFlags.slice(0, 12),
-        activeAuditFindings: compactAuditFindings,
-        latestQASummary: params.project.latestQA
+          })),
+        ...(isSourceIntent
           ? {
-              verdict: params.project.latestQA.verdict,
-              weightedScore: params.project.latestQA.weightedScore,
-              blockingErrors: (params.project.latestQA.blockingErrors || []).slice(0, 6),
-              warnings: (params.project.latestQA.warnings || []).slice(0, 6),
-              criticalFailures: params.project.latestQA.criticalFailures.slice(0, 6),
+              sources: (params.project.sources || []).slice(0, 3).map(s => ({
+                id: s.id,
+                title: s.title,
+                status: s.verificationStatus,
+                excerpt: (s.summary || s.extractedText || '').slice(0, 260),
+              })),
             }
-          : null,
-        sources: (params.project.sources || []).slice(0, 4).map(s => ({
-          id: s.id,
-          title: s.title,
-          authorOrOrganisation: s.authorOrOrganisation,
-          status: s.verificationStatus,
-          verifiedBy: s.verifiedBy,
-          keyTopics: (s.keyTopics || []).slice(0, 6),
-          excerpt: (s.summary || s.extractedText || '').slice(0, 400),
+          : {
+              sourceCount: (params.project.sources || []).length,
+            }),
+      }
+    : {
+        stage: activeStage,
+        brief: {
+          ...briefHeader,
+          purpose: (params.project.brief.purpose || '').slice(0, 180),
+        },
+        courseIntroduction: params.project.content.courseIntroduction
+          ? {
+              present: true,
+              whyThisMatters: (params.project.content.courseIntroduction.whyThisMatters || '').slice(0, 100),
+            }
+          : { present: false },
+        curriculumModules: params.project.curriculum.modules.slice(0, 8).map(m => ({
+          id: m.id,
+          order: m.order,
+          title: m.title,
+          lessonCount: m.lessons.length,
         })),
+        outcomes: [
+          ...params.project.outcomes.courseOutcomes,
+          ...params.project.outcomes.moduleOutcomes,
+        ]
+          .slice(0, isOutcomeIntent ? 20 : 12)
+          .map(o => ({
+            id: o.id,
+            code: o.code,
+            moduleId: o.moduleId,
+            bloomLevel: o.bloomLevel,
+            statement: (o.statement || '').slice(0, 95),
+          })),
+        ...(isAssessmentIntent || activeStage === 4
+          ? {
+              assessments: params.project.assessments.items.slice(0, 12).map(a => ({
+                id: a.id,
+                moduleId: a.moduleId,
+                title: a.title,
+                type: a.type,
+                outcomeIds: (a.outcomeIds || []).slice(0, 4),
+              })),
+            }
+          : {
+              assessmentCount: params.project.assessments.items.length,
+            }),
+        contentModules: params.project.content.modules
+          .filter(
+            cm =>
+              mentionedModuleNumber
+                ? cm.moduleNumber === mentionedModuleNumber
+                : !activeModId || cm.moduleId === activeModId
+          )
+          .slice(0, 2)
+          .map(cm => ({
+            id: cm.id,
+            moduleId: cm.moduleId,
+            moduleNumber: cm.moduleNumber,
+            title: cm.title,
+            lessons: cm.lessons.slice(0, 6).map(l => ({
+              id: l.id,
+              title: l.title,
+              explanationExcerpt: (l.explanation || '').slice(0, 140),
+            })),
+            scenarios: cm.scenarios.slice(0, 3).map(s => ({ id: s.id, title: s.title })),
+            caseStudies: cm.workplaceCaseStudies.slice(0, 3).map(c => ({ id: c.id, title: c.title })),
+            knowledgeChecks: cm.knowledgeChecks.slice(0, 4).map(k => ({
+              id: k.id,
+              outcomeCode: k.outcomeCode,
+              question: (k.question || '').slice(0, 75),
+            })),
+          })),
+        activeAuditFindings: compactAuditFindings,
+        sources: (params.project.sources || [])
+          .slice(0, isSourceIntent ? 4 : 2)
+          .map(s => ({
+            id: s.id,
+            title: s.title,
+            status: s.verificationStatus,
+            excerpt: (s.summary || s.extractedText || '').slice(0, isSourceIntent ? 320 : 180),
+          })),
       };
 
   const historyText = params.messages
-    .slice(-6)
-    .map(m => `[${m.role.toUpperCase()}]: ${String(m.content || '').slice(0, 500)}`)
+    .slice(-4)
+    .map(m => `[${m.role.toUpperCase()}]: ${String(m.content || '').slice(0, 240)}`)
     .join('\n');
 
   const selectedBlock = params.selectedTextContext?.text
-    ? `\nSELECTED TEXT CONTEXT FROM WORKSPACE:\n- Stage: ${params.selectedTextContext.stage}${params.selectedTextContext.moduleNumber ? ` (Module ${params.selectedTextContext.moduleNumber})` : ''}\n- Section: ${params.selectedTextContext.sectionLabel || 'Active Stage'}\n- Action Requested: ${params.selectedTextContext.action || 'custom'}\n- Selected Excerpt:\n"""\n${params.selectedTextContext.text.slice(0, 1200)}\n"""\n`
+    ? `\nSELECTED TEXT:\n- Stage ${params.selectedTextContext.stage}${params.selectedTextContext.moduleNumber ? ` M${params.selectedTextContext.moduleNumber}` : ''} (${params.selectedTextContext.sectionLabel || 'Active Stage'})\n- Action: ${params.selectedTextContext.action || 'custom'}\n"""\n${params.selectedTextContext.text.slice(0, 900)}\n"""\n`
     : '';
 
   const res = await aiRouter.execute({
@@ -2509,49 +2632,46 @@ export async function processCopilotChatWithAI(params: {
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
-    maxTokens: isSelectionFocused ? 1400 : 2400,
+    maxTokens: isSelectionFocused ? 1100 : 1500,
     timeoutMs: 32000,
-    systemInstruction: `You are the eStudy Course Copilot — a senior instructional design partner.
-CRITICAL RULES:
-1. You have live access to the active course: brief, curriculum modules, outcomes, assessments, Stage 5 lessons/scenarios/case studies/knowledge checks, courseIntroduction, live audit findings ("activeAuditFindings" with blockingErrors & warnings across Stages 1-6), QA findings, and uploaded reference source excerpts in "sources".
-2. NEVER claim you cannot read uploaded reference sources if excerpts are present in "sources" — cite them directly by title! If "sources" is empty or lacks excerpts, say so honestly.
-3. NEVER silently modify approved course metadata or content. Always propose structured edits in "proposedChanges" with exact IDs copied from ACTIVE COURSE CONTEXT so "Accept & Apply" executes deterministically on click:
-   - "outcome" (stageHint: 3): exact outcome "id" in "targetId" (and "moduleId" if module outcome). patchPayload: { "statement", "actionVerb", "bloomLevel", "workplacePerformance" }.
-   - "lesson" (stageHint: 5): exact content lesson "id" (or curriculum lesson "id") in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "explanation", "outcomeIds", "practicalApplication", "guidedActivity", "workedExamples", "keyTerminology", "sourceClaims" }.
-   - "module_content" (stageHint: 5): exact "moduleId" and numeric "moduleNumber" for updating module-level text (patchPayload: { "introduction", "summary", "learningObjectives", "furtherLearningResources" }), OR set "targetId": "course-intro" with patchPayload { "whyThisMatters", "intendedLearners", "prerequisitesSummary", "outcomesOverview", "structureRoadmap", "assessmentOverview" } to update the 6-part Course Introduction.
-   - "scenario" (stageHint: 5): exact scenario "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "situation", "challenge", "decisionPrompt", "modelDebrief", "keyTakeaway", "recommendedAction" }.
-   - "case_study" (stageHint: 5): exact case study "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "title", "background", "analysisQuestions", "facilitatorNotes" }.
-   - "knowledge_check" (stageHint: 5): exact knowledge check "id" in "targetId", exact "moduleId", numeric "moduleNumber". patchPayload: { "question", "options", "correctIndex", "explanation", "outcomeCode" }.
-   - "assessment_item" (stageHint: 4): exact assessment "id" in "targetId". patchPayload: { "title", "instructions", "promptOrQuestion", "modelAnswer", "markingGuide", "outcomeIds", "rubric" }.
-   - "curriculum_module" (stageHint: 2): exact module "id" in "targetId"/"moduleId" or { "modules": [...] }.
-   - "brief_note" (stageHint: 1): brief fields { "title", "code", "industryDomain", "purpose", "workplaceProblem", "targetAudience", "estimatedDuration", "subjectTopicsInput", "aiIntegrationMode" }. If metadataLocked is true, preserve protected metadata and tell the user clearly.
-4. "patchPayload" MUST contain concrete updated field values matching the exact schema keys above — NEVER empty, and NEVER omit "targetId" or "moduleId" when editing an existing outcome, lesson, scenario, case study, knowledge check, or assessment item. Mark "executionMode": "direct" for minor scoped phrasing/explanation improvements, or "confirm" for major structural/module/assessment/outcome changes.
-5. MULTI-REQUIREMENT & AUDIT FIXES: If the user asks to fix Stage 5 warnings or multiple issues, inspect "activeAuditFindings" and emit one concrete "proposedChanges" item per affected module/lesson/scenario/case study/knowledge check with the complete replacement or appended text in "patchPayload".
-6. READ-ONLY UI COPY: If the selected excerpt is Stage 6/7 interface instructions (e.g., QA sign-off/publish UI prompts) rather than course content, explain clearly what action is needed in the app and return "proposedChanges": [].
+    systemInstruction: `You are the eStudy Course Copilot (senior instructional design partner).
+RULES:
+1. Ground answers in ACTIVE COURSE CONTEXT (brief, outcomes, assessments, Stage 5 items, activeAuditFindings, and sources). Cite uploaded sources by title when excerpts exist.
+2. Never silently mutate course content. Emit concrete edits in "proposedChanges" using EXACT IDs from context so Accept & Apply works deterministically:
+   - outcome (stageHint 3): targetId=outcome.id; patchPayload {statement, actionVerb, bloomLevel, workplacePerformance}
+   - lesson (stageHint 5): targetId=lesson.id, moduleId, moduleNumber; patchPayload {title, explanation, practicalApplication, guidedActivity, workedExamples, outcomeIds}
+   - module_content (stageHint 5): moduleId & moduleNumber for {introduction, summary, learningObjectives} OR targetId="course-intro" for {whyThisMatters, intendedLearners, prerequisitesSummary, outcomesOverview, structureRoadmap, assessmentOverview}
+   - scenario (stageHint 5): targetId=scenario.id, moduleId, moduleNumber; patchPayload {title, situation, challenge, decisionPrompt, modelDebrief, keyTakeaway, recommendedAction}
+   - case_study (stageHint 5): targetId=caseStudy.id, moduleId, moduleNumber; patchPayload {title, background, analysisQuestions, facilitatorNotes}
+   - knowledge_check (stageHint 5): targetId=kc.id, moduleId, moduleNumber; patchPayload {question, options, correctIndex, explanation, outcomeCode}
+   - assessment_item (stageHint 4): targetId=assessment.id; patchPayload {title, instructions, promptOrQuestion, modelAnswer, markingGuide, outcomeIds}
+   - curriculum_module (stageHint 2) or brief_note (stageHint 1; preserve locked metadata).
+3. Keep "proposedChanges" focused (max 4 highest-priority actionable items per reply) with non-empty patchPayload values. If fixing blockers, prioritize activeAuditFindings.blockingErrors first.
+4. For read-only Stage 6/7 UI copy, explain the action needed and return "proposedChanges": [].
 Return ONLY valid JSON.`,
     prompt: `ACTIVE COURSE CONTEXT:
 ${JSON.stringify(compactContext)}
 ${selectedBlock}
-RECENT CONVERSATION:
+RECENT CHAT:
 ${historyText}
 
-DEVELOPER MESSAGE:
+USER REQUEST:
 ${params.userMessage}
 
 Return JSON:
 {
-  "reply": "Clear, actionable instructional design response addressing every part of the user's request and referencing exact Stages/Modules/Sources",
+  "reply": "Clear, concise instructional design response citing exact Stages/Modules/Sources",
   "proposedChanges": [
     {
       "id": "prop-${Date.now()}",
       "targetType": "outcome | lesson | module_content | scenario | case_study | knowledge_check | assessment_item | curriculum_module | brief_note",
-      "targetId": "exact id copied from ACTIVE COURSE CONTEXT (or 'course-intro' for courseIntroduction, or omitted for brief_note)",
-      "moduleId": "exact moduleId copied from ACTIVE COURSE CONTEXT (if applicable)",
+      "targetId": "exact id from context",
+      "moduleId": "exact moduleId if applicable",
       "moduleNumber": 1,
       "stageHint": 5,
       "executionMode": "confirm",
-      "title": "Short label describing this proposed change",
-      "rationale": "Why this fixes the issue or satisfies the request",
+      "title": "Short change title",
+      "rationale": "Why this resolves the issue",
       "beforePreview": "Optional current snippet",
       "afterPreview": "Proposed updated text",
       "patchPayload": { "explanation": "..." },

@@ -502,4 +502,40 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
 
     delete process.env.GROQ_API_KEY_2;
   });
+
+  it('does not waste a duplicate same-model retry on accumulated-usage 429 TPM errors and caps qwen fallback max_tokens', async () => {
+    const { groqProvider } = await import('../src/server/ai/groqProvider.js');
+    const calls: Array<{ model: string; maxTokens: number }> = [];
+
+    mockCreate.mockImplementation(async (args: any) => {
+      calls.push({ model: args.model, maxTokens: args.max_tokens });
+      if (args.model === 'openai/gpt-oss-20b' || args.model === 'openai/gpt-oss-120b') {
+        const err: any = new Error(
+          `429 Rate limit reached for model \`${args.model}\` on tokens per minute (TPM): Limit 8000, Used 6200, Requested 2400. Please try again in 28s.`
+        );
+        err.status = 429;
+        throw err;
+      }
+      return {
+        choices: [{ message: { content: JSON.stringify({ reply: 'Fixed cleanly', proposedChanges: [] }) } }],
+      };
+    });
+
+    const res = await groqProvider.execute({
+      provider: 'groq',
+      model: 'openai/gpt-oss-20b',
+      prompt: 'Fix critical blockers for module 1',
+      responseFormat: 'json',
+      maxTokens: 2400,
+      timeoutMs: 15000,
+    });
+
+    expect(res.model).toBe('qwen/qwen3.8-27b');
+    // Exactly 1 attempt per exhausted model (no wasted shrink-retry on Used > 0 TPM 429!)
+    expect(calls.filter(c => c.model === 'openai/gpt-oss-20b')).toHaveLength(1);
+    expect(calls.filter(c => c.model === 'openai/gpt-oss-120b')).toHaveLength(1);
+    const qwenCall = calls.find(c => c.model === 'qwen/qwen3.8-27b');
+    expect(qwenCall).toBeDefined();
+    expect(qwenCall!.maxTokens).toBeLessThanOrEqual(2200);
+  });
 });
