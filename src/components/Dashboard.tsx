@@ -7,6 +7,7 @@ import {
   FilePlus2,
   FolderOpen,
   Layers,
+  Loader2,
   Search,
   Trash2,
   Upload,
@@ -26,6 +27,7 @@ interface DashboardProps {
   templates: CourseTemplate[];
   activeCompany?: CompanyWorkspace | null;
   activeRole?: CompanyRole | null;
+  isLoading?: boolean;
   pendingLocalMigrationCount?: number;
   onOpenLocalMigration?: () => void;
   onOpenProject: (projectId: string) => void;
@@ -60,6 +62,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   templates,
   activeCompany,
   activeRole,
+  isLoading = false,
   pendingLocalMigrationCount = 0,
   onOpenLocalMigration,
   onOpenProject,
@@ -216,13 +219,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
             }`}
           >
             <div className="text-xs text-slate-600 font-medium truncate">{stat.label}</div>
-            <div
-              className={`text-2xl font-bold tabular-nums mt-0.5 ${
-                stat.highlight ? 'text-accent-ink' : 'text-primary'
-              }`}
-            >
-              {stat.value}
-            </div>
+            {isLoading && projects.length === 0 && stat.label !== 'Saved Templates' ? (
+              <div className="h-7 w-10 rounded bg-slate-200/80 animate-pulse mt-1" />
+            ) : (
+              <div
+                className={`text-2xl font-bold tabular-nums mt-0.5 ${
+                  stat.highlight ? 'text-accent-ink' : 'text-primary'
+                }`}
+              >
+                {stat.value}
+              </div>
+            )}
           </div>
         ))}
       </section>
@@ -324,7 +331,36 @@ export const Dashboard: React.FC<DashboardProps> = ({
       )}
 
       {/* Course Cards Grid */}
-      {filtered.length === 0 ? (
+      {isLoading && projects.length === 0 ? (
+        <section className="space-y-4">
+          <div className="flex items-center gap-2 text-xs font-semibold text-primary">
+            <Loader2 className="w-4 h-4 animate-spin text-accent-ink" />
+            <span>Loading your workspace courses...</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {[0, 1, 2].map(idx => (
+              <div
+                key={idx}
+                className="bg-white border border-slate-200 border-t-[3px] border-t-accent/50 rounded-xl p-5 space-y-4 animate-pulse"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="h-4 w-24 rounded bg-slate-200" />
+                  <div className="h-5 w-20 rounded bg-slate-200" />
+                </div>
+                <div className="space-y-2">
+                  <div className="h-5 w-4/5 rounded bg-slate-200" />
+                  <div className="h-3.5 w-3/5 rounded bg-slate-100" />
+                </div>
+                <div className="h-2 w-full rounded bg-slate-100" />
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                  <div className="h-3.5 w-28 rounded bg-slate-100" />
+                  <div className="h-8 w-24 rounded-lg bg-slate-200" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : filtered.length === 0 ? (
         <div className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-12 text-center space-y-3">
           <FolderOpen className="w-10 h-10 text-accent-ink/60 mx-auto" />
           <h2 className="text-base font-bold text-primary">No matching course projects</h2>

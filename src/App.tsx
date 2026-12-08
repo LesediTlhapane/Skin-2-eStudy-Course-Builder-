@@ -11,6 +11,7 @@ import { CreateCourseModal } from './components/CreateCourseModal';
 import { AuthScreens } from './components/auth/AuthScreens';
 import { CompanySettingsModal } from './components/CompanySettingsModal';
 import { LocalMigrationModal } from './components/LocalMigrationModal';
+import { PageScrollRail, scrollPageToPosition } from './components/PageScrollRail';
 
 import { getRolePermissions } from './utils/rbac';
 import {
@@ -110,21 +111,22 @@ export default function App() {
   }, [shouldAutoRotateBackground, activeBackgroundId]);
 
   useLayoutEffect(() => {
-    if (typeof document !== 'undefined') {
-      if (document.scrollingElement) {
-        document.scrollingElement.scrollTop = 0;
-        document.scrollingElement.scrollLeft = 0;
-      }
-      document.documentElement.scrollTop = 0;
-      document.documentElement.scrollLeft = 0;
-      if (document.body) {
-        document.body.scrollTop = 0;
-        document.body.scrollLeft = 0;
-      }
+    scrollPageToPosition('top', 'auto');
+  }, [store.route, store.activeProject?.id]);
+
+  useEffect(() => {
+    scrollPageToPosition('top', 'auto');
+    let rafId: number | undefined;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => scrollPageToPosition('top', 'auto'));
     }
-    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-    }
+    const timerId = window.setTimeout(() => scrollPageToPosition('top', 'auto'), 80);
+    return () => {
+      if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      window.clearTimeout(timerId);
+    };
   }, [store.route, store.activeProject?.id]);
 
   const isLoadingCompanyWorkspace = Boolean(
@@ -390,29 +392,38 @@ export default function App() {
         </div>
       )}
 
-      {store.route === 'dashboard' && (
-        <Dashboard
-          projects={store.projects}
-          templates={store.allTemplates}
-          activeCompany={activeCompany}
-          activeRole={activeRole}
-          pendingLocalMigrationCount={store.pendingLocalMigrationCount}
-          onOpenLocalMigration={() => {
-            if (perms.canCreateOrDeleteCourse) setIsLocalMigrationOpen(true);
-          }}
-          onOpenProject={id => store.openProject(id)}
-          onCreateNewCourse={() => {
-            if (!perms.canCreateOrDeleteCourse) return;
-            setPreselectedTemplateId(undefined);
-            setIsNewCourseModalOpen(true);
-          }}
-          onDuplicateProject={store.duplicateProject}
-          onDeleteProject={store.deleteProject}
-          onOpenTemplates={() => store.setRoute('templates')}
-          onExportWorkspace={() => store.exportWorkspaceJson(activeCompany)}
-          onImportWorkspace={store.importWorkspaceJson}
-        />
-      )}
+      {store.route === 'dashboard' &&
+        (!store.isLoaded && store.projects.length === 0 && store.hasRestorableSessionCourse ? (
+          <main className="flex-1 flex items-center justify-center p-8">
+            <div className="bg-white/95 border border-slate-200 rounded-xl px-6 py-5 shadow-xs flex items-center gap-3 text-sm font-semibold text-primary">
+              <Loader2 className="w-5 h-5 animate-spin text-accent-ink shrink-0" />
+              <span>Restoring your course workspace...</span>
+            </div>
+          </main>
+        ) : (
+          <Dashboard
+            projects={store.projects}
+            templates={store.allTemplates}
+            activeCompany={activeCompany}
+            activeRole={activeRole}
+            isLoading={!store.isLoaded}
+            pendingLocalMigrationCount={store.pendingLocalMigrationCount}
+            onOpenLocalMigration={() => {
+              if (perms.canCreateOrDeleteCourse) setIsLocalMigrationOpen(true);
+            }}
+            onOpenProject={id => store.openProject(id)}
+            onCreateNewCourse={() => {
+              if (!perms.canCreateOrDeleteCourse) return;
+              setPreselectedTemplateId(undefined);
+              setIsNewCourseModalOpen(true);
+            }}
+            onDuplicateProject={store.duplicateProject}
+            onDeleteProject={store.deleteProject}
+            onOpenTemplates={() => store.setRoute('templates')}
+            onExportWorkspace={() => store.exportWorkspaceJson(activeCompany)}
+            onImportWorkspace={store.importWorkspaceJson}
+          />
+        ))}
 
       {store.route === 'templates' && (
         <TemplateStudio
@@ -501,6 +512,7 @@ export default function App() {
           onMigrationComplete={store.reloadCloudWorkspace}
         />
       )}
+      <PageScrollRail />
       </div>
     </div>
   );

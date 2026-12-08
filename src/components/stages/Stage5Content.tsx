@@ -46,6 +46,7 @@ import {
   collectProjectExpansionStubs,
   expandStubsInBatches,
 } from '../../utils/stubExpansionClient';
+import { scrollPageToPosition } from '../PageScrollRail';
 import {
   applyAllSafeStage5QuickFixes,
   applyStage5QuickFix,
@@ -1450,7 +1451,10 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
             <button
               key={pm.id}
               type="button"
-              onClick={() => setActiveModIdx(idx)}
+              onClick={() => {
+                setActiveModIdx(idx);
+                scrollPageToPosition('top', 'auto');
+              }}
               className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
                 isCurrent
                   ? 'bg-primary text-primary-contrast border-primary border-b-2 border-b-accent'
@@ -2626,7 +2630,10 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                       <button
                         key={entry.status.moduleId}
                         type="button"
-                        onClick={() => setActiveModIdx(entry.idx)}
+                        onClick={() => {
+                          setActiveModIdx(entry.idx);
+                          scrollPageToPosition('top', 'auto');
+                        }}
                         className="px-2 py-0.5 rounded bg-amber-50 border border-amber-300 hover:border-accent text-amber-900 font-semibold cursor-pointer"
                       >
                         M{entry.status.order} ({entry.status.completedLessons}/{entry.status.expectedLessons} lessons)

@@ -34,6 +34,7 @@ import { Stage7Publish } from './stages/Stage7Publish';
 import { SourceManagerModal } from './SourceManagerModal';
 import { VersionHistoryModal } from './VersionHistoryModal';
 import { CourseCopilotDrawer } from './CourseCopilotDrawer';
+import { scrollPageToPosition } from './PageScrollRail';
 import {
   applyCopilotProposal,
   applySelectedTextReplacement,
@@ -160,21 +161,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
         ancestor = ancestor.parentElement;
       }
     }
-    if (typeof document !== 'undefined') {
-      if (document.scrollingElement) {
-        document.scrollingElement.scrollTop = 0;
-        document.scrollingElement.scrollLeft = 0;
-      }
-      document.documentElement.scrollTop = 0;
-      document.documentElement.scrollLeft = 0;
-      if (document.body) {
-        document.body.scrollTop = 0;
-        document.body.scrollLeft = 0;
-      }
-    }
-    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-    }
+    scrollPageToPosition('top', 'auto');
   }, []);
 
   useLayoutEffect(() => {
@@ -187,12 +174,14 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
     if (typeof requestAnimationFrame === 'function') {
       rafId = requestAnimationFrame(scrollWorkspaceToTop);
     }
-    const timerId = window.setTimeout(scrollWorkspaceToTop, 60);
+    const timer1 = window.setTimeout(scrollWorkspaceToTop, 80);
+    const timer2 = window.setTimeout(scrollWorkspaceToTop, 180);
     return () => {
       if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
       }
-      window.clearTimeout(timerId);
+      window.clearTimeout(timer1);
+      window.clearTimeout(timer2);
     };
   }, [effectiveStage, project.id, scrollWorkspaceToTop]);
 
@@ -654,6 +643,7 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
       {/* Main Stage Content */}
       <main
         ref={mainRef}
+        data-scroll-container="main"
         onMouseUp={!isReadOnly ? handleSelectionCapture : undefined}
         onKeyUp={!isReadOnly ? handleSelectionCapture : undefined}
         className="flex-1 p-5 sm:p-8 overflow-y-auto relative [overflow-anchor:none]"

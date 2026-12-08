@@ -33,6 +33,7 @@ const FALLBACK_TEMPLATES_KEY = 'estudy_v2_templates_fallback';
 const AI_PROVIDER_KEY = 'estudy_v2_ai_provider';
 const AI_MODEL_KEY = 'estudy_v2_ai_model';
 const ACTIVE_PROJECT_SESSION_PREFIX = 'estudy_v2_active_project:';
+const CLOUD_WARM_CACHE_PREFIX = 'estudy_v2_cloud_cache:';
 
 function readSessionActiveProjectId(companyId: string | null): string | null {
   if (!companyId || typeof sessionStorage === 'undefined') return null;
@@ -52,6 +53,89 @@ function writeSessionActiveProjectId(companyId: string | null, projectId: string
     } else {
       sessionStorage.removeItem(key);
     }
+  } catch {
+    /* ignore sessionStorage unavailable */
+  }
+}
+
+function compactProjectForWarmCache(project: CourseProject): CourseProject & { _listCompacted: true } {
+  return {
+    ...project,
+    versions: [],
+    qaHistory: [],
+    sources: (project.sources || []).map(s => ({
+      ...s,
+      extractedText: '',
+    })),
+    content: project.content
+      ? {
+          ...project.content,
+          generationHistory: [],
+          modules: (project.content.modules || []).map(m => ({
+            ...m,
+            lessons: (m.lessons || []).map(l => ({
+              ...l,
+              explanation: String(l.explanation || '').slice(0, 240),
+              workedExamples: [],
+              sourceClaims: [],
+            })),
+            scenarios: [],
+            workplaceCaseStudies: [],
+            knowledgeChecks: [],
+          })),
+        }
+      : project.content,
+    _listCompacted: true,
+  };
+}
+
+function readCloudWarmCache(companyId: string | null): {
+  projects: Array<CourseProject & { _listCompacted?: true }>;
+  customTemplates: CourseTemplate[];
+} | null {
+  if (!companyId || typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(`${CLOUD_WARM_CACHE_PREFIX}${companyId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.companyId !== companyId || !Array.isArray(parsed.projects)) {
+      return null;
+    }
+    return {
+      projects: parsed.projects,
+      customTemplates: Array.isArray(parsed.customTemplates) ? parsed.customTemplates : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCloudWarmCache(
+  companyId: string | null,
+  projects: CourseProject[],
+  customTemplates: CourseTemplate[]
+): void {
+  if (!companyId || typeof sessionStorage === 'undefined') return;
+  const key = `${CLOUD_WARM_CACHE_PREFIX}${companyId}`;
+  try {
+    const payload = JSON.stringify({
+      companyId,
+      cachedAt: Date.now(),
+      projects: projects.map(compactProjectForWarmCache),
+      customTemplates: customTemplates.slice(0, 40),
+    });
+    if (payload.length <= 450_000) {
+      sessionStorage.setItem(key, payload);
+    }
+  } catch {
+    /* ignore sessionStorage quota errors */
+  }
+}
+
+function clearCloudWarmCache(companyId: string | null): void {
+  if (!companyId || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(`${CLOUD_WARM_CACHE_PREFIX}${companyId}`);
   } catch {
     /* ignore sessionStorage unavailable */
   }
@@ -649,10 +733,29 @@ export function useV2Store(options?: UseV2StoreOptions) {
     }
 
     if (switchedCompany || !previousCompanyId) {
-      commitProjects([]);
-      setCustomTemplates([]);
-      setActiveProjectId(null);
-      setRouteState('dashboard');
+      const warmCache = readCloudWarmCache(targetCompanyId);
+      if (warmCache && warmCache.projects.length > 0) {
+        const cachedNorm = warmCache.projects.map(raw => {
+          const norm = normalizeProjectSchema({ ...raw, companyId: targetCompanyId });
+          (norm as any)._listCompacted = true;
+          return norm;
+        });
+        commitProjects(cachedNorm);
+        setCustomTemplates(warmCache.customTemplates);
+        const sessionActiveId = readSessionActiveProjectId(targetCompanyId);
+        if (sessionActiveId && cachedNorm.some(p => p.id === sessionActiveId)) {
+          setActiveProjectId(sessionActiveId);
+          setRouteState('workspace');
+        } else {
+          setActiveProjectId(null);
+          setRouteState('dashboard');
+        }
+      } else {
+        commitProjects([]);
+        setCustomTemplates([]);
+        setActiveProjectId(null);
+        setRouteState('dashboard');
+      }
       setPendingRecoveryDrafts([]);
       setRecoveryNotice(null);
       hydratingCourseIdsRef.current.clear();
@@ -676,10 +779,9 @@ export function useV2Store(options?: UseV2StoreOptions) {
 
     try {
       const tenantOverride = { companyId: targetCompanyId, accessToken: targetToken };
-      const [coursesRes, templatesRes, localBackup, localRecoveryDrafts] = await Promise.all([
+      const [coursesRes, templatesRes, localRecoveryDrafts] = await Promise.all([
         tenantApiFetch('/api/v2/courses', {}, tenantOverride),
         tenantApiFetch('/api/v2/templates', {}, tenantOverride),
-        readLocalBackupSnapshot(),
         loadCloudRecoveryDrafts(targetCompanyId),
       ]);
 
@@ -757,50 +859,9 @@ export function useV2Store(options?: UseV2StoreOptions) {
         );
       }
 
-      // Bind any local backup entries that already exist in this company's cloud workspace
-      // so other companies in this browser never treat them as unmigrated local drafts.
-      const cloudKnownProjectIds = new Set(
-        reconciled.projects.flatMap(p => [p.id, p.localSourceId].filter(Boolean) as string[])
-      );
-      const cloudKnownTemplateIds = new Set(
-        loadedCloudTemplates.flatMap(t => [t.id, t.localSourceId].filter(Boolean) as string[])
-      );
-      const matchedLocalProjectIds = (localBackup.projects || [])
-        .filter(
-          p =>
-            (!p.companyId || p.companyId === targetCompanyId) &&
-            (cloudKnownProjectIds.has(p.id) ||
-              (p.localSourceId ? cloudKnownProjectIds.has(p.localSourceId) : false))
-        )
-        .flatMap(p => [p.id, p.localSourceId].filter(Boolean) as string[]);
-      const matchedLocalTemplateIds = (localBackup.customTemplates || [])
-        .filter(
-          t =>
-            (!t.companyId || t.companyId === targetCompanyId) &&
-            (cloudKnownTemplateIds.has(t.id) ||
-              (t.localSourceId ? cloudKnownTemplateIds.has(t.localSourceId) : false))
-        )
-        .flatMap(t => [t.id, t.localSourceId].filter(Boolean) as string[]);
-      if (matchedLocalProjectIds.length > 0 || matchedLocalTemplateIds.length > 0) {
-        void stampLocalBackupCompanyOwnership(
-          targetCompanyId,
-          matchedLocalProjectIds,
-          matchedLocalTemplateIds
-        );
-      }
-
-      // Count ONLY genuine un-tenanted or same-company local drafts not owned by another company
-      const eligibleLocal = filterEligibleLocalMigrationData({
-        localProjects: localBackup.projects || [],
-        localTemplates: localBackup.customTemplates || [],
-        cloudProjects: reconciled.projects,
-        cloudTemplates: loadedCloudTemplates,
-        targetCompanyId,
-      });
-      setPendingLocalMigrationCount(eligibleLocal.projects.length);
-
       commitProjects(reconciled.projects);
       setCustomTemplates(loadedCloudTemplates);
+      writeCloudWarmCache(targetCompanyId, reconciled.projects, loadedCloudTemplates);
 
       const sessionActiveId = readSessionActiveProjectId(targetCompanyId);
       const candidateActiveId = switchedCompany
@@ -821,6 +882,51 @@ export function useV2Store(options?: UseV2StoreOptions) {
       }
 
       setLastSavedAt(new Date().toISOString());
+
+      // Check local browser backup migration count asynchronously without blocking initial workspace render
+      void readLocalBackupSnapshot()
+        .then(localBackup => {
+          if (seq !== loadSeqRef.current || companyIdRef.current !== targetCompanyId) return;
+          const cloudKnownProjectIds = new Set(
+            reconciled.projects.flatMap(p => [p.id, p.localSourceId].filter(Boolean) as string[])
+          );
+          const cloudKnownTemplateIds = new Set(
+            loadedCloudTemplates.flatMap(t => [t.id, t.localSourceId].filter(Boolean) as string[])
+          );
+          const matchedLocalProjectIds = (localBackup.projects || [])
+            .filter(
+              p =>
+                (!p.companyId || p.companyId === targetCompanyId) &&
+                (cloudKnownProjectIds.has(p.id) ||
+                  (p.localSourceId ? cloudKnownProjectIds.has(p.localSourceId) : false))
+            )
+            .flatMap(p => [p.id, p.localSourceId].filter(Boolean) as string[]);
+          const matchedLocalTemplateIds = (localBackup.customTemplates || [])
+            .filter(
+              t =>
+                (!t.companyId || t.companyId === targetCompanyId) &&
+                (cloudKnownTemplateIds.has(t.id) ||
+                  (t.localSourceId ? cloudKnownTemplateIds.has(t.localSourceId) : false))
+            )
+            .flatMap(t => [t.id, t.localSourceId].filter(Boolean) as string[]);
+          if (matchedLocalProjectIds.length > 0 || matchedLocalTemplateIds.length > 0) {
+            void stampLocalBackupCompanyOwnership(
+              targetCompanyId,
+              matchedLocalProjectIds,
+              matchedLocalTemplateIds
+            );
+          }
+
+          const eligibleLocal = filterEligibleLocalMigrationData({
+            localProjects: localBackup.projects || [],
+            localTemplates: localBackup.customTemplates || [],
+            cloudProjects: reconciled.projects,
+            cloudTemplates: loadedCloudTemplates,
+            targetCompanyId,
+          });
+          setPendingLocalMigrationCount(eligibleLocal.projects.length);
+        })
+        .catch(() => {});
     } catch (err: any) {
       if (seq === loadSeqRef.current && companyIdRef.current === targetCompanyId) {
         commitProjects([]);
@@ -846,6 +952,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
     // If transitioning out of Cloud mode (e.g., sign out / session expired), clear cloud workspace immediately
     loadSeqRef.current++;
     if (lastCloudCompanyIdRef.current) {
+      clearCloudWarmCache(lastCloudCompanyIdRef.current);
       if (dirtyProjectIdsRef.current.size > 0) {
         backupDirtyProjects(
           lastCloudCompanyIdRef.current,
@@ -2104,6 +2211,10 @@ export function useV2Store(options?: UseV2StoreOptions) {
     [projects, customTemplates, isCloudMode, companyId, accessToken, tenantApiFetch, reloadCloudWorkspace, commitProjects]
   );
 
+  const hasRestorableSessionCourse = Boolean(
+    isCloudMode && companyId && readSessionActiveProjectId(companyId)
+  );
+
   return {
     projects,
     allTemplates,
@@ -2112,6 +2223,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
     route,
     setRoute,
     isLoaded,
+    hasRestorableSessionCourse,
     saveState,
     lastSavedAt,
     saveError,

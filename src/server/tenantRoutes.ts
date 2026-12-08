@@ -1839,7 +1839,7 @@ class SupabaseTenantService implements TenantServiceAdapter {
 
   async listCourses(companyId: string): Promise<CourseProject[]> {
     const admin = getSupabaseAdminClient();
-    const PAGE_SIZE = 5;
+    const PAGE_SIZE = 25;
     const allRows: any[] = [];
 
     for (let page = 0; page < 200; page++) {
