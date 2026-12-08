@@ -938,6 +938,21 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
         onRestoreVersion={onRestoreVersion}
       />
 
+      {!isReadOnly && !isCopilotOpen && (
+        <button
+          type="button"
+          onClick={() => setIsCopilotOpen(true)}
+          aria-label="Open Course Copilot"
+          title="Open Course Copilot"
+          className="group fixed bottom-6 right-6 z-30 w-14 h-14 rounded-full bg-primary hover:bg-primary-dark text-primary-contrast shadow-xl hover:shadow-2xl ring-2 ring-accent/50 flex items-center justify-center transition-all hover:scale-105 active:scale-95 cursor-pointer"
+        >
+          <Sparkles className="w-6 h-6 text-accent" />
+          <span className="pointer-events-none absolute right-full mr-3 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold whitespace-nowrap opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all shadow-md">
+            Course Copilot
+          </span>
+        </button>
+      )}
+
       {!isReadOnly && (
         <CourseCopilotDrawer
           isOpen={isCopilotOpen}

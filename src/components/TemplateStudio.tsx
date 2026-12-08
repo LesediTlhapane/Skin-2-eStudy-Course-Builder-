@@ -894,6 +894,21 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
         </section>
       </div>
 
+      {canManageTemplates && !isCopilotOpen && (
+        <button
+          type="button"
+          onClick={() => setIsCopilotOpen(true)}
+          aria-label="Open Template Copilot"
+          title="Open Template Copilot"
+          className="group fixed bottom-6 right-6 z-40 w-14 h-14 rounded-full bg-primary hover:bg-primary-dark text-primary-contrast shadow-xl hover:shadow-2xl ring-2 ring-accent/50 flex items-center justify-center transition-all hover:scale-105 active:scale-95 cursor-pointer"
+        >
+          <Sparkles className="w-6 h-6 text-accent" />
+          <span className="pointer-events-none absolute right-full mr-3 px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold whitespace-nowrap opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all shadow-md">
+            Template Copilot
+          </span>
+        </button>
+      )}
+
       <TemplateCopilotDrawer
         isOpen={isCopilotOpen}
         activeTemplate={activeTemplate}
