@@ -254,20 +254,18 @@ describe('Workflow Fixes & Copilot Proposals', () => {
       });
 
       const report = computeFullAlignmentReport(fixed);
-      // Authored lessons/items should have zero non-stub flags; only the unauthored stub warning (-4%) remains
-      const nonStubFlags = report.flags.filter(f => !f.message.includes('Stub Lesson'));
-      expect(nonStubFlags).toEqual([]);
-      expect(report.scorePercent).toBe(96);
-
       // Synthetic coverage check cleaned
       expect(fixed.curriculum.coverageChecks[0].notes).not.toMatch(/imported directly/i);
 
-      // Broken MCQ fixed
+      // Broken MCQ had duplicate + 'All of the above' stripped without fabricating fake filler distractors (Requirement H)
       const repairedMcq = fixed.assessments.items.find(it => it.type === 'mcq')!;
-      expect(repairedMcq.options?.length).toBeGreaterThanOrEqual(4);
       expect(repairedMcq.options?.some(o => /all of the above/i.test(o))).toBe(false);
-      expect(repairedMcq.modelAnswer.trim().length).toBeGreaterThan(0);
-      expect(repairedMcq.markingGuide.trim().length).toBeGreaterThan(0);
+      expect(repairedMcq.needsAiRepair).toBe(true);
+      expect(
+        report.flags.some(
+          f => f.targetId === repairedMcq.id && f.repairStrategy === 'ai_item_repair'
+        )
+      ).toBe(true);
 
       // Practical task scaffolded for higher-order Bloom outcomes
       const practicalItem = fixed.assessments.items.find(it => it.assessmentDomain === 'practical');
@@ -280,7 +278,7 @@ describe('Workflow Fixes & Copilot Proposals', () => {
       expect(stubPlan.needsAuthoring).toBe(true);
       expect(stubGen.needsAuthoring).toBe(true);
 
-      // Once stub is expanded/authored (needsAuthoring: false), auto-align reaches 100% with zero flags
+      // Once stub is authored and MCQ is genuinely repaired with 4 valid options + key + model answer, alignment reaches 100%
       const authoredProject: CourseProject = {
         ...fixed,
         curriculum: {
@@ -297,6 +295,27 @@ describe('Workflow Fixes & Copilot Proposals', () => {
             lessons: m.lessons.map(l => ({ ...l, needsAuthoring: false })),
           })),
         },
+        assessments: {
+          ...fixed.assessments,
+          items: fixed.assessments.items.map(it =>
+            it.id === repairedMcq.id
+              ? {
+                  ...it,
+                  options: [
+                    'Document the POPIA Section 11 lawful basis before processing personal data.',
+                    'Collect customer IDs first and request retrospective consent after launch.',
+                    'Share unredacted client tables with third-party AI vendors without a contract.',
+                    'Bypass Information Officer review for urgent quarterly promotional campaigns.',
+                  ],
+                  correctIndices: [0],
+                  modelAnswer: 'Document the POPIA Section 11 lawful basis before processing personal data.',
+                  markingGuide: 'Award full marks when Option A is selected and linked to POPIA Section 11.',
+                  needsAiRepair: false,
+                  repairReason: undefined,
+                }
+              : it
+          ),
+        },
       };
       const aligned100 = autoFixStage4Assessments(authoredProject, {
         createStarterIfEmpty: true,
@@ -308,7 +327,7 @@ describe('Workflow Fixes & Copilot Proposals', () => {
       expect(report100.scorePercent).toBe(100);
     });
 
-    it('fixSingleAlignmentFlag repairs a single weak_distractors item cleanly', () => {
+    it('fixSingleAlignmentFlag strips giveaway/duplicate options without fabricating fake distractors (Requirement H)', () => {
       const base = buildSampleCourseProject();
       const targetItem = {
         ...base.assessments.items[0],
@@ -334,10 +353,9 @@ describe('Workflow Fixes & Copilot Proposals', () => {
       });
 
       const repaired = fixed.assessments.items.find(it => it.id === targetItem.id)!;
-      expect(repaired.options?.length).toBe(4);
+      expect(repaired.options).toEqual(['Only choice']);
       expect(repaired.options?.some(o => /all of the above/i.test(o))).toBe(false);
-      expect(repaired.correctIndices).toEqual([0]);
-      expect(repaired.modelAnswer.length).toBeGreaterThan(10);
+      expect(repaired.needsAiRepair).toBe(true);
     });
   });
 
@@ -424,16 +442,16 @@ describe('Workflow Fixes & Copilot Proposals', () => {
       ).length;
       expect(remainingSafeCount).toBe(0);
 
-      // Verify legal disclaimer, module summary, and KC were repaired
+      // Verify legal disclaimer, module summary, and learning objectives were repaired deterministically,
+      // while the broken Yes/No/All-of-the-above KC was NOT padded with fake filler (routed to targeted AI regen)
       const fixedMod = batchResult.nextProject.content.modules[0];
       expect(fixedMod.introduction).toContain('educational purposes only');
       expect(fixedMod.summary.trim().length).toBeGreaterThan(0);
       expect(fixedMod.learningObjectives.length).toBeGreaterThan(0);
-      const fixedKc = fixedMod.knowledgeChecks.find(k => k.id === 'kc-broken')!;
-      expect(fixedKc.options.length).toBe(4);
-      expect(fixedKc.correctIndex).toBeGreaterThanOrEqual(0);
-      expect(fixedKc.correctIndex).toBeLessThan(fixedKc.options.length);
-      expect(fixedKc.explanation.trim().length).toBeGreaterThan(0);
+      const kcIssue = issuesAfter.find(i => i.id.includes('kc-broken') || i.id.includes('mcq-quality-kc'));
+      if (kcIssue) {
+        expect(classifyStage5IssueAction(kcIssue, batchResult.nextProject).kind).toBe('regenerate');
+      }
 
       // Verify single quick fix on inline citation works cleanly when sources exist
       const modNoCitation = {

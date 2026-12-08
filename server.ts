@@ -23,6 +23,9 @@ async function startServer() {
 
   app.use(express.json({ limit: '6mb' }));
   app.use('/api', createApiRouter());
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ success: false, error: 'API route not found.' });
+  });
 
   app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (!err) return next();
@@ -53,7 +56,10 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath, { index: false }));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api')) {
+        return res.status(404).json({ success: false, error: 'API route not found.' });
+      }
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });

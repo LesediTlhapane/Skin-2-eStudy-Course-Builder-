@@ -6,6 +6,7 @@ export interface AiUsageContext {
   userId?: string | null;
   operation: string;
   preferBackupModel?: boolean;
+  routingMode?: 'smart' | 'manual';
 }
 
 export const aiUsageContextStorage = new AsyncLocalStorage<AiUsageContext>();

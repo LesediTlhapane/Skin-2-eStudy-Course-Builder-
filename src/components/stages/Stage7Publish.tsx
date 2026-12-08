@@ -29,6 +29,7 @@ import {
 } from '../../utils/exportDeliverables';
 import { apiFetch, parseApiJson } from '../../utils/apiClient';
 import {
+  evaluateCourseReadiness,
   runPreExportCompletenessCheck,
   runStructuralAndConsistencyAudit,
 } from '../../utils/courseValidation';
@@ -123,6 +124,7 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
 
   const structuralAudit = useMemo(() => runStructuralAndConsistencyAudit(project), [project]);
   const preExportReport = useMemo(() => runPreExportCompletenessCheck(project), [project]);
+  const readinessSummary = useMemo(() => evaluateCourseReadiness(project), [project]);
   const exportBrand = useMemo(
     () => exportBrandProp || (companyName ? { companyName } : undefined),
     [exportBrandProp, companyName]
@@ -298,9 +300,17 @@ export const Stage7Publish: React.FC<Stage7PublishProps> = ({
             </div>
           </div>
           <div className="p-3 rounded-lg bg-accent-tint/55 border border-accent-border">
-            <div className="text-[11px] text-slate-500">Course Scope Ready</div>
-            <div className="font-bold text-primary mt-0.5">
-              {project.content.modules.length} Modules · {project.assessments.items.length} Assessments
+            <div className="text-[11px] text-slate-500">11-Pillar Readiness</div>
+            <div className="font-bold text-primary mt-0.5 tabular-nums">
+              {readinessSummary.overallPercent}% ({readinessSummary.blockers.length}B /{' '}
+              {readinessSummary.warnings.length}W / {readinessSummary.advisories.length}A)
+            </div>
+            <div className="text-[10px] text-slate-600 mt-0.5">
+              {readinessSummary.publicationReady100
+                ? '100% Publication Ready'
+                : readinessSummary.progressionReady
+                ? 'Progression Ready (Warnings Non-Blocking)'
+                : 'Blocked by Critical Issue(s)'}
             </div>
           </div>
         </div>

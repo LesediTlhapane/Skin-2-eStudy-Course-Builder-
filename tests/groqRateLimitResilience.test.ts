@@ -206,14 +206,16 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
     expect(captured[1].maxTokens).toBeLessThanOrEqual(3200);
   });
 
-  it('escalates to high-TPM Groq fallback model (llama-4-scout) when both 120b and 20b hit 429 TPM rate limits', async () => {
+  it('escalates to separate-quota Groq fallback model (qwen/qwen3.8-27b) even on per-model organization TPD limits', async () => {
     const { groqProvider } = await import('../src/server/ai/groqProvider.js');
 
     const triedModels: string[] = [];
     mockCreate.mockImplementation(async (args: any) => {
       triedModels.push(args.model);
       if (args.model === 'openai/gpt-oss-120b' || args.model === 'openai/gpt-oss-20b') {
-        const err: any = new Error(`429 Rate limit reached for ${args.model}. Please try again in 12s.`);
+        const err: any = new Error(
+          `429 {"error":{"message":"Rate limit reached for model \`${args.model}\` in organization \`org_01m5c3wbr0exp953wk2z0znp0n\` service tier \`on_demand\` on tokens per day (TPD): Limit 200000, Used 199781, Requested 1286. Please try again in 7m40.944s."}}`
+        );
         err.status = 429;
         throw err;
       }
@@ -235,9 +237,9 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
     expect(triedModels).toEqual([
       'openai/gpt-oss-120b',
       'openai/gpt-oss-20b',
-      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'qwen/qwen3.8-27b',
     ]);
-    expect(res.model).toBe('meta-llama/llama-4-scout-17b-16e-instruct');
+    expect(res.model).toBe('qwen/qwen3.8-27b');
     expect(res.failoverUsed).toBe(true);
     expect(JSON.parse(res.text).recoveredWithHighTpm).toBe(true);
   });
@@ -340,5 +342,164 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
     expect(batchCalls).toBe(2);
     expect(result.totalExpanded).toBe(1);
     expect(result.errors).toEqual([]);
+  });
+
+  it('parses Retry-After > 100s as seconds (not ms), caches cooled models across consecutive calls, and reports true minute-scale resets', async () => {
+    const { groqProvider } = await import('../src/server/ai/groqProvider.js');
+
+    const callLog: string[] = [];
+    mockCreate.mockImplementation(async (args: any) => {
+      callLog.push(args.model);
+      const err: any = new Error(
+        `429 {"error":{"message":"Rate limit reached for model \`${args.model}\` in organization \`org_01m5\` on tokens per day (TPD): Limit 200000, Used 199500, Requested 1500. Please try again in 9m22s."}}`
+      );
+      err.status = 429;
+      // HTTP Retry-After = 562 seconds (> 100!) must NEVER be treated as 562ms -> 3s!
+      err.headers = { get: (k: string) => (k.toLowerCase() === 'retry-after' ? '562' : null) };
+      throw err;
+    });
+
+    await expect(
+      groqProvider.execute({
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        prompt: 'Generate assessment strategy',
+        responseFormat: 'json',
+        timeoutMs: 15000,
+      })
+    ).rejects.toMatchObject({
+      name: 'GroqRateLimitError',
+      retryAfterSeconds: 120,
+      message: expect.stringMatching(/daily token quota reached.*resets in ~10m/i),
+    });
+
+    expect(callLog).toEqual([
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'qwen/qwen3.8-27b',
+      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'llama-3.3-70b-versatile',
+    ]);
+
+    // Immediate subsequent call must honor the 562s cooldown WITHOUT re-hitting Groq endpoints
+    callLog.length = 0;
+    await expect(
+      groqProvider.execute({
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        prompt: 'Second immediate call',
+        responseFormat: 'json',
+        timeoutMs: 15000,
+      })
+    ).rejects.toMatchObject({
+      name: 'GroqRateLimitError',
+      message: expect.stringMatching(/daily token quota reached.*resets in ~10m/i),
+    });
+    expect(callLog).toEqual([]);
+  });
+
+  it('caches observed OTPM ceiling across calls/keys so qwen/qwen3.8-27b sends bounded max_tokens immediately without wasting quota', async () => {
+    process.env.GROQ_API_KEY = 'gsk_test_primary_key_111111';
+    process.env.GROQ_API_KEY_2 = 'gsk_test_secondary_key_222222';
+    const { groqProvider } = await import('../src/server/ai/groqProvider.js');
+
+    const seenMaxTokens: Array<{ model: string; maxTokens: number }> = [];
+    mockCreate.mockImplementation(async (args: any) => {
+      seenMaxTokens.push({ model: args.model, maxTokens: args.max_tokens });
+      if (args.model === 'qwen/qwen3.8-27b' && args.max_tokens > 920) {
+        const err: any = new Error(
+          '429 Request too large for model `qwen/qwen3.8-27b` on output tokens per minute (OTPM): Limit 1000, Requested 1210.'
+        );
+        err.status = 429;
+        throw err;
+      }
+      return {
+        choices: [{ message: { content: JSON.stringify({ ok: true, model: args.model }) } }],
+        usage: { prompt_tokens: 400, completion_tokens: 300 },
+      };
+    });
+
+    const first = await groqProvider.execute({
+      provider: 'groq',
+      model: 'qwen/qwen3.8-27b',
+      prompt: 'Author short section',
+      responseFormat: 'json',
+      maxTokens: 2400,
+      timeoutMs: 15000,
+    });
+    expect(first.model).toBe('qwen/qwen3.8-27b');
+    expect(seenMaxTokens[0].maxTokens).toBe(2400);
+    expect(seenMaxTokens[1].maxTokens).toBe(900);
+
+    // Next call must start straight at 900 without probing > 920 again
+    seenMaxTokens.length = 0;
+    await groqProvider.execute({
+      provider: 'groq',
+      model: 'qwen/qwen3.8-27b',
+      prompt: 'Author another short section',
+      responseFormat: 'json',
+      maxTokens: 2400,
+      timeoutMs: 15000,
+    });
+    expect(seenMaxTokens).toEqual([{ model: 'qwen/qwen3.8-27b', maxTokens: 900 }]);
+
+    delete process.env.GROQ_API_KEY_2;
+  });
+
+  it('shares model TPD cooldown across keys belonging to the same Groq organization and avoids redundant valid-JSON continuation calls', async () => {
+    process.env.GROQ_API_KEY = 'gsk_org_key_alpha_11111111';
+    process.env.GROQ_API_KEY_2 = 'gsk_org_key_beta_22222222';
+    delete process.env.GEMINI_API_KEY;
+    const { groqProvider } = await import('../src/server/ai/groqProvider.js');
+
+    let calls = 0;
+    mockCreate.mockImplementation(async (args: any) => {
+      calls++;
+      if (args.model === 'openai/gpt-oss-120b' || args.model === 'openai/gpt-oss-20b') {
+        const err: any = new Error(
+          `429 Rate limit reached for model \`${args.model}\` in organization \`org_01m5c3wbr0exp953wk2z0znp0n\` service tier \`on_demand\` on tokens per day (TPD): Limit 200000, Used 198496, Requested 2422. Please try again in 6m36.576s.`
+        );
+        err.status = 429;
+        throw err;
+      }
+      return {
+        choices: [
+          {
+            message: { content: JSON.stringify({ items: [{ id: 'a1' }] }) },
+            finish_reason: 'length',
+          },
+        ],
+      };
+    });
+
+    // Should fail over cleanly and NOT trigger duplicate recoverTruncatedResponse when JSON already parses
+    const res = await aiRouter.execute({
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      prompt: 'Generate compact assessments',
+      responseFormat: 'json',
+      maxTokens: 3200,
+      timeoutMs: 15000,
+    });
+
+    expect(res.model).toBe('qwen/qwen3.8-27b');
+    expect(JSON.parse(res.text)).toEqual({ items: [{ id: 'a1' }] });
+    // Even if finish_reason === 'length', valid JSON without Gemini must NOT re-trigger continuation,
+    // and (20b, k2) is skipped immediately once k1 & k2 are known to share org_01m5c3...
+    const callsAfterFirst = calls;
+    expect(callsAfterFirst).toBe(4); // 120b(k1,k2) + 20b(k1) + qwen(k1)
+
+    // Second call skips ALL org-cooled 120b & 20b pairs immediately and goes straight to qwen (1 call!)
+    await aiRouter.execute({
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      prompt: 'Second call skips org-cooled pairs',
+      responseFormat: 'json',
+      maxTokens: 3200,
+      timeoutMs: 15000,
+    });
+    expect(calls - callsAfterFirst).toBe(1);
+
+    delete process.env.GROQ_API_KEY_2;
   });
 });

@@ -16,6 +16,8 @@ import {
   validateModelSelection,
 } from './modelRegistry.js';
 import { aiUsageContextStorage, recordAiUsage } from '../supabaseAdmin.js';
+import { resolveRoutedRequestParams } from './taskRouting.js';
+import { recordAiCallSuccess } from './usageTelemetry.js';
 
 export class AIUnavailableError extends Error {
   status: number;
@@ -95,14 +97,28 @@ class AIRouter {
     return 'groq';
   }
 
-  private recordTelemetry(usageCtx: ReturnType<typeof aiUsageContextStorage.getStore>, response: AIResponse) {
+  private recordTelemetry(
+    usageCtx: ReturnType<typeof aiUsageContextStorage.getStore>,
+    response: AIResponse,
+    operationOverride?: string
+  ) {
+    const operation = operationOverride || usageCtx?.operation || 'general';
+    recordAiCallSuccess({
+      companyId: usageCtx?.companyId || 'local',
+      userId: usageCtx?.userId || null,
+      provider: response.provider,
+      model: response.model,
+      operation,
+      inputTokens: response.usage?.inputTokens,
+      outputTokens: response.usage?.outputTokens,
+    });
     if (usageCtx?.companyId) {
       void recordAiUsage({
         companyId: usageCtx.companyId,
         userId: usageCtx.userId,
         provider: response.provider,
         model: response.model,
-        operation: usageCtx.operation,
+        operation,
         inputTokens: response.usage?.inputTokens,
         outputTokens: response.usage?.outputTokens,
       });
@@ -138,7 +154,8 @@ class AIRouter {
       }
     }
 
-    // Attempt 2: Continuation/expanded-budget retry on same provider
+    // Attempt 2: Continuation/expanded-budget retry on the working model (avoid re-calling a cooled-down primary)
+    const targetModel = initialResponse.model || model;
     const expandedTokens =
       provider === 'gemini'
         ? Math.min(Math.max((request.maxTokens || 8192) * 2, 16384), 32768)
@@ -152,7 +169,7 @@ class AIRouter {
     const cont = await adapter.execute({
       ...request,
       provider,
-      model,
+      model: targetModel,
       prompt: continuationPrompt,
       maxTokens: expandedTokens,
       timeoutMs: Math.min(
@@ -177,39 +194,66 @@ class AIRouter {
       49000
     );
     const usageCtx = aiUsageContextStorage.getStore();
+    const operation = request.operation || usageCtx?.operation;
     const preferBackupModel = Boolean(request.preferBackupModel || usageCtx?.preferBackupModel);
     const provider = this.resolveProvider(request.provider, request.taskCategory);
     const adapter = this.getAdapter(provider);
 
+    const routed = resolveRoutedRequestParams({
+      operation,
+      provider,
+      requestedModel: request.model,
+      routingMode: request.routingMode ?? usageCtx?.routingMode,
+      maxTokens: request.maxTokens,
+      reasoningEffort: request.reasoningEffort,
+    });
+
     // Validate model config up front — invalid/deprecated model configs fail fast cleanly
     const validatedPrimaryModel =
       provider === 'groq' || provider === 'gemini'
-        ? validateModelSelection(provider, request.model)
-        : request.model?.trim() || getDefaultModelForProvider(provider);
+        ? validateModelSelection(provider, routed.model)
+        : routed.model?.trim() || getDefaultModelForProvider(provider);
 
     const model =
       provider === 'groq' && preferBackupModel
         ? getBackupModelForProvider(provider, validatedPrimaryModel)
         : validatedPrimaryModel;
 
+    const effectiveRequest: AIRequest = {
+      ...request,
+      operation,
+      maxTokens: routed.maxTokens,
+      reasoningEffort: routed.reasoningEffort,
+      preferBackupModel,
+      failedPrimaryModel: preferBackupModel ? validatedPrimaryModel : request.failedPrimaryModel,
+      provider,
+      model,
+    };
+
     try {
-      let response = await adapter.execute({
-        ...request,
-        preferBackupModel,
-        failedPrimaryModel: preferBackupModel ? validatedPrimaryModel : request.failedPrimaryModel,
-        provider,
-        model,
-      });
+      let response = await adapter.execute(effectiveRequest);
 
       if (isFinishReasonTruncated(response.finishReason)) {
+        let alreadyValidJsonOnConstrainedModel = false;
+        if (request.responseFormat === 'json' && provider === 'groq') {
+          const geminiReady = Boolean(this.adapters.get('gemini')?.isConfigured() && !isGeminiInCooldown());
+          if (!geminiReady) {
+            try {
+              extractAndParseJSON(response.text);
+              alreadyValidJsonOnConstrainedModel = true;
+            } catch {
+              alreadyValidJsonOnConstrainedModel = false;
+            }
+          }
+        }
         const remainingForRecovery = overallDeadlineMs - (Date.now() - startMs);
-        if (remainingForRecovery >= 8000) {
+        if (!alreadyValidJsonOnConstrainedModel && remainingForRecovery >= 8000) {
           try {
             response = await this.recoverTruncatedResponse(
               adapter,
               provider,
               model,
-              request,
+              effectiveRequest,
               response,
               remainingForRecovery
             );
@@ -219,7 +263,7 @@ class AIRouter {
         }
       }
 
-      this.recordTelemetry(usageCtx, response);
+      this.recordTelemetry(usageCtx, response, operation);
       return response;
     } catch (primaryErr: any) {
       // Never swallow or fail over explicit invalid model configuration errors
@@ -257,7 +301,7 @@ class AIRouter {
             ...backupResponse,
             failoverUsed: true,
           };
-          this.recordTelemetry(usageCtx, enriched);
+          this.recordTelemetry(usageCtx, enriched, operation);
           return enriched;
         } catch (backupErr: any) {
           lastBackupErr = backupErr;

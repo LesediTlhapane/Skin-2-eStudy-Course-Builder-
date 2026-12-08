@@ -1,4 +1,4 @@
-import type { CourseProject, SourceDocument } from '../types';
+import type { AiUsageStatsReport, AssessmentItem, CourseProject, SourceDocument } from '../types';
 
 let authGetters: {
   getAccessToken: () => string | null;
@@ -164,7 +164,12 @@ export function formatAiErrorMessage(
         : 'AI provider quota or rate limit exceeded. Switch models or retry shortly.';
     }
     const waitSec = Number(data?.providerRetryAfterSeconds);
-    const waitNote = Number.isFinite(waitSec) && waitSec > 0 ? ` Retry available in ~${waitSec}s.` : ' Please retry briefly.';
+    const alreadyHasTiming = /\b(?:resets in|retry in)\s+~?\d+\s*[ms]/i.test(cleanRawError);
+    const waitNote = alreadyHasTiming
+      ? ''
+      : Number.isFinite(waitSec) && waitSec > 0
+      ? ` Retry available in ~${waitSec}s.`
+      : ' Please retry briefly.';
     return cleanRawError
       ? `Provider rate limit or capacity reached: ${cleanRawError}${waitNote}${partialSuffix}`
       : `AI provider capacity reached.${waitNote}${partialSuffix}`;
@@ -189,6 +194,7 @@ export async function apiFetchWithAiBackup<T = any>(
     onBackupFailover?: () => void;
     fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     retryDelayMs?: number;
+    idempotencyKey?: string;
   }
 ): Promise<{
   res: Response;
@@ -197,6 +203,9 @@ export async function apiFetchWithAiBackup<T = any>(
   failureCategory?: AiFailureCategory;
 }> {
   const fetcher = options?.fetchImpl || apiFetch;
+  const idempotencyKey =
+    options?.idempotencyKey ||
+    `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 
   let firstRes: Response | null = null;
   let firstData: any = null;
@@ -205,7 +214,10 @@ export async function apiFetchWithAiBackup<T = any>(
   try {
     firstRes = await fetcher(input, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': idempotencyKey,
+      },
       body: JSON.stringify(payload),
     });
     firstData = await parseApiJson<T>(firstRes);
@@ -216,28 +228,68 @@ export async function apiFetchWithAiBackup<T = any>(
     firstNetworkErr = err;
   }
 
+  const isHtmlFallbackErr =
+    Boolean(firstNetworkErr?.isHtmlFallback) && firstRes?.status === 200;
   const isGatewayOpaque504 =
     firstRes?.status === 504 && (!firstData || !firstData?.code);
 
   const failureCategory = firstNetworkErr
     ? firstRes?.status === 504
       ? 'timeout'
+      : isHtmlFallbackErr
+      ? 'unknown'
       : 'provider_capacity'
     : classifyAiFailure(firstRes, firstData);
 
-  const serverAlreadyExhaustedBackup = Boolean(firstData?.backupAlreadyAttempted);
+  const responseCode = String(firstData?.code || firstData?.errorCode || '')
+    .trim()
+    .toUpperCase();
+  const serverAlreadyExhaustedBackup =
+    Boolean(firstData?.backupAlreadyAttempted) ||
+    responseCode === 'AI_BOTH_PROVIDERS_UNAVAILABLE';
   const retryWaitTooLong =
     firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
+  const isDailyQuotaExhausted =
+    firstRes?.status === 429 &&
+    (responseCode === 'AI_DAILY_QUOTA_EXHAUSTED' ||
+      /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota)\b/i.test(
+        String(firstData?.error || '')
+      ));
+
+  // If a transient non-JSON HTML response was received (e.g., dev server mid-restart),
+  // perform one brief same-model retry before surfacing a clear non-JSON error.
+  if (isHtmlFallbackErr) {
+    const retryWait = typeof options?.retryDelayMs === 'number' ? Math.max(0, options.retryDelayMs) : 1200;
+    if (retryWait > 0) {
+      await new Promise(resolve => setTimeout(resolve, retryWait));
+    }
+    const retryRes = await fetcher(input, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify(payload),
+    });
+    const retryData = await parseApiJson<T>(retryRes);
+    return {
+      res: retryRes,
+      data: retryData,
+      usedBackupModel: false,
+      failureCategory: retryRes.ok ? undefined : classifyAiFailure(retryRes, retryData),
+    };
+  }
 
   // Never trigger backup model failover when:
   // - Infra gates (rate limiter, auth outage, concurrency gate, bad API key, invalid/unavailable model config, validation/409) rejected the call
   // - The server already exhausted both primary and backup models/providers within this request
   // - The reverse proxy already killed the request at its 60s gateway ceiling (opaque 504 without JSON code)
-  // - The provider Retry-After exceeds immediate retry budget (>15s)
+  // - Daily organization token quota (TPD) is exhausted or provider Retry-After exceeds immediate retry budget (>15s)
   const shouldFailoverToBackupModel =
     !serverAlreadyExhaustedBackup &&
     !isGatewayOpaque504 &&
     !retryWaitTooLong &&
+    !isDailyQuotaExhausted &&
     (Boolean(firstNetworkErr) ||
       failureCategory === 'provider_capacity' ||
       failureCategory === 'timeout');
@@ -277,7 +329,10 @@ export async function apiFetchWithAiBackup<T = any>(
 
   const backupRes = await fetcher(input, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Idempotency-Key': `${idempotencyKey}:backup`,
+    },
     body: JSON.stringify({
       ...payload,
       useBackupModel: true,
@@ -335,6 +390,117 @@ export function compactProjectForApi(
       }),
     },
   };
+}
+
+/**
+ * Targeted Stage 5 payload compaction: retains ONLY the targeted module's full content
+ * plus minimal curriculum/outcome/source metadata to avoid transmitting unrelated modules.
+ */
+export function compactProjectForStage5Targeted(
+  project: CourseProject,
+  moduleId: string
+): CourseProject {
+  return {
+    ...compactProjectForApi(project, {
+      onlyModuleId: moduleId,
+      focusModuleId: moduleId,
+      includeLessonText: true,
+    }),
+    sources: (project.sources || []).slice(0, 4).map(s => ({
+      ...s,
+      extractedText: (s.summary || s.extractedText || '').slice(0, 800),
+    })),
+    assessments: {
+      ...project.assessments,
+      items: (project.assessments?.items || [])
+        .filter(it => !it.moduleId || it.moduleId === moduleId)
+        .slice(0, 8),
+      alignmentFlags: [],
+    },
+  };
+}
+
+/**
+ * Targeted Stage 4 single-item repair payload: strips the entire course and unrelated
+ * assessment items, transmitting ONLY the item being repaired, its mapped outcomes, and brief metadata.
+ */
+export function compactAssessmentItemRepairPayload(
+  project: CourseProject,
+  item: AssessmentItem,
+  reason?: string
+): {
+  item: AssessmentItem;
+  mappedOutcomes: Array<{ id: string; code: string; statement: string; bloomLevel?: string }>;
+  briefSummary: {
+    title: string;
+    industryDomain: string;
+    targetAudience: string;
+    targetJobRoles?: string;
+    experienceLevel: string;
+    aiIntegrationMode?: string;
+  };
+  otherQuestionStems: string[];
+  reason?: string;
+} {
+  const allOutcomes = [
+    ...(project.outcomes?.courseOutcomes || []),
+    ...(project.outcomes?.moduleOutcomes || []),
+  ];
+  const mapped = allOutcomes
+    .filter(
+      o =>
+        (Array.isArray(item.outcomeIds) && item.outcomeIds.includes(o.id)) ||
+        (item.moduleId && o.moduleId === item.moduleId)
+    )
+    .slice(0, 6)
+    .map(o => ({
+      id: o.id,
+      code: o.code,
+      statement: o.statement,
+      bloomLevel: o.bloomLevel,
+    }));
+
+  const otherQuestionStems = (project.assessments?.items || [])
+    .filter(it => it.id !== item.id)
+    .map(it => String(it.promptOrQuestion || it.title || '').trim())
+    .filter(Boolean)
+    .slice(0, 10)
+    .map(s => s.slice(0, 140));
+
+  return {
+    item,
+    mappedOutcomes: mapped,
+    briefSummary: {
+      title: project.brief?.title || 'Course Programme',
+      industryDomain: project.brief?.industryDomain || 'General Workplace',
+      targetAudience: project.brief?.targetAudience || 'Practitioners',
+      targetJobRoles: project.brief?.targetJobRoles || '',
+      experienceLevel: project.brief?.experienceLevel || 'Intermediate',
+      aiIntegrationMode: project.brief?.aiIntegrationMode || 'optional',
+    },
+    otherQuestionStems,
+    ...(reason ? { reason } : {}),
+  };
+}
+
+export async function fetchAiUsageStats(thresholds?: {
+  warningPercent?: number;
+  elevatedPercent?: number;
+  criticalPercent?: number;
+}): Promise<AiUsageStatsReport | null> {
+  try {
+    const params = new URLSearchParams();
+    if (thresholds?.warningPercent) params.set('warningPercent', String(thresholds.warningPercent));
+    if (thresholds?.elevatedPercent) params.set('elevatedPercent', String(thresholds.elevatedPercent));
+    if (thresholds?.criticalPercent) params.set('criticalPercent', String(thresholds.criticalPercent));
+    const qs = params.toString();
+    const res = await apiFetch(`/api/v2/ai/usage-stats${qs ? `?${qs}` : ''}`);
+    if (!res.ok) return null;
+    const data = await parseApiJson<any>(res);
+    return data?.success ? (data as AiUsageStatsReport) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function utf8ByteLength(text: string): number {
@@ -448,8 +614,21 @@ export async function parseApiJson<T = any>(res: Response): Promise<T> {
       );
     }
     const preview = trimmed.replace(/\s+/g, ' ').slice(0, 140);
-    throw new Error(
-      `API endpoint returned HTTP ${res.status} non-JSON response ("${preview}"). Verify backend API routes are running.`
+    let pathLabel = '';
+    try {
+      if (res.url) {
+        const parsed = new URL(res.url, 'http://localhost');
+        pathLabel = ` (${parsed.pathname})`;
+      }
+    } catch {
+      pathLabel = '';
+    }
+    const err = new Error(
+      `API endpoint${pathLabel} returned HTTP ${res.status} non-JSON response ("${preview}"). Verify backend API routes are running.`
     );
+    if (/^<!doctype\s+html|<html[\s>]/i.test(trimmed)) {
+      (err as any).isHtmlFallback = true;
+    }
+    throw err;
   }
 }

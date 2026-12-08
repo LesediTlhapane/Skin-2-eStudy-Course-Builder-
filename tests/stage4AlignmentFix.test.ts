@@ -118,15 +118,18 @@ describe('Stage 4 Assessment Repair & 3-Way Alignment Resolution', () => {
     const fixedReport = computeFullAlignmentReport(fixed);
     const fixedCriticals = fixedReport.flags.filter(f => f.severity === 'critical');
 
-    expect(fixedCriticals).toEqual([]);
-    expect(fixed.assessments.alignmentFlags?.filter(f => f.severity === 'critical')).toEqual([]);
+    // Structural issues (deleted outcome refs, untaught/unassessed outcomes, weight mismatch, Stage 5 masking) are resolved deterministically
+    expect(fixedCriticals.some(f => f.id === 'flag-invalid-ref-assess-broken-mcq')).toBe(false);
+    expect(fixedCriticals.some(f => f.category === 'untaught_outcome')).toBe(false);
+    expect(fixedCriticals.some(f => f.category === 'unassessed_outcome')).toBe(false);
     expect(fixed.assessments.items[0].outcomeIds).not.toContain('deleted-outcome-id');
-    expect((fixed.assessments.items[0].options || []).length).toBeGreaterThanOrEqual(2);
-    expect(fixed.assessments.items[0].correctIndices).toEqual([0]);
+    // Requirement H: 1-option MCQ is NOT padded with synthetic filler options or blind [0] key; flagged for targeted AI item repair
+    expect(fixed.assessments.items[0].options).toEqual(['Only one option']);
+    expect(fixed.assessments.items[0].needsAiRepair).toBe(true);
+    expect(fixedCriticals.some(f => f.id === 'flag-key-assess-broken-mcq' && f.repairStrategy === 'ai_item_repair')).toBe(true);
     expect(fixed.curriculum.modules[1].lessons.length).toBeGreaterThan(0);
     expect(fixed.content.modules[0].lessons[0].outcomeIds?.length).toBeGreaterThan(0);
     expect(hasStage4WeightMismatch(fixed.assessments)).toBe(false);
-    expect(computeAssessmentValidation(fixed).issues).toEqual([]);
   });
 
   it('creates balanced starter assessments when items array is empty and createStarterIfEmpty is true', () => {
@@ -161,8 +164,8 @@ describe('Stage 4 Assessment Repair & 3-Way Alignment Resolution', () => {
       })
     );
 
-    expect(repaired.options?.length).toBe(4);
-    expect(repaired.options?.slice(0, 3)).toEqual(['Alpha', 'Beta', 'Gamma']);
+    // Requirement H: deduplicates empty/duplicate options without padding synthetic 4th filler option
+    expect(repaired.options).toEqual(['Alpha', 'Beta', 'Gamma']);
     // Original index 2 ('alpha' deduped) was skipped, index 3 ('Beta') remapped to 1, index 99 dropped
     expect(repaired.correctIndices).toEqual([1]);
 

@@ -25,10 +25,14 @@ import type {
 import {
   apiFetchWithAiBackup,
   compactProjectForApi,
+  compactProjectForStage5Targeted,
   compactSourcesForApi,
   formatAiErrorMessage,
 } from '../../utils/apiClient';
-import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
+import {
+  classifyIssueTier,
+  computeUpstreamStageSignatures,
+} from '../../utils/courseValidation';
 import { generateUniqueId } from '../../utils/id';
 import {
   analyzeStage5Completion,
@@ -36,6 +40,7 @@ import {
   findMissingPlannedLessons,
   isLessonMatchedToPlan,
   relinkOrphanedContentModules,
+  validateStage5Module,
 } from '../../utils/stage5Helpers';
 import {
   collectProjectExpansionStubs,
@@ -92,9 +97,10 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const introInFlightRef = useRef(false);
   const selectiveInFlightRef = useRef<Set<string>>(new Set());
 
-  const plannedModules = Array.isArray(project.curriculum?.modules)
-    ? project.curriculum.modules
-    : [];
+  const plannedModules = useMemo(
+    () => (Array.isArray(project.curriculum?.modules) ? project.curriculum.modules : []),
+    [project.curriculum?.modules]
+  );
 
   useEffect(() => {
     if (plannedModules.length > 0 && activeModIdx >= plannedModules.length) {
@@ -120,9 +126,11 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
     }, 80);
     return () => window.clearTimeout(timer);
   }, [initialLessonId, activeModIdx]);
-  const generatedModules = Array.isArray(project.content?.modules)
-    ? project.content.modules
-    : [];
+
+  const generatedModules = useMemo(
+    () => (Array.isArray(project.content?.modules) ? project.content.modules : []),
+    [project.content?.modules]
+  );
   const activePlan = plannedModules[activeModIdx];
   const activeGenerated = activePlan
     ? generatedModules.find(m => m.moduleId === activePlan.id)
@@ -149,6 +157,11 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const stage5AuditIssues = useMemo(
     () => getStage5AuditIssues(project),
     [project]
+  );
+
+  const activeModuleValidation = useMemo(
+    () => (activePlan ? validateStage5Module(project, activePlan.id) : null),
+    [project, activePlan]
   );
 
   const stage5Stubs = useMemo<TemplateImportExpansionStub[]>(
@@ -697,7 +710,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/regenerate',
         {
-          project: compactProjectForApi(project, { onlyModuleId: targetModPlan.id }),
+          project: compactProjectForStage5Targeted(project, targetModPlan.id),
           targetType,
           moduleId: targetModPlan.id,
           targetId,
@@ -1243,11 +1256,13 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       {(stage5AuditIssues.length > 0 || stage5Stubs.length > 0) && (() => {
         const classified = stage5AuditIssues.map(issue => ({
           issue,
+          tier: classifyIssueTier(issue),
           action: classifyStage5IssueAction(issue, project),
         }));
         const safeFixCount = classified.filter(c => c.action.isSafeBatchFix).length;
-        const blockingCount = stage5AuditIssues.filter(i => i.severity === 'blocking').length;
-        const warningCount = stage5AuditIssues.length - blockingCount;
+        const blockingCount = classified.filter(c => c.tier === 'critical').length;
+        const warningCount = classified.filter(c => c.tier === 'warning').length;
+        const advisoryCount = classified.filter(c => c.tier === 'advisory').length;
 
         return (
           <section className="bg-white border border-slate-200 border-t-[3px] border-t-amber-500 rounded-xl overflow-hidden">
@@ -1260,20 +1275,25 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                 <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
                 <div>
                   <h3 className="text-sm font-bold text-primary flex flex-wrap items-center gap-2">
-                    <span>Stage 5 Warnings &amp; Deliverability Checks</span>
+                    <span>Stage 5 Validation &amp; Targeted Repairs</span>
                     {blockingCount > 0 && (
                       <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 border border-red-200">
-                        {blockingCount} Blocking
+                        {blockingCount} Critical Blocker(s)
                       </span>
                     )}
                     {warningCount > 0 && (
                       <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                        {warningCount} Warning(s)
+                        {warningCount} Warning(s) · Non-Blocking
+                      </span>
+                    )}
+                    {advisoryCount > 0 && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-300">
+                        {advisoryCount} Advisory
                       </span>
                     )}
                   </h3>
                   <p className="text-[11px] text-slate-600">
-                    Apply one-click quick fixes or targeted AI regenerations directly from each finding below without needing Copilot.
+                    Only Critical Blockers prevent stage progression. Warnings and Advisories never block progression and can be fixed deterministically (0 tokens) or via targeted 20B lesson/item repairs.
                   </p>
                 </div>
                 {showWarningsPanel ? (
@@ -1320,7 +1340,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
 
             {showWarningsPanel && (
               <div className="p-4 space-y-2.5 max-h-[420px] overflow-y-auto">
-                {classified.map(({ issue, action }) => {
+                {classified.map(({ issue, tier, action }) => {
                   const busy =
                     (action.kind === 'regenerate' &&
                       action.targetType &&
@@ -1333,21 +1353,36 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                     <div
                       key={issue.id}
                       className={`p-3 rounded-lg border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                        issue.severity === 'blocking'
+                        tier === 'critical'
                           ? 'bg-red-50/70 border-red-200 text-red-950'
-                          : 'bg-amber-50/60 border-amber-200 text-amber-950'
+                          : tier === 'warning'
+                          ? 'bg-amber-50/60 border-amber-200 text-amber-950'
+                          : 'bg-slate-50/80 border-slate-200 text-slate-800'
                       }`}
                     >
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                              issue.severity === 'blocking'
+                              tier === 'critical'
                                 ? 'bg-red-200 text-red-900'
-                                : 'bg-amber-200 text-amber-900'
+                                : tier === 'warning'
+                                ? 'bg-amber-200 text-amber-900'
+                                : 'bg-slate-200 text-slate-800'
                             }`}
                           >
-                            {issue.severity}
+                            {tier === 'critical'
+                              ? 'Critical Blocker'
+                              : tier === 'warning'
+                              ? 'Warning · Non-Blocking'
+                              : 'Advisory'}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white/80 border border-current/20">
+                            {action.kind === 'quick_fix'
+                              ? 'Quick Fix · 0 Tokens'
+                              : action.kind === 'navigate'
+                              ? 'Manual Review'
+                              : 'Targeted AI (20B)'}
                           </span>
                           <span className="font-bold">{issue.rule}</span>
                           {issue.affectedSection && (
@@ -1530,13 +1565,37 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
 
           {/* Module Intro & Objectives */}
           <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-primary">
                 Module {activeGenerated.moduleNumber}: {activeGenerated.title}
               </h3>
-              <span className="text-xs text-slate-500">
-                Status: {activeGenerated.editStatus === 'human_edited' ? 'Human Edited' : 'AI Draft'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {activeModuleValidation && (
+                  <span
+                    className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                      activeModuleValidation.blockers.length > 0
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : activeModuleValidation.warnings.length > 0
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    }`}
+                  >
+                    Module Audit:{' '}
+                    {activeModuleValidation.blockers.length === 0 &&
+                    activeModuleValidation.warnings.length === 0
+                      ? 'Quality Pass'
+                      : activeModuleValidation.blockers.length === 0
+                      ? 'Progression Ready'
+                      : 'Blocked'}{' '}
+                    · {activeModuleValidation.blockers.length}B /{' '}
+                    {activeModuleValidation.warnings.length}W /{' '}
+                    {activeModuleValidation.advisories.length}A
+                  </span>
+                )}
+                <span className="text-slate-500">
+                  Status: {activeGenerated.editStatus === 'human_edited' ? 'Human Edited' : 'AI Draft'}
+                </span>
+              </div>
             </div>
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">

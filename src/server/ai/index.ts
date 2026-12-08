@@ -17,6 +17,7 @@ export {
   auditCurriculumCoverageWithAI,
   generateOutcomesWithAI,
   designAssessmentsWithAI,
+  repairAssessmentItemWithAI,
   generateModuleCaseStudiesWithAI,
   generateModuleScenariosWithAI,
   generateModuleKnowledgeChecksWithAI,

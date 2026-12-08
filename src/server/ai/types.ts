@@ -3,6 +3,8 @@ import type { AIProvider } from '../../types.js';
 export interface AIRequest {
   provider?: AIProvider;
   model?: string;
+  operation?: string;
+  routingMode?: 'smart' | 'manual';
   taskCategory?: 'default' | 'long_form_content' | 'qa';
   preferBackupModel?: boolean;
   failedPrimaryModel?: string;

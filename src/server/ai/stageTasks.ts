@@ -42,6 +42,11 @@ import {
 } from '../../utils/aiOutputValidation.js';
 import { generateUniqueId } from '../../utils/id.js';
 import { runStructuralAndConsistencyAudit } from '../../utils/courseValidation.js';
+import { repairSingleAssessmentItemDeterministic } from '../../utils/stage4Helpers.js';
+import {
+  computeStemSimilarity,
+  detectAnswerKeyContradiction,
+} from '../../utils/alignmentHelpers.js';
 
 function summarizeSourcesForPrompt(sources: SourceDocument[]): string {
   if (!sources || sources.length === 0) return 'No external source documents uploaded.';
@@ -169,6 +174,7 @@ export async function analyseSourceDocumentWithAI(params: {
     }));
 
   const res = await aiRouter.execute({
+    operation: 'source.analyse',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -235,6 +241,7 @@ export async function diagnoseExistingCourseWithAI(params: {
   extractedModules: CurriculumModulePlan[];
 }> {
   const res = await aiRouter.execute({
+    operation: 'improve.diagnose',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -309,6 +316,7 @@ export async function analyseCourseBriefWithAI(params: {
   const { templateFieldValues: _tfv, fieldStatusNotes: _fsn, analysis: _an, ...compactBrief } =
     params.brief as any;
   const res = await aiRouter.execute({
+    operation: 'brief.analyse',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -373,6 +381,7 @@ export async function proposeCurriculumWithAI(params: {
     checkToBeConfirmedInLearnerCopy: false,
     runAttempt: async correctionNote => {
       const res = await aiRouter.execute({
+        operation: 'curriculum.propose',
         provider: params.provider,
         model: params.model,
         responseFormat: 'json',
@@ -484,6 +493,7 @@ export async function auditCurriculumCoverageWithAI(params: {
     lessons: (m.lessons || []).map(l => ({ id: l.id, title: l.title })),
   }));
   const res = await aiRouter.execute({
+    operation: 'curriculum.check_coverage',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -556,6 +566,7 @@ export async function generateOutcomesWithAI(params: {
     checkToBeConfirmedInLearnerCopy: false,
     runAttempt: async correctionNote => {
       const res = await aiRouter.execute({
+        operation: 'outcomes.generate',
         provider: params.provider,
         model: params.model,
         responseFormat: 'json',
@@ -683,10 +694,11 @@ Return ONLY valid JSON.`;
   const runPrompt = async (correctionNote?: string, budgetOverrideMs?: number) => {
     const remainingMs = deadlineAt - Date.now();
     const attemptTimeoutMs = Math.min(
-      budgetOverrideMs ?? 26000,
+      budgetOverrideMs ?? 34000,
       Math.max(10000, remainingMs - 2000)
     );
     const res = await aiRouter.execute({
+      operation: 'assessments.design',
       provider: params.provider,
       model: params.model,
       responseFormat: 'json',
@@ -700,7 +712,7 @@ Target Roles: ${params.brief.targetJobRoles || params.brief.targetAudience}
 Experience Level: ${params.brief.experienceLevel}
 Learning Requirements: ${params.brief.learningRequirements}
 Template Assessment Context:
-${summarizeTemplateFieldsForPrompt(params.brief).slice(0, 1400)}
+${summarizeTemplateFieldsForPrompt(params.brief).slice(0, 900)}
 
 Modules:
 ${JSON.stringify(activeModules.map(m => ({ id: m.id, title: m.title, order: m.order })))}
@@ -708,7 +720,7 @@ ${JSON.stringify(activeModules.map(m => ({ id: m.id, title: m.title, order: m.or
 All Approved Outcomes (EVERY outcome ID must be assessed):
 ${JSON.stringify(compactOutcomes)}
 
-Keep MCQ stems crisp (20-35 words) and feedback/marking guides 1-2 sentences so all 13+ items complete cleanly without truncation.
+Output the 1 summative Capstone Synthesis and >=2 Practical tasks FIRST, followed by >=10 crisp MCQs (stems 15-30 words, options <=14 words, markingGuide/feedback 1-2 sentences) so all 13+ items finish cleanly inside token limits.
 Return JSON matching this shape:
 {
   "strategySummary": "<string>",
@@ -800,6 +812,138 @@ Return JSON matching this shape:
   return normalized;
 }
 
+/**
+ * Targeted single-item Stage 4 repair:
+ * Sends ONLY the affected assessment item, its mapped outcomes, and compact brief metadata
+ * (never sibling approved items or unrelated module prose). Uses the fast 20B targeted model
+ * and verifies that repaired options, keys, rationales, and rubrics pass deterministic checks.
+ */
+export async function repairAssessmentItemWithAI(params: {
+  item: AssessmentItem;
+  mappedOutcomes: Array<{ id: string; code: string; statement: string; bloomLevel?: string }>;
+  briefSummary: {
+    title: string;
+    industryDomain: string;
+    targetAudience: string;
+    targetJobRoles?: string;
+    experienceLevel: string;
+    aiIntegrationMode?: string;
+  };
+  reason?: string;
+  otherQuestionStems?: string[];
+  provider?: AIProvider;
+  model?: string;
+  routingMode?: 'smart' | 'manual';
+}): Promise<{
+  repairedItem: AssessmentItem;
+  modelUsed: string;
+  providerUsed: AIProvider;
+  verified: boolean;
+}> {
+  const original = params.item;
+  const avoidStems = (params.otherQuestionStems || [])
+    .filter(Boolean)
+    .slice(0, 8)
+    .map(s => s.slice(0, 140));
+
+  const res = await aiRouter.execute({
+    operation: 'assessments.repair_item',
+    routingMode: params.routingMode,
+    provider: params.provider,
+    model: params.model,
+    responseFormat: 'json',
+    maxTokens: 1300,
+    timeoutMs: 28000,
+    temperature: 0.2,
+    systemInstruction: `You are repairing a SINGLE Stage 4 assessment item for "${params.briefSummary.title}" (${params.briefSummary.industryDomain}).
+RULES:
+1. Preserve "id" (${original.id}), "moduleId", "type" (${original.type}), "assessmentDomain" (${original.assessmentDomain}), "classification" (${original.classification}), "weightingPercent", and "outcomeIds" unless correcting a defect explicitly listed below.
+2. For "mcq" or "multi_response":
+   - Supply EXACTLY 4 authentic, distinct, workplace-plausible "options" (NEVER use "Option A/B/C/D", "All of the above", "None of the above", or generic boilerplate).
+   - Provide valid 0-based "correctIndices" (exactly 1 index for "mcq", 1-3 for "multi_response").
+   - Ensure "modelAnswer" and "explanation" match "correctIndices" with ZERO contradiction and diagnose why distractors fail.
+3. For practical/open items:
+   - Provide concrete "instructions", "promptOrQuestion", "modelAnswer", "markingGuide", and a 4-criterion "rubric" whose "weightPercent" sums to 100.
+4. Keep question stems crisp and distinct from OTHER EXISTING STEMS listed below.
+5. NEVER emit "To Be Confirmed" or placeholder strings inside learner-facing text.
+Return ONLY valid JSON for the single repaired item.`,
+    prompt: `REPAIR REASON: ${params.reason || original.repairReason || 'Fix missing options, answer key alignment, evidence/rubric, or duplicate stem.'}
+COURSE CONTEXT: ${params.briefSummary.title} | Domain: ${params.briefSummary.industryDomain} | Roles: ${params.briefSummary.targetJobRoles || params.briefSummary.targetAudience} | Level: ${params.briefSummary.experienceLevel}
+MAPPED OUTCOMES: ${JSON.stringify(params.mappedOutcomes)}
+${avoidStems.length > 0 ? `OTHER EXISTING STEMS TO AVOID DUPLICATING: ${JSON.stringify(avoidStems)}\n` : ''}
+ITEM TO REPAIR (preserve id "${original.id}"):
+${JSON.stringify(original)}
+
+Return ONLY the single repaired JSON object.`,
+  });
+
+  const raw = extractAndParseJSON<any>(res.text);
+  const candidate: AssessmentItem = {
+    ...original,
+    ...(raw && typeof raw === 'object' ? raw : {}),
+    id: original.id,
+    moduleId: original.moduleId,
+    type: original.type,
+    assessmentDomain: original.assessmentDomain,
+    classification: original.classification,
+    weightingPercent: original.weightingPercent,
+    outcomeIds:
+      Array.isArray(raw?.outcomeIds) && raw.outcomeIds.length > 0
+        ? raw.outcomeIds
+        : original.outcomeIds,
+  };
+
+  const normalized = repairSingleAssessmentItemDeterministic(
+    candidate,
+    params.mappedOutcomes.map(o => ({
+      id: o.id,
+      scope: 'module' as const,
+      code: o.code,
+      actionVerb: 'Apply',
+      bloomLevel: (o.bloomLevel as any) || 'Apply',
+      statement: o.statement,
+      workplacePerformance: '',
+      nqfAlignmentNote: '',
+    }))
+  );
+
+  const isChoice = normalized.type === 'mcq' || normalized.type === 'multi_response';
+  const keyContradiction = isChoice ? detectAnswerKeyContradiction(normalized) : null;
+  const duplicateHit = avoidStems.some(
+    s => computeStemSimilarity(s, normalized.promptOrQuestion || normalized.title) >= 0.78
+  );
+
+  const verified = Boolean(
+    !normalized.needsAiRepair &&
+      !keyContradiction &&
+      !duplicateHit &&
+      String(normalized.promptOrQuestion || '').trim().length >= 12 &&
+      String(normalized.modelAnswer || '').trim().length >= 8 &&
+      (!isChoice ||
+        (Array.isArray(normalized.options) &&
+          normalized.options.length >= 4 &&
+          Array.isArray(normalized.correctIndices) &&
+          normalized.correctIndices.length >= 1))
+  );
+
+  const finalItem: AssessmentItem = {
+    ...normalized,
+    needsAiRepair: !verified,
+    repairReason: verified
+      ? undefined
+      : keyContradiction ||
+        (duplicateHit ? 'Repaired stem still closely mirrors another question.' : normalized.repairReason) ||
+        'Repaired output requires human review.',
+  };
+
+  return {
+    repairedItem: finalItem,
+    modelUsed: res.model,
+    providerUsed: res.provider,
+    verified,
+  };
+}
+
 /* ============================================================================
  * 8. STAGE 5 SPLIT CONTEXT HELPERS & QUALITY-CONTRACT GENERATION
  * ============================================================================ */
@@ -863,6 +1007,7 @@ export async function generateModuleCaseStudiesWithAI(params: {
       checkToBeConfirmedInLearnerCopy: true,
       runAttempt: async correctionNote => {
         const res = await aiRouter.execute({
+          operation: 'content.part.case_studies',
           provider: params.provider,
           model: params.model,
           taskCategory: 'long_form_content',
@@ -982,6 +1127,7 @@ export async function generateModuleScenariosWithAI(params: {
       checkToBeConfirmedInLearnerCopy: true,
       runAttempt: async correctionNote => {
         const res = await aiRouter.execute({
+          operation: 'content.part.scenarios',
           provider: params.provider,
           model: params.model,
           taskCategory: 'long_form_content',
@@ -1090,6 +1236,7 @@ export async function generateModuleKnowledgeChecksWithAI(params: {
     checkToBeConfirmedInLearnerCopy: true,
     runAttempt: async correctionNote => {
       const res = await aiRouter.execute({
+        operation: 'content.part.knowledge_checks',
         provider: params.provider,
         model: params.model,
         taskCategory: 'long_form_content',
@@ -1185,6 +1332,7 @@ export async function generateLessonCoreWithAI(params: {
   deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
+  operationOverride?: string;
 }): Promise<{ rawText: string; parsed: any }> {
   const modOutcomes = params.outcomes.moduleOutcomes.filter(
     o => o.moduleId === params.modulePlan.id
@@ -1218,6 +1366,7 @@ export async function generateLessonCoreWithAI(params: {
         Math.max(9000, budgetRemaining - 2000)
       );
       const res = await aiRouter.execute({
+        operation: params.operationOverride || 'content.generate_lesson_core',
         provider: params.provider,
         model: params.model,
         taskCategory: 'long_form_content',
@@ -1325,6 +1474,7 @@ export async function generateLessonPracticeWithAI(params: {
         Math.max(8000, budgetRemaining - 2000)
       );
       const res = await aiRouter.execute({
+        operation: 'content.generate_lesson_practice',
         provider: params.provider,
         model: params.model,
         taskCategory: 'long_form_content',
@@ -1393,6 +1543,7 @@ export async function generateSingleLessonWithAI(params: {
   deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
+  operationOverride?: string;
 }): Promise<GeneratedLessonContent> {
   const modOutcomes = params.outcomes.moduleOutcomes.filter(
     o => o.moduleId === params.modulePlan.id
@@ -1467,6 +1618,7 @@ export async function generateSingleLessonWithAI(params: {
         runAttempt: async correctionNote => {
           const budgetNow = params.deadlineAt ? params.deadlineAt - Date.now() : 60000;
           const res = await aiRouter.execute({
+            operation: 'content.regenerate',
             provider: params.provider,
             model: params.model,
             taskCategory: 'long_form_content',
@@ -1578,6 +1730,7 @@ export async function generateCourseIntroductionWithAI(params: {
     checkToBeConfirmedInLearnerCopy: false,
     runAttempt: async correctionNote => {
       const res = await aiRouter.execute({
+        operation: 'content.generate_course_intro',
         provider: params.provider,
         model: params.model,
         taskCategory: 'long_form_content',
@@ -1688,6 +1841,7 @@ export async function regenerateComponentWithAI(params: {
     runAttempt: async correctionNote => {
       const budgetRemaining = params.deadlineAt ? params.deadlineAt - Date.now() : 32000;
       const res = await aiRouter.execute({
+        operation: 'content.regenerate',
         provider: params.provider,
         model: params.model,
         responseFormat: 'json',
@@ -1901,6 +2055,7 @@ export async function expandTemplateStubsWithAI(params: {
           deadlineAt,
           provider: params.provider,
           model: params.model,
+          operationOverride: 'templates.expand_stubs',
         });
 
         const resolvedPlanId = existingLesson?.lessonPlanId || lessonPlan.id;
@@ -2006,6 +2161,7 @@ export async function expandTemplateStubsWithAI(params: {
         runAttempt: async correctionNote => {
           const budgetRemaining = Math.max(7000, deadlineAt - Date.now() - 2000);
           const res = await aiRouter.execute({
+            operation: 'templates.expand_stubs',
             provider: params.provider,
             model: params.model,
             responseFormat: 'json',
@@ -2349,6 +2505,7 @@ export async function processCopilotChatWithAI(params: {
     : '';
 
   const res = await aiRouter.execute({
+    operation: 'copilot.chat',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -2459,6 +2616,7 @@ export async function extractTemplateFromDocumentWithAI(params: {
   model?: string;
 }): Promise<Partial<CourseTemplate>> {
   const res = await aiRouter.execute({
+    operation: 'templates.extract',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -2538,6 +2696,7 @@ export async function draftCourseFromCopilotPromptWithAI(params: {
     .join('\n');
 
   const res = await aiRouter.execute({
+    operation: 'copilot.draft_course',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',
@@ -2689,6 +2848,7 @@ export async function generateOrRefineTemplateWithCopilotAI(params: {
   const isRefining = Boolean(params.currentTemplate && params.currentTemplate.name);
 
   const res = await aiRouter.execute({
+    operation: 'templates.copilot_draft',
     provider: params.provider,
     model: params.model,
     responseFormat: 'json',

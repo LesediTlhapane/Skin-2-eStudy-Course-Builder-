@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiUsageStatsReport,
   AiUsageSummary,
   CompanyMembership,
   CompanyRole,
@@ -28,7 +29,7 @@ import type {
 } from '../types';
 import { GOVERNANCE_ROLE_LABELS, VALID_GOVERNANCE_ROLES } from '../utils/rbac';
 import { useTenant } from '../context/TenantContext';
-import { apiFetch, parseApiJson } from '../utils/apiClient';
+import { apiFetch, fetchAiUsageStats, parseApiJson } from '../utils/apiClient';
 import {
   BRAND_THEME_PRESETS,
   clampBackgroundOpacity,
@@ -94,6 +95,8 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
 
   const [members, setMembers] = useState<CompanyMembership[]>([]);
   const [usage, setUsage] = useState<AiUsageSummary | null>(null);
+  const [liveStats, setLiveStats] = useState<AiUsageStatsReport | null>(null);
+  const [refreshingStats, setRefreshingStats] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -177,12 +180,20 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
         })
         .catch(() => {});
     } else if (tab === 'usage') {
-      apiFetch('/api/v2/usage')
-        .then(r => parseApiJson<any>(r))
-        .then(d => {
-          if (d.summary) setUsage(d.summary);
-        })
-        .catch(() => {});
+      setRefreshingStats(true);
+      Promise.all([
+        apiFetch('/api/v2/usage')
+          .then(r => parseApiJson<any>(r))
+          .then(d => {
+            if (d.summary) setUsage(d.summary);
+          })
+          .catch(() => {}),
+        fetchAiUsageStats()
+          .then(stats => {
+            if (stats) setLiveStats(stats);
+          })
+          .catch(() => {}),
+      ]).finally(() => setRefreshingStats(false));
     }
   }, [isOpen, tab, activeCompany]);
 
@@ -1317,64 +1328,294 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
           )}
 
           {tab === 'usage' && (
-            <div className="space-y-4">
-              {usage ? (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
-                      <div className="text-[11px] text-slate-500">AI Requests</div>
-                      <div className="text-lg font-bold text-primary tabular-nums">
-                        {usage.totalCalls}
-                      </div>
-                    </div>
-                    <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
-                      <div className="text-[11px] text-slate-500">Input Tokens</div>
-                      <div className="text-lg font-bold text-primary tabular-nums">
-                        {usage.totalInputTokens.toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
-                      <div className="text-[11px] text-slate-500">Output Tokens</div>
-                      <div className="text-lg font-bold text-primary tabular-nums">
-                        {usage.totalOutputTokens.toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
-                      <div className="text-[11px] text-slate-500">Est. Cost (USD)</div>
-                      <div className="text-lg font-bold text-primary tabular-nums">
-                        ${usage.totalEstimatedCost.toFixed(4)}
-                      </div>
-                    </div>
+            <div className="space-y-5">
+              {/* Live Session, Daily Ledger & Groq Header-Reported Rate Limits */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-primary">
+                      Live Groq API Usage, Smart Routing &amp; Rate-Limit Monitor
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Smart Task-Complexity Routing automatically sends routine &amp; targeted repairs to <span className="font-mono">openai/gpt-oss-20b</span> and complex synthesis/QA to <span className="font-mono">openai/gpt-oss-120b</span>.
+                    </p>
                   </div>
+                  <button
+                    type="button"
+                    disabled={refreshingStats}
+                    onClick={() => {
+                      setRefreshingStats(true);
+                      void fetchAiUsageStats()
+                        .then(s => {
+                          if (s) setLiveStats(s);
+                        })
+                        .finally(() => setRefreshingStats(false));
+                    }}
+                    className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-primary flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className={`w-3 h-3 ${refreshingStats ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {liveStats && liveStats.thresholds.alerts.length > 0 && (
                   <div className="space-y-1.5">
-                    <h4 className="text-xs font-bold text-primary">Recent AI Operations</h4>
-                    {usage.recentRecords.length === 0 ? (
-                      <p className="text-xs text-slate-500">
-                        No recorded Groq AI calls for this workspace yet.
-                      </p>
-                    ) : (
-                      <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
-                        {usage.recentRecords.slice(0, 15).map(rec => (
-                          <div
-                            key={rec.id}
-                            className="px-3 py-2 flex items-center justify-between gap-2"
-                          >
-                            <div>
-                              <span className="font-semibold text-primary">{rec.operation}</span>
-                              <span className="text-slate-400 ml-2">{rec.model}</span>
+                    {liveStats.thresholds.alerts.map((alertMsg, idx) => (
+                      <div
+                        key={idx}
+                        className={`p-2.5 rounded-lg border text-xs flex items-start gap-2 ${
+                          liveStats.thresholds.currentLevel === 'critical_95'
+                            ? 'bg-red-50 border-red-300 text-red-900'
+                            : liveStats.thresholds.currentLevel === 'elevated_85'
+                            ? 'bg-orange-50 border-orange-300 text-orange-900'
+                            : 'bg-amber-50 border-amber-300 text-amber-900'
+                        }`}
+                      >
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <div>
+                          <span className="font-bold uppercase text-[10px] mr-1.5">
+                            [{liveStats.thresholds.currentLevel}
+                            {liveStats.thresholds.utilizationPercent !== null
+                              ? ` · ${liveStats.thresholds.utilizationPercent}% (${
+                                  liveStats.thresholds.utilizationBasis === 'header_reported'
+                                    ? 'Groq Header-Reported'
+                                    : 'Estimated'
+                                })`
+                              : ''}
+                            ]
+                          </span>
+                          <span>{alertMsg}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {liveStats && (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                          <span>Daily Tokens</span>
+                          <span className="font-semibold text-emerald-700">Measured</span>
+                        </div>
+                        <div className="text-base font-bold text-primary tabular-nums mt-0.5">
+                          {liveStats.totalTokensToday.toLocaleString()}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {liveStats.requestsToday} req · {liveStats.rateLimits429Today} 429s
+                        </div>
+                      </div>
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                          <span>Input / Output</span>
+                          <span className="font-semibold text-emerald-700">Measured</span>
+                        </div>
+                        <div className="text-base font-bold text-primary tabular-nums mt-0.5">
+                          {liveStats.inputTokensToday.toLocaleString()} /{' '}
+                          {liveStats.outputTokensToday.toLocaleString()}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {liveStats.retriesToday} retries · {liveStats.dateKey}
+                        </div>
+                      </div>
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                          <span>499 / Cache Saved</span>
+                          <span className="font-semibold text-emerald-700">Measured</span>
+                        </div>
+                        <div className="text-base font-bold text-primary tabular-nums mt-0.5">
+                          {liveStats.idempotencyCacheHitsToday} hits
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {liveStats.disconnectRecoveries499Today} 499 recoveries saved
+                        </div>
+                      </div>
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                          <span>Quota Utilization</span>
+                          <span className="font-semibold text-primary">
+                            {liveStats.dataProvenance.tpdPercent === 'header_reported'
+                              ? 'Header-Reported'
+                              : liveStats.dataProvenance.tpdPercent === 'estimated'
+                              ? 'Estimated'
+                              : 'Pending'}
+                          </span>
+                        </div>
+                        <div className="text-base font-bold text-primary tabular-nums mt-0.5">
+                          {liveStats.thresholds.utilizationPercent !== null
+                            ? `${liveStats.thresholds.utilizationPercent}%`
+                            : 'N/A'}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          Alerts: {liveStats.thresholds.warningPercent}% /{' '}
+                          {liveStats.thresholds.elevatedPercent}% /{' '}
+                          {liveStats.thresholds.criticalPercent}%
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Per-Model Smart Routing Breakdown */}
+                    {Object.keys(liveStats.byModel).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-bold text-primary">
+                            Daily Usage by Model (Smart Routing Split)
+                          </h4>
+                          <span className="text-[10px] font-semibold text-emerald-700">
+                            Measured from API responses
+                          </span>
+                        </div>
+                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
+                          {Object.entries(liveStats.byModel).map(([modelName, bucket]) => (
+                            <div
+                              key={modelName}
+                              className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <div className="font-mono font-semibold text-primary">
+                                {modelName}
+                              </div>
+                              <div className="tabular-nums text-slate-600">
+                                {bucket.requests} req · {bucket.totalTokens.toLocaleString()} tok (
+                                {bucket.inputTokens.toLocaleString()} in /{' '}
+                                {bucket.outputTokens.toLocaleString()} out)
+                              </div>
                             </div>
-                            <div className="tabular-nums text-slate-600">
-                              {rec.inputTokens} in / {rec.outputTokens} out
-                            </div>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
                       </div>
                     )}
-                  </div>
-                </>
-              ) : (
-                <div className="text-xs text-slate-500">Loading AI usage summary...</div>
-              )}
+
+                    {/* Groq Header-Reported Rate Limit Snapshots */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-bold text-primary">
+                          Groq Header-Reported Quota Status
+                        </h4>
+                        <span className="text-[10px] font-semibold text-primary">
+                          {liveStats.dataProvenance.rateLimitRemaining === 'header_reported'
+                            ? 'Groq Header-Reported'
+                            : 'Awaiting first Groq response'}
+                        </span>
+                      </div>
+                      {liveStats.observedHeaders.length === 0 ? (
+                        <p className="text-[11px] text-slate-500">
+                          No Groq response rate-limit headers observed yet in this server session. Headers populate automatically after your next Groq request.
+                        </p>
+                      ) : (
+                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
+                          {liveStats.observedHeaders.map((snap, sIdx) => (
+                            <div
+                              key={`${snap.model}-${snap.keyLabel || sIdx}`}
+                              className="px-3 py-2 space-y-1"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono font-semibold text-primary">
+                                  {snap.model}{' '}
+                                  {snap.keyLabel && (
+                                    <span className="font-sans text-[10px] text-slate-500">
+                                      ({snap.keyLabel} · Groq Header-Reported)
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="text-[11px] text-slate-600 tabular-nums">
+                                  {snap.remainingTokensPerDay != null && snap.limitTokensPerDay != null
+                                    ? `TPD Remaining: ${snap.remainingTokensPerDay.toLocaleString()} / ${snap.limitTokensPerDay.toLocaleString()}`
+                                    : snap.remainingTokensPerMinute != null && snap.limitTokensPerMinute != null
+                                    ? `TPM Remaining: ${snap.remainingTokensPerMinute.toLocaleString()} / ${snap.limitTokensPerMinute.toLocaleString()}`
+                                    : 'Quota active'}
+                                </span>
+                              </div>
+                              {(snap.remainingRequestsPerDay != null || snap.resetTokens) && (
+                                <div className="text-[10px] text-slate-500 flex flex-wrap gap-3">
+                                  {snap.remainingRequestsPerDay != null && snap.limitRequestsPerDay != null && (
+                                    <span>
+                                      RPD Remaining: {snap.remainingRequestsPerDay.toLocaleString()} /{' '}
+                                      {snap.limitRequestsPerDay.toLocaleString()}
+                                    </span>
+                                  )}
+                                  {snap.resetTokens && (
+                                    <span>Token Reset: {snap.resetTokens}</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Persistent Workspace Billing & Historical Usage */}
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold text-primary">
+                    Workspace Historical AI Usage (Saved Records)
+                  </h3>
+                  <span className="text-[10px] text-slate-500">
+                    Measured tokens · Estimated USD cost
+                  </span>
+                </div>
+                {usage ? (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[11px] text-slate-500">AI Requests</div>
+                        <div className="text-lg font-bold text-primary tabular-nums">
+                          {usage.totalCalls}
+                        </div>
+                      </div>
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[11px] text-slate-500">Input Tokens</div>
+                        <div className="text-lg font-bold text-primary tabular-nums">
+                          {usage.totalInputTokens.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[11px] text-slate-500">Output Tokens</div>
+                        <div className="text-lg font-bold text-primary tabular-nums">
+                          {usage.totalOutputTokens.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
+                        <div className="text-[11px] text-slate-500">Est. Cost (USD)</div>
+                        <div className="text-lg font-bold text-primary tabular-nums">
+                          ${usage.totalEstimatedCost.toFixed(4)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <h4 className="text-xs font-bold text-primary">Recent AI Operations</h4>
+                      {usage.recentRecords.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No recorded Groq AI calls for this workspace yet.
+                        </p>
+                      ) : (
+                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
+                          {usage.recentRecords.slice(0, 15).map(rec => (
+                            <div
+                              key={rec.id}
+                              className="px-3 py-2 flex items-center justify-between gap-2"
+                            >
+                              <div>
+                                <span className="font-semibold text-primary">{rec.operation}</span>
+                                <span className="text-slate-400 ml-2">{rec.model}</span>
+                              </div>
+                              <div className="tabular-nums text-slate-600">
+                                {rec.inputTokens} in / {rec.outputTokens} out
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-xs text-slate-500">Loading AI usage summary...</div>
+                )}
+              </div>
             </div>
           )}
         </div>

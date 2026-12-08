@@ -532,6 +532,7 @@ Keep per-dimension arrays concise (1-2 specific, actionable items per array) and
 
   if (!isLargeCourse || params.weights.length < 4) {
     const res = await aiRouter.execute({
+      operation: 'qa.evaluate',
       provider: params.provider,
       model: params.model,
       taskCategory: 'qa',
@@ -623,6 +624,7 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
 
     const qaStartTime = Date.now();
     const res1 = await aiRouter.execute({
+      operation: 'qa.evaluate',
       provider: params.provider,
       model: params.model,
       taskCategory: 'qa',
@@ -662,8 +664,10 @@ Return JSON containing ALL ${batch1Weights.length} dimension IDs from WEIGHTS:
     const remainingQaBudgetMs = Math.max(12000, 49000 - (Date.now() - qaStartTime));
 
     const res2 = await aiRouter.execute({
+      operation: 'qa.evaluate',
       provider: res1.failoverUsed ? res1.provider : params.provider,
       model: res1.failoverUsed ? res1.model : params.model,
+      routingMode: res1.failoverUsed ? 'manual' : undefined,
       taskCategory: 'qa',
       preferBackupModel: false,
       responseFormat: 'json',
@@ -1183,23 +1187,32 @@ export async function remediateCourseQualityWithAI(params: {
     `${nextProject.brief?.title || ''} ${nextProject.brief?.targetAudience || ''} ${nextProject.brief?.targetJobRoles || ''}`
   );
 
-  const modulesNeedingPolish = modList.filter(cm =>
-    allFindings.some(f => f.moduleNumber === cm.moduleNumber || f.stage === 5)
+  const modulesNeedingPolish = modList.filter((cm, idx) =>
+    allFindings.some(
+      f =>
+        f.moduleNumber === cm.moduleNumber ||
+        (new RegExp(`\\bmodule\\s*${cm.moduleNumber}\\b`, 'i').test(String(f.affectedSection || ''))) ||
+        (!f.moduleNumber && !/module\s*\d+/i.test(String(f.affectedSection || '')) && f.stage === 5 && idx === 0)
+    )
   );
 
   for (const mod of modulesNeedingPolish) {
     const modFindings = allFindings.filter(
-      f => f.moduleNumber === mod.moduleNumber || (!f.moduleNumber && f.stage === 5)
+      f =>
+        f.moduleNumber === mod.moduleNumber ||
+        new RegExp(`\\bmodule\\s*${mod.moduleNumber}\\b`, 'i').test(String(f.affectedSection || '')) ||
+        (!f.moduleNumber && !/module\s*\d+/i.test(String(f.affectedSection || '')) && f.stage === 5 && mod.moduleNumber === (modList[0]?.moduleNumber ?? 1))
     );
     if (modFindings.length === 0) continue;
 
     const res = await aiRouter.execute({
+      operation: 'qa.remediate',
       provider: params.provider,
       model: params.model,
       responseFormat: 'json',
       temperature: 0.15,
-      maxTokens: 3400,
-      timeoutMs: 40000,
+      maxTokens: 2000,
+      timeoutMs: 32000,
       systemInstruction: `You are performing a surgical Quality & Compliance Remediation on Module ${mod.moduleNumber} of "${nextProject.brief.title}".
 PRESERVATION RULES:
 - DO NOT remove, rename, or replace lessons, case studies, or scenarios. Retain all valid content.

@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   Building2,
   ChevronDown,
   CloudUpload,
@@ -9,6 +10,7 @@ import {
   User,
 } from 'lucide-react';
 import type {
+  AiUsageStatsReport,
   CompanyMembership,
   CompanyRole,
   CompanyWorkspace,
@@ -18,6 +20,7 @@ import type {
 import type { AppRoute } from '../hooks/useV2Store';
 import { BrandLogo } from './BrandLogo';
 import { getRolePermissions } from '../utils/rbac';
+import { fetchAiUsageStats } from '../utils/apiClient';
 
 interface TopBarProps {
   route: AppRoute;
@@ -31,6 +34,7 @@ interface TopBarProps {
   onOpenNewCourse: () => void;
   onSwitchCompany?: (companyId: string) => void;
   onOpenCompanySettings?: () => void;
+  onOpenUsageMonitor?: () => void;
   onOpenLocalMigration?: () => void;
   onSignOut?: () => void;
 }
@@ -47,11 +51,34 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenNewCourse,
   onSwitchCompany,
   onOpenCompanySettings,
+  onOpenUsageMonitor,
   onOpenLocalMigration,
   onSignOut,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [usageStats, setUsageStats] = useState<AiUsageStatsReport | null>(null);
   const perms = getRolePermissions(activeRole);
+
+  useEffect(() => {
+    if (!profile || !onOpenUsageMonitor) return;
+    let cancelled = false;
+    const loadStats = () => {
+      void fetchAiUsageStats()
+        .then(stats => {
+          if (!cancelled && stats) setUsageStats(stats);
+        })
+        .catch(() => {});
+    };
+    loadStats();
+    const onFocus = () => loadStats();
+    window.addEventListener('focus', onFocus);
+    const interval = window.setInterval(loadStats, 60000);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(interval);
+    };
+  }, [profile, onOpenUsageMonitor, activeCompany?.id]);
 
   const primaryColour = activeCompany?.primaryColour || '#052B66';
   const secondaryColour = activeCompany?.secondaryColour || '#45CC42';
@@ -135,6 +162,30 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         )}
 
+        {profile && onOpenUsageMonitor && (
+          <button
+            type="button"
+            onClick={onOpenUsageMonitor}
+            title="AI Usage, Smart Routing (20B/120B) & Groq Rate-Limit Monitor"
+            className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+              usageStats?.thresholds.currentLevel === 'critical_95'
+                ? 'bg-red-50 border-red-300 text-red-800 hover:bg-red-100'
+                : usageStats?.thresholds.currentLevel === 'elevated_85'
+                ? 'bg-orange-50 border-orange-300 text-orange-800 hover:bg-orange-100'
+                : usageStats?.thresholds.currentLevel === 'warning_70'
+                ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                : 'bg-surface border-slate-200 hover:border-accent-border text-primary'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5 text-accent-ink shrink-0" />
+            <span className="tabular-nums">
+              {usageStats
+                ? `${usageStats.totalTokensToday.toLocaleString()} tok`
+                : 'AI Usage'}
+            </span>
+          </button>
+        )}
+
         {perms.canCreateOrDeleteCourse && (
           <button
             type="button"
@@ -212,6 +263,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                     >
                       <Settings className="w-3.5 h-3.5 text-accent-ink" />
                       <span>Organisation Branding & Team</span>
+                    </button>
+                  )}
+
+                  {onOpenUsageMonitor && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenUsageMonitor();
+                      }}
+                      className="w-full px-3.5 py-2 text-left hover:bg-accent-tint/50 flex items-center gap-2 text-slate-700 font-medium cursor-pointer"
+                    >
+                      <Activity className="w-3.5 h-3.5 text-accent-ink" />
+                      <span>AI Usage & Rate-Limit Monitor</span>
                     </button>
                   )}
 

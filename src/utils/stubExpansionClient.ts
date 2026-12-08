@@ -563,10 +563,17 @@ export async function expandStubsInBatches(params: {
       let { res, data, usedBackupModel: batchUsedBackup, failureCategory } =
         await runBatchAttempt();
 
+      const isDailyQuotaErr =
+        res?.status === 429 &&
+        (String(data?.code || data?.errorCode || '').toUpperCase() === 'AI_DAILY_QUOTA_EXHAUSTED' ||
+          /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota)\b/i.test(
+            String(data?.error || '')
+          ));
       if (
         (!res.ok || !data?.success) &&
         res?.status === 429 &&
-        failureCategory === 'provider_capacity'
+        failureCategory === 'provider_capacity' &&
+        !isDailyQuotaErr
       ) {
         const retrySec = Number(data?.providerRetryAfterSeconds || 4);
         if (Number.isFinite(retrySec) && retrySec > 0 && retrySec <= 15) {

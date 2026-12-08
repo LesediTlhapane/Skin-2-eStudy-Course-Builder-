@@ -366,6 +366,7 @@ function normalizeOptionListAndKey(
   (Array.isArray(rawOptions) ? rawOptions : []).forEach((opt, origIdx) => {
     const text = cleanStr(opt);
     if (!text) return;
+    if (/^(?:option\s+[a-d]|all of the above|none of the above)$/i.test(text)) return;
     const key = text.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -373,24 +374,12 @@ function normalizeOptionListAndKey(
     options.push(text);
   });
 
-  const fallbackLabels = ['Option A', 'Option B', 'Option C', 'Option D'];
-  let fallbackIdx = 0;
-  while (options.length < 2 && fallbackIdx < fallbackLabels.length) {
-    const candidate = fallbackLabels[fallbackIdx++];
-    if (!seen.has(candidate.toLowerCase())) {
-      seen.add(candidate.toLowerCase());
-      options.push(candidate);
-    }
-  }
-
   const mappedKeys = (Array.isArray(rawIndices) ? rawIndices : [])
     .map(i => origToNextIdx.get(Number(i)))
     .filter((i): i is number => typeof i === 'number' && i >= 0 && i < options.length);
 
   let correctIndices = Array.from(new Set(mappedKeys)).sort((a, b) => a - b);
-  if (options.length > 0 && correctIndices.length === 0) {
-    correctIndices = [0];
-  } else if (!isMulti && correctIndices.length > 1) {
+  if (!isMulti && correctIndices.length > 1) {
     correctIndices = [correctIndices[0]];
   }
 
@@ -439,7 +428,7 @@ export function normalizeAssessmentPlanOutput(
   }
 
   const rawItems = Array.isArray(raw?.items) ? raw.items : [];
-  let items: AssessmentItem[] = rawItems
+  const items: AssessmentItem[] = rawItems
     .filter((it: any) => it && typeof it === 'object' && (cleanStr(it.title) || cleanStr(it.promptOrQuestion)))
     .map((it: any, idx: number) => {
       const rawType = cleanStr(it.type, 'practical_task') as AssessmentItemType;
@@ -466,6 +455,14 @@ export function normalizeAssessmentPlanOutput(
       const { options, correctIndices } = isChoiceType
         ? normalizeOptionListAndKey(it.options, it.correctIndices, type === 'multi_response')
         : { options: undefined, correctIndices: undefined };
+
+      const choiceNeedsRepair =
+        isChoiceType && (!options || options.length < 2 || !correctIndices || correctIndices.length === 0);
+      const choiceRepairReason = choiceNeedsRepair
+        ? !options || options.length < 2
+          ? 'Multiple-choice item has fewer than 2 valid non-placeholder options and requires targeted authoring or AI repair.'
+          : 'Multiple-choice item has a missing or out-of-range answer key and requires verification or targeted AI repair.'
+        : undefined;
 
       const durationRaw = Number(it.durationMinutes);
       const durationMinutes =
@@ -521,6 +518,7 @@ export function normalizeAssessmentPlanOutput(
         ),
         markingGuide: safeMarkingGuide,
         rubric,
+        ...(choiceNeedsRepair ? { needsAiRepair: true, repairReason: choiceRepairReason } : {}),
       };
     });
 

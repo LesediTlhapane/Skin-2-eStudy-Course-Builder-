@@ -23,6 +23,45 @@ function normalizeTitleKey(value: string | undefined): string {
 const GIVEAWAY_OPTION_REGEX =
   /\b(all of the above|none of the above|all the above|none the above)\b/i;
 
+const PLACEHOLDER_OPTION_REGEX =
+  /^(?:option\s+[a-d]|apply the verified standard operating procedure|escalate to the designated compliance supervisor|document evidence before taking corrective action|review regulatory requirements and team controls)$/i;
+
+export function inferChoiceIndicesFromModelAnswer(
+  options: string[],
+  modelAnswer?: string,
+  explanation?: string
+): number[] {
+  if (!Array.isArray(options) || options.length === 0) return [];
+  const combined = `${modelAnswer || ''} ${explanation || ''}`.trim();
+  if (!combined) return [];
+
+  // 1. Exact text match of an option inside modelAnswer
+  const normCombined = combined.toLowerCase();
+  const matchedIndices: number[] = [];
+  options.forEach((opt, idx) => {
+    const cleanOpt = String(opt || '').trim().toLowerCase();
+    if (cleanOpt.length >= 6 && normCombined.includes(cleanOpt)) {
+      matchedIndices.push(idx);
+    }
+  });
+  if (matchedIndices.length === 1) {
+    return matchedIndices;
+  }
+
+  // 2. Explicit letter reference ONLY when multiple options match nothing cleanly
+  const letterMatch = combined.match(
+    /\b(?:option|choice|answer)\s*[:#-]?\s*([A-F])\b(?:\s+is\s+(?:the\s+)?correct|\b)/i
+  );
+  if (letterMatch) {
+    const idx = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+    if (idx >= 0 && idx < options.length) {
+      return [idx];
+    }
+  }
+
+  return [];
+}
+
 export function repairChoiceOptionsAndKey(item: AssessmentItem): AssessmentItem {
   if (item.type !== 'mcq' && item.type !== 'multi_response') {
     return item;
@@ -38,6 +77,7 @@ export function repairChoiceOptionsAndKey(item: AssessmentItem): AssessmentItem 
     const text = String(rawOpt ?? '').trim();
     if (!text) return;
     if (GIVEAWAY_OPTION_REGEX.test(text)) return;
+    if (PLACEHOLDER_OPTION_REGEX.test(text)) return;
     const lower = text.toLowerCase();
     if (seen.has(lower)) return;
     seen.add(lower);
@@ -45,40 +85,37 @@ export function repairChoiceOptionsAndKey(item: AssessmentItem): AssessmentItem 
     options.push(text);
   });
 
-  const fallbackOptions = [
-    'Apply the verified standard operating procedure',
-    'Escalate to the designated compliance supervisor',
-    'Document evidence before taking corrective action',
-    'Review regulatory requirements and team controls',
-  ];
-  const genericPlaceholders = ['Option A', 'Option B', 'Option C', 'Option D'];
-  const candidates =
-    options.length === 0 ? genericPlaceholders : [...fallbackOptions, ...genericPlaceholders];
-  let cursor = 0;
-  while (options.length < 4 && cursor < candidates.length) {
-    const candidate = candidates[cursor++];
-    const lower = candidate.toLowerCase();
-    if (!seen.has(lower)) {
-      seen.add(lower);
-      options.push(candidate);
-    }
-  }
-
   const mappedKeys = rawKeys
     .map(k => (Number.isInteger(k) ? origToNew.get(k) : undefined))
     .filter((k): k is number => typeof k === 'number' && k >= 0 && k < options.length);
 
   let correctIndices = Array.from(new Set(mappedKeys)).sort((a, b) => a - b);
-  if (correctIndices.length === 0) {
-    correctIndices = [0];
-  } else if (item.type === 'mcq' && correctIndices.length > 1) {
+  if (correctIndices.length === 0 && options.length >= 2) {
+    correctIndices = inferChoiceIndicesFromModelAnswer(
+      options,
+      item.modelAnswer,
+      item.explanation
+    );
+  }
+  if (item.type === 'mcq' && correctIndices.length > 1) {
     correctIndices = [correctIndices[0]];
   }
+
+  const missingRealDistractors = options.length < 2 || options.length < 4;
+  const missingValidKey = correctIndices.length === 0;
+  const needsAiRepair = options.length < 2 || missingValidKey || missingRealDistractors;
+
+  const reasons: string[] = [];
+  if (options.length < 2) reasons.push('fewer than 2 valid options');
+  else if (options.length < 4) reasons.push(`only ${options.length}/4 authentic distractors`);
+  if (missingValidKey) reasons.push('no verifiable answer key');
 
   return {
     ...item,
     options,
     correctIndices,
+    needsAiRepair,
+    repairReason: needsAiRepair ? reasons.join('; ') : undefined,
   };
 }
 
@@ -364,24 +401,36 @@ function ensureItemEvidenceAndRubric(item: AssessmentItem): AssessmentItem {
   const isChoice = next.type === 'mcq' || next.type === 'multi_response';
 
   if (!next.modelAnswer || !next.modelAnswer.trim()) {
-    if (isChoice && Array.isArray(next.options) && next.options.length > 0) {
-      const selected = (Array.isArray(next.correctIndices) ? next.correctIndices : [0])
+    if (
+      isChoice &&
+      Array.isArray(next.options) &&
+      next.options.length >= 2 &&
+      Array.isArray(next.correctIndices) &&
+      next.correctIndices.length > 0
+    ) {
+      const selected = next.correctIndices
         .map(idx => next.options?.[idx])
-        .filter(Boolean);
-      next.modelAnswer =
-        selected.length > 0
-          ? `Verified response: ${selected.join('; ')}. ${next.explanation?.trim() || 'Grounded in documented workplace standards and governance checks.'}`
-          : 'Verified workplace response grounded in documented module standards and compliance checks.';
-    } else {
-      next.modelAnswer =
-        'A complete submission diagnoses the workplace scenario accurately, executes the verified methodology step by step, and documents human oversight and compliance checks.';
+        .filter((val): val is string => Boolean(val));
+      if (selected.length > 0) {
+        next.modelAnswer = `Correct response: ${selected.join('; ')}.${
+          next.explanation?.trim() ? ` ${next.explanation.trim()}` : ''
+        }`;
+      }
+    } else if (!isChoice && next.markingGuide?.trim()) {
+      next.modelAnswer = next.markingGuide.trim();
     }
   }
 
   if (!next.markingGuide || !next.markingGuide.trim()) {
-    next.markingGuide = isChoice
-      ? 'Award full marks when the learner selects the verified option(s) matching documented module standards.'
-      : 'Evaluate candidate submission against the 100%-weighted rubric criteria, verifying accuracy, workplace execution, and compliance safeguards.';
+    if (isChoice && Array.isArray(next.correctIndices) && next.correctIndices.length > 0) {
+      const letters = next.correctIndices
+        .map(idx => String.fromCharCode(65 + idx))
+        .join(', ');
+      next.markingGuide = `Award full marks when Option ${letters} is selected.`;
+    } else if (!isChoice && Array.isArray(next.rubric) && next.rubric.length > 0) {
+      next.markingGuide =
+        'Evaluate candidate submission against the 100%-weighted rubric criteria below.';
+    }
   }
 
   if (isPracticalItem(next)) {
@@ -880,8 +929,9 @@ export function autoFixStage4Assessments(
       };
     });
 
-  // 3. Repair assessment items: strip stale outcome IDs, fix broken MCQ/multi_response keys,
-  // fill evidence/rubrics, and resolve recall_when_practical_expected.
+  // 3. Repair assessment items deterministically without regenerating or discarding approved items:
+  // strip stale outcome IDs, deduplicate/clean MCQ options & keys (without synthetic padding),
+  // rebalance rubrics, and map outcomes.
   let nextItems: AssessmentItem[] = (project.assessments?.items || []).map(item => {
     const cleanedOutcomeIds = Array.isArray(item.outcomeIds)
       ? Array.from(new Set(item.outcomeIds.filter(id => validOutcomeIds.has(id))))
@@ -981,7 +1031,7 @@ export function autoFixStage4Assessments(
   let nextAssessments: AssessmentPlan = {
     ...project.assessments,
     items: nextItems,
-    approval: { approved: false },
+    approval: project.assessments?.approval || { approved: false },
   };
 
   if ((options?.rebalanceWeights ?? true) && hasStage4WeightMismatch(nextAssessments)) {
@@ -1013,51 +1063,54 @@ export function autoFixStage4Assessments(
   return updatedProject;
 }
 
+export function repairSingleAssessmentItemDeterministic(
+  item: AssessmentItem,
+  allOutcomes: LearningOutcome[]
+): AssessmentItem {
+  const validOutcomeIds = new Set(allOutcomes.map(o => o.id));
+  const cleanedIds = (Array.isArray(item.outcomeIds) ? item.outcomeIds : []).filter(id =>
+    validOutcomeIds.has(id)
+  );
+  const fallbackId =
+    (item.moduleId && allOutcomes.find(o => o.moduleId === item.moduleId)?.id) ||
+    allOutcomes[0]?.id;
+
+  const repairedChoice = repairChoiceOptionsAndKey(item);
+  const repairedEvidence = ensureItemEvidenceAndRubric({
+    ...repairedChoice,
+    outcomeIds: cleanedIds.length > 0 ? cleanedIds : fallbackId ? [fallbackId] : [],
+  });
+  return {
+    ...repairedEvidence,
+    durationMinutes:
+      Number.isFinite(Number(repairedEvidence.durationMinutes)) &&
+      Number(repairedEvidence.durationMinutes) > 0
+        ? Math.round(Number(repairedEvidence.durationMinutes))
+        : 15,
+  };
+}
+
 export function fixSingleAlignmentFlag(
   project: CourseProject,
   flag: AlignmentFlag
 ): CourseProject {
-  if (
-    flag.category === 'unverified_import_mapping' ||
-    flag.category === 'boilerplate_mapping' ||
-    flag.category === 'untaught_outcome' ||
-    flag.category === 'unassessed_outcome' ||
-    flag.category === 'recall_when_practical_expected' ||
-    flag.category === 'insufficient_competence_evidence'
-  ) {
-    return autoFixStage4Assessments(project, {
-      createStarterIfEmpty: true,
-      rebalanceWeights: true,
-      alignTo100: true,
-    });
-  }
-
   const allOutcomes = [
     ...(project.outcomes?.courseOutcomes || []),
     ...(project.outcomes?.moduleOutcomes || []),
   ];
-  const validOutcomeIds = new Set(allOutcomes.map(o => o.id));
 
+  // 1. Surgical item-level fixes: touch ONLY the single targeted item (never sibling/approved items)
   if (
     flag.category === 'ambiguous_item' ||
     flag.category === 'weak_distractors' ||
     flag.category === 'missing_evidence' ||
-    flag.category === 'uncovered_assessment'
+    flag.category === 'uncovered_assessment' ||
+    flag.category === 'answer_key_mismatch' ||
+    flag.category === 'duplicate_question'
   ) {
     const nextItems = (project.assessments?.items || []).map(it => {
       if (flag.targetId && it.id !== flag.targetId) return it;
-      const cleanedIds = (Array.isArray(it.outcomeIds) ? it.outcomeIds : []).filter(id =>
-        validOutcomeIds.has(id)
-      );
-      const fallbackId =
-        (it.moduleId && allOutcomes.find(o => o.moduleId === it.moduleId)?.id) ||
-        allOutcomes[0]?.id;
-      const repaired = ensureItemEvidenceAndRubric(repairChoiceOptionsAndKey(it));
-      return {
-        ...repaired,
-        outcomeIds:
-          cleanedIds.length > 0 ? cleanedIds : fallbackId ? [fallbackId] : [],
-      };
+      return repairSingleAssessmentItemDeterministic(it, allOutcomes);
     });
 
     const nextProj: CourseProject = {
@@ -1065,12 +1118,76 @@ export function fixSingleAlignmentFlag(
       assessments: {
         ...project.assessments,
         items: nextItems,
-        approval: { approved: false },
       },
     };
     const report = computeFullAlignmentReport(nextProj);
     nextProj.assessments.alignmentFlags = report.flags;
     nextProj.assessments.alignmentScorePercent = report.scorePercent;
+    return nextProj;
+  }
+
+  // 2. Surgical outcome-level fixes: attach ONLY the single unassessed/recall outcome cleanly
+  if (
+    flag.category === 'unassessed_outcome' ||
+    flag.category === 'recall_when_practical_expected' ||
+    flag.category === 'insufficient_competence_evidence'
+  ) {
+    const targetOutcome = allOutcomes.find(o => o.id === flag.targetId);
+    if (targetOutcome && (project.assessments?.items?.length || 0) > 0) {
+      const nextItems = project.assessments.items.map(it => ({ ...it }));
+      if (flag.category === 'insufficient_competence_evidence') {
+        for (let i = 0; i < nextItems.length; i++) {
+          if (
+            nextItems[i].outcomeIds.includes(targetOutcome.id) &&
+            isPracticalItem(nextItems[i])
+          ) {
+            nextItems[i] = ensureItemEvidenceAndRubric(nextItems[i]);
+          }
+        }
+      } else {
+        const idx = pickBestItemIndexForOutcome(targetOutcome, nextItems, 0);
+        if (idx >= 0) {
+          nextItems[idx] = {
+            ...nextItems[idx],
+            outcomeIds: Array.from(
+              new Set([...(nextItems[idx].outcomeIds || []), targetOutcome.id])
+            ),
+          };
+        }
+      }
+      const nextProj: CourseProject = {
+        ...project,
+        assessments: {
+          ...project.assessments,
+          items: nextItems,
+        },
+      };
+      const report = computeFullAlignmentReport(nextProj);
+      nextProj.assessments.alignmentFlags = report.flags;
+      nextProj.assessments.alignmentScorePercent = report.scorePercent;
+      return nextProj;
+    }
+  }
+
+  // 3. Surgical coverage-check cleanup without touching assessments
+  if (flag.category === 'unverified_import_mapping') {
+    const nextCoverage = cleanSyntheticCoverageChecks(
+      project.curriculum?.coverageChecks || [],
+      project.curriculum?.modules || []
+    );
+    const nextProj: CourseProject = {
+      ...project,
+      curriculum: {
+        ...project.curriculum,
+        coverageChecks: nextCoverage,
+      },
+    };
+    const report = computeFullAlignmentReport(nextProj);
+    nextProj.assessments = {
+      ...nextProj.assessments,
+      alignmentFlags: report.flags,
+      alignmentScorePercent: report.scorePercent,
+    };
     return nextProj;
   }
 
@@ -1080,4 +1197,5 @@ export function fixSingleAlignmentFlag(
     alignTo100: true,
   });
 }
+
 

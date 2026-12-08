@@ -3,9 +3,16 @@ import type {
   CurriculumModulePlan,
   GeneratedLessonContent,
   GeneratedModuleContent,
-} from '../types';
-import { computeUpstreamStageSignatures } from './courseValidation';
-import { generateUniqueId } from './id';
+  ModuleValidationReport,
+  QAIssueItem,
+} from '../types.js';
+import { computeUpstreamStageSignatures } from './courseValidation.js';
+import { generateUniqueId } from './id.js';
+import {
+  computeModuleValidationSignature,
+  getCachedModuleValidation,
+} from './validationCache.js';
+import { detectPlaceholderOrDuplicateContent } from './validationChecks.js';
 
 export interface Stage5ModuleStatus {
   moduleId: string;
@@ -148,7 +155,7 @@ export function alignModuleLessonsToPlan(
   const usedPlanIds = new Set<string>();
 
   const remappedLessons = rawLessons.map((lesson, idx) => {
-    let matchedPlan =
+    const matchedPlan =
       planLessons.find(pl => pl.id === lesson.lessonPlanId && !usedPlanIds.has(pl.id)) ||
       planLessons.find(
         pl =>
@@ -283,3 +290,197 @@ export function createManualLessonDraft(
     editStatus: 'human_edited',
   };
 }
+
+export function validateStage5Module(
+  project: CourseProject,
+  moduleId: string
+): ModuleValidationReport {
+  const modPlan = (project.curriculum?.modules || []).find(m => m.id === moduleId);
+  const modContent = (project.content?.modules || []).find(m => m.moduleId === moduleId);
+  const moduleNumber = modContent?.moduleNumber ?? modPlan?.order ?? 1;
+  const signature = computeModuleValidationSignature(project, modPlan, modContent);
+
+  const { result, fromCache } = getCachedModuleValidation<Omit<ModuleValidationReport, 'fromCache'>>(
+    signature,
+    () => {
+      const blockers: QAIssueItem[] = [];
+      const warnings: QAIssueItem[] = [];
+      const advisories: QAIssueItem[] = [];
+
+      if (!modContent) {
+        blockers.push({
+          id: `blk-missing-mod-${moduleId}`,
+          severity: 'blocking',
+          tier: 'critical',
+          repairStrategy: 'ai_item_repair',
+          rule: 'Module Content Required',
+          description: `Module ${moduleNumber} has no generated Stage 5 learning content yet.`,
+          stage: 5,
+          moduleNumber,
+          affectedSection: `Stage 5 · Module ${moduleNumber}`,
+          recommendedFix: `Generate Module ${moduleNumber} in Stage 5.`,
+        });
+      } else {
+        const expectedLessons = modPlan?.lessons?.length || 0;
+        const actualLessons = modContent.lessons?.length || 0;
+        if (expectedLessons > 0 && actualLessons === 0) {
+          blockers.push({
+            id: `blk-empty-mod-lessons-${moduleNumber}`,
+            severity: 'blocking',
+            tier: 'critical',
+            repairStrategy: 'ai_item_repair',
+            rule: 'Module Lessons Missing',
+            description: `Module ${moduleNumber} ("${modContent.title}") has 0 generated lessons (${expectedLessons} planned).`,
+            stage: 5,
+            moduleNumber,
+            affectedSection: `Stage 5 · Module ${moduleNumber}`,
+            recommendedFix: 'Generate missing planned lessons for this module.',
+          });
+        } else if (expectedLessons > actualLessons) {
+          warnings.push({
+            id: `warn-partial-lessons-mod-${moduleNumber}`,
+            severity: 'warning',
+            tier: 'warning',
+            repairStrategy: 'ai_item_repair',
+            rule: 'Module Lesson Count Divergence',
+            description: `Module ${moduleNumber} has ${actualLessons}/${expectedLessons} planned lessons.`,
+            stage: 5,
+            moduleNumber,
+            affectedSection: `Stage 5 · Module ${moduleNumber}`,
+            recommendedFix: 'Generate remaining planned lessons or update Stage 2.',
+          });
+        }
+
+        // Run targeted placeholder/duplicate/short-lesson checks scoped ONLY to this module
+        const scopedProject: CourseProject = {
+          ...project,
+          curriculum: {
+            ...project.curriculum,
+            coverageChecks: [],
+            modules: modPlan ? [modPlan] : [],
+          },
+          content: {
+            ...project.content,
+            modules: [modContent],
+          },
+          assessments: {
+            ...project.assessments,
+            items: [],
+          },
+        };
+        const contentBlockers = detectPlaceholderOrDuplicateContent(scopedProject).map(b => ({
+          ...b,
+          tier: 'critical' as const,
+          repairStrategy: 'ai_item_repair' as const,
+        }));
+        blockers.push(...contentBlockers);
+
+        // Orientation, objectives, KCs, scenarios, and duration checks scoped to this module
+        if (!modContent.introduction?.trim() || !modContent.summary?.trim()) {
+          warnings.push({
+            id: `warn-mod-orientation-${moduleNumber}`,
+            severity: 'warning',
+            tier: 'warning',
+            repairStrategy: 'deterministic',
+            rule: 'Module Orientation & Summaries',
+            description: `Module ${moduleNumber} lacks an introduction or synthesis summary.`,
+            stage: 5,
+            moduleNumber,
+            affectedSection: `Stage 5 · Module ${moduleNumber}`,
+            recommendedFix: 'Run deterministic orientation Quick Fix in Stage 5.',
+          });
+        }
+
+        if (!Array.isArray(modContent.learningObjectives) || modContent.learningObjectives.length === 0) {
+          warnings.push({
+            id: `warn-mod-objectives-${moduleNumber}`,
+            severity: 'warning',
+            tier: 'warning',
+            repairStrategy: 'deterministic',
+            rule: 'Module Learning Objectives',
+            description: `Module ${moduleNumber} is missing learningObjectives metadata.`,
+            stage: 5,
+            moduleNumber,
+            affectedSection: `Stage 5 · Module ${moduleNumber}`,
+            recommendedFix: 'Populate learningObjectives from Stage 2/3 outcomes.',
+          });
+        }
+
+        for (const kc of modContent.knowledgeChecks || []) {
+          const opts = Array.isArray(kc.options) ? kc.options : [];
+          const badKey =
+            opts.length < 2 ||
+            !Number.isInteger(kc.correctIndex) ||
+            kc.correctIndex < 0 ||
+            kc.correctIndex >= opts.length;
+          if (badKey) {
+            blockers.push({
+              id: `blk-mcq-key-kc-${moduleNumber}-${kc.id}`,
+              severity: 'blocking',
+              tier: 'critical',
+              repairStrategy: 'ai_item_repair',
+              rule: 'Valid Knowledge Check Answer Key',
+              description: `Module ${moduleNumber} knowledge check "${kc.question.slice(0, 60)}" has invalid options or correctIndex.`,
+              stage: 5,
+              moduleNumber,
+              affectedSection: `Stage 5 · Module ${moduleNumber} Knowledge Check`,
+              recommendedFix: 'Provide valid authentic options and answer key.',
+            });
+          } else if (opts.length < 4 || !kc.explanation?.trim()) {
+            warnings.push({
+              id: `warn-mcq-quality-kc-${moduleNumber}-${kc.id}`,
+              severity: 'warning',
+              tier: 'warning',
+              repairStrategy: 'ai_item_repair',
+              rule: 'Knowledge Check Distractor & Rationale Quality',
+              description: `Module ${moduleNumber} knowledge check "${kc.question.slice(0, 55)}" needs 4 plausible distractors and rationale.`,
+              stage: 5,
+              moduleNumber,
+              affectedSection: `Stage 5 · Module ${moduleNumber} Knowledge Check`,
+              recommendedFix: 'Regenerate or expand Knowledge Check distractors cleanly.',
+            });
+          }
+        }
+
+        for (const les of modContent.lessons || []) {
+          if (!les.durationMinutes || les.durationMinutes <= 0) {
+            advisories.push({
+              id: `adv-lesson-duration-${moduleNumber}-${les.id}`,
+              severity: 'info',
+              tier: 'advisory',
+              repairStrategy: 'deterministic',
+              rule: 'Lesson Duration Metadata',
+              description: `Lesson "${les.title}" has missing durationMinutes.`,
+              stage: 5,
+              moduleNumber,
+              lessonId: les.id,
+              affectedSection: `Stage 5 · M${moduleNumber}: ${les.title}`,
+              recommendedFix: 'Set a positive durationMinutes value.',
+            });
+          }
+        }
+      }
+
+      const structuralComplete = blockers.length === 0;
+      const qualityPass = blockers.length === 0 && warnings.length === 0;
+      return {
+        moduleId,
+        moduleNumber,
+        signature,
+        cachedAt: new Date().toISOString(),
+        structuralComplete,
+        qualityPass,
+        blockers,
+        warnings,
+        advisories,
+        issues: [...blockers, ...warnings, ...advisories],
+      };
+    }
+  );
+
+  return {
+    ...result,
+    fromCache,
+  };
+}
+

@@ -1821,8 +1821,51 @@ export function runPedagogicalAndQualityChecks(project: CourseProject): {
     }
   }
 
-  // 3. Stage 4 MCQ Key, Distractor Quality & Marking Separation
-  for (const item of project.assessments?.items || []) {
+  // 3. Stage 4 MCQ Key, Distractor Quality, Duplicates & Marking Separation
+  const assessmentItems = project.assessments?.items || [];
+  for (let i = 0; i < assessmentItems.length; i++) {
+    for (let j = i + 1; j < assessmentItems.length; j++) {
+      const stemA = String(assessmentItems[i].promptOrQuestion || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3);
+      const stemB = String(assessmentItems[j].promptOrQuestion || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3);
+      if (stemA.length >= 4 && stemB.length >= 4) {
+        const setA = new Set(stemA);
+        const setB = new Set(stemB);
+        let shared = 0;
+        for (const w of setA) {
+          if (setB.has(w)) shared++;
+        }
+        const union = new Set([...setA, ...setB]).size;
+        const sim = union > 0 ? shared / union : 0;
+        if (sim >= 0.78) {
+          addIssue({
+            id: `blk-dup-assessment-${assessmentItems[j].id}`,
+            severity: 'blocking',
+            tier: 'critical',
+            repairStrategy: 'ai_item_repair',
+            prioritySeverity: 'critical',
+            verificationOrigin: 'automated',
+            rule: 'Duplicate Assessment Question',
+            description: `Stage 4 item "${assessmentItems[j].title}" substantially duplicates "${assessmentItems[i].title}" (${Math.round(sim * 100)}% similarity).`,
+            stage: 4,
+            affectedSection: `Stage 4 · ${assessmentItems[j].title}`,
+            recommendedFix:
+              'Rewrite this item so it measures a distinct application or scenario without duplicating sibling questions.',
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  for (const item of assessmentItems) {
     if (item.type === 'mcq' || item.type === 'multi_response') {
       const opts = Array.isArray(item.options) ? item.options : [];
       const keys = Array.isArray(item.correctIndices) ? item.correctIndices : [];
@@ -1835,6 +1878,8 @@ export function runPedagogicalAndQualityChecks(project: CourseProject): {
         addIssue({
           id: `blk-mcq-key-ass-${item.id}`,
           severity: 'blocking',
+          tier: 'critical',
+          repairStrategy: 'ai_item_repair',
           prioritySeverity: 'critical',
           verificationOrigin: 'automated',
           rule: 'Valid Assessment Answer Key',
@@ -1845,19 +1890,50 @@ export function runPedagogicalAndQualityChecks(project: CourseProject): {
             'Ensure at least 2 (ideally 4) distinct options and valid 0-based correctIndices.',
         });
       } else {
+        const combinedAns = `${item.modelAnswer || ''}\n${item.explanation || ''}`;
+        const citedLetterMatch = combinedAns.match(
+          /\b(?:option|choice|answer)\s*[:#-]?\s*([A-F])\b(?:\s+is\s+(?:the\s+)?correct|\b)/i
+        );
+        if (citedLetterMatch) {
+          const citedIdx = citedLetterMatch[1].toUpperCase().charCodeAt(0) - 65;
+          if (citedIdx >= 0 && citedIdx < opts.length && !keys.includes(citedIdx)) {
+            addIssue({
+              id: `blk-mcq-key-mismatch-${item.id}`,
+              severity: 'blocking',
+              tier: 'critical',
+              repairStrategy: 'ai_item_repair',
+              prioritySeverity: 'critical',
+              verificationOrigin: 'automated',
+              rule: 'Contradictory Answer Key vs Model Answer',
+              description: `Stage 4 item "${item.title}" model answer/explanation cites Option ${citedLetterMatch[1].toUpperCase()}, contradicting correctIndices [${keys.map(k => String.fromCharCode(65 + k)).join(', ')}].`,
+              stage: 4,
+              affectedSection: `Stage 4 · ${item.title}`,
+              recommendedFix:
+                'Align correctIndices and the written modelAnswer/explanation so learners receive unambiguous grading.',
+            });
+          }
+        }
+
         const normOpts = opts.map(o => String(o || '').trim().toLowerCase()).filter(Boolean);
         const hasDup = normOpts.length !== opts.length || new Set(normOpts).size < normOpts.length;
         const hasGiveaway = opts.some(o =>
           /\b(all of the above|none of the above|all the above|none the above)\b/i.test(String(o || ''))
         );
-        if (opts.length < 4 || hasDup || hasGiveaway) {
+        const hasPlaceholderOpt = opts.some(o =>
+          /^(?:option\s+[a-d]|apply the verified standard operating procedure)$/i.test(
+            String(o || '').trim()
+          )
+        );
+        if (opts.length < 4 || hasDup || hasGiveaway || hasPlaceholderOpt) {
           addIssue({
             id: `warn-mcq-quality-ass-${item.id}`,
             severity: 'warning',
+            tier: 'warning',
+            repairStrategy: 'ai_item_repair',
             prioritySeverity: 'medium',
             verificationOrigin: 'automated',
             rule: 'Assessment MCQ Distractor Strength',
-            description: `Stage 4 item "${item.title}" has weak distractors (<4 options, duplicates, or "all/none of the above" giveaways).`,
+            description: `Stage 4 item "${item.title}" has weak or placeholder distractors (<4 options, duplicates, or "all/none of the above" giveaways).`,
             stage: 4,
             affectedSection: `Stage 4 · ${item.title}`,
             recommendedFix:
@@ -1871,6 +1947,8 @@ export function runPedagogicalAndQualityChecks(project: CourseProject): {
       addIssue({
         id: `warn-missing-facilitator-separation-ass-${item.id}`,
         severity: 'warning',
+        tier: 'warning',
+        repairStrategy: 'ai_item_repair',
         prioritySeverity: 'medium',
         verificationOrigin: 'automated',
         rule: 'Learner Task vs Assessor Marking Guide Separation',

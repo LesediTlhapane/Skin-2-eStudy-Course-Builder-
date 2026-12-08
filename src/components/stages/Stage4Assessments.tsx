@@ -5,9 +5,12 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
+  Lock,
   Plus,
   Sparkles,
   Trash2,
+  Unlock,
+  Wrench,
 } from 'lucide-react';
 import type {
   AIProvider,
@@ -20,9 +23,13 @@ import type {
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
 import {
   apiFetchWithAiBackup,
+  compactAssessmentItemRepairPayload,
   formatAiErrorMessage,
 } from '../../utils/apiClient';
-import { computeUpstreamStageSignatures } from '../../utils/courseValidation';
+import {
+  computeUpstreamStageSignatures,
+  evaluateCourseReadiness,
+} from '../../utils/courseValidation';
 import { generateUniqueId } from '../../utils/id';
 import { validateAssessmentStrategyContract } from '../../utils/aiOutputValidation';
 import {
@@ -36,6 +43,7 @@ import {
   rebalanceRubricWeights,
   rebalanceStage4Weights,
   repairChoiceOptionsAndKey,
+  repairSingleAssessmentItemDeterministic,
 } from '../../utils/stage4Helpers';
 
 interface Stage4AssessmentsProps {
@@ -84,7 +92,9 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({});
   const [showLessonLinker, setShowLessonLinker] = useState(false);
+  const [repairingItemId, setRepairingItemId] = useState<string | null>(null);
   const inFlightRef = useRef(false);
+  const itemRepairInFlightRef = useRef<Set<string>>(new Set());
 
   const assessments = project.assessments;
   const allOutcomes = useMemo(
@@ -101,6 +111,11 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
 
   const alignmentReport = useMemo(
     () => computeFullAlignmentReport(project),
+    [project]
+  );
+
+  const readinessSummary = useMemo(
+    () => evaluateCourseReadiness(project),
     [project]
   );
 
@@ -302,10 +317,10 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
       objective: '',
       instructions: '',
       promptOrQuestion: '',
-      options: ['Option A', 'Option B', 'Option C', 'Option D'],
-      correctIndices: [0],
+      options: [],
+      correctIndices: [],
       matchingPairs: [{ prompt: '', match: '' }],
-      sequenceSteps: ['Step 1', 'Step 2'],
+      sequenceSteps: [],
       modelAnswer: '',
       explanation: '',
       feedbackCorrect: '',
@@ -520,26 +535,120 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
 
   const handleRepairItem = (itemId: string) => {
     if (readOnly) return;
+    setErrorMsg(null);
+    let repairedTarget: AssessmentItem | null = null;
     const nextItems = assessments.items.map(it => {
       if (it.id !== itemId) return it;
-      const cleanedOutcomeIds = Array.isArray(it.outcomeIds)
-        ? Array.from(new Set(it.outcomeIds.filter(id => validOutcomeIdSet.has(id))))
-        : [];
-      const fallbackId =
-        (it.moduleId && allOutcomes.find(o => o.moduleId === it.moduleId)?.id) ||
-        allOutcomes[0]?.id;
-      const fixedChoice = repairChoiceOptionsAndKey(it);
-      return {
-        ...fixedChoice,
-        outcomeIds:
-          cleanedOutcomeIds.length > 0
-            ? cleanedOutcomeIds
-            : fallbackId
-            ? [fallbackId]
-            : [],
-      };
+      const repaired = repairSingleAssessmentItemDeterministic(it, allOutcomes);
+      repairedTarget = repaired;
+      return repaired;
     });
     updateAssessments({ items: nextItems });
+    if (repairedTarget) {
+      const target = repairedTarget as AssessmentItem;
+      if (target.needsAiRepair) {
+        setAlignmentNotice({
+          type: 'warning',
+          message: `${target.repairReason || 'Deterministic repair finished, but this item still needs authentic options, answer key, or rubric.'} Click "AI Repair Item (20B)" on this question without regenerating other questions.`,
+        });
+      } else {
+        setAlignmentNotice({
+          type: 'success',
+          message: `Repaired "${target.title}" deterministically (0 AI tokens) while preserving all other items.`,
+        });
+      }
+    }
+  };
+
+  const handleAiRepairItem = async (item: AssessmentItem, reason?: string) => {
+    if (readOnly || itemRepairInFlightRef.current.has(item.id)) return;
+    itemRepairInFlightRef.current.add(item.id);
+    setRepairingItemId(item.id);
+    setErrorMsg(null);
+    setBackupNotice(null);
+    try {
+      const compactPayload = compactAssessmentItemRepairPayload(
+        project,
+        item,
+        reason || item.repairReason
+      );
+      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+        '/api/v2/assessments/repair-item',
+        {
+          ...compactPayload,
+          provider: selectedProvider,
+          model: selectedModel,
+        }
+      );
+      if (!res.ok || !data.success || !data.item) {
+        throw new Error(
+          formatAiErrorMessage(
+            res,
+            data,
+            usedBackupModel,
+            'Targeted item repair failed. Your existing assessment item was preserved.'
+          )
+        );
+      }
+      const repairedItem = data.item as AssessmentItem;
+      onUpdateProject(
+        prev => {
+          const nextProj: CourseProject = {
+            ...prev,
+            assessments: {
+              ...prev.assessments,
+              items: prev.assessments.items.map(it =>
+                it.id === item.id
+                  ? {
+                      ...it,
+                      ...repairedItem,
+                      id: it.id,
+                      moduleId: it.moduleId,
+                      approvalStatus: it.approvalStatus,
+                    }
+                  : it
+              ),
+              approval: { approved: false },
+            },
+          };
+          const report = computeFullAlignmentReport(nextProj);
+          nextProj.assessments.alignmentFlags = report.flags;
+          nextProj.assessments.alignmentScorePercent = report.scorePercent;
+          return nextProj;
+        },
+        data.deterministicOnly
+          ? undefined
+          : {
+              trigger: 'ai_generation',
+              summary: `Targeted AI repair of assessment item "${item.title}"`,
+            }
+      );
+
+      if (data.deterministicOnly) {
+        setAlignmentNotice({
+          type: 'success',
+          message: `Item "${item.title}" resolved deterministically (0 AI tokens) while preserving all other questions.`,
+        });
+      } else if (data.verified === false) {
+        setAlignmentNotice({
+          type: 'warning',
+          message: `Updated "${item.title}" with targeted AI repair, but verification still flags: ${(data.verificationIssues || []).join('; ')}. Review inline below.`,
+        });
+      } else {
+        setAlignmentNotice({
+          type: 'success',
+          message: `Targeted AI repair verified "${item.title}" (${data.modelUsed || '20B'}) while preserving all other questions and approvals.`,
+        });
+      }
+    } catch (err: any) {
+      const msg =
+        err?.message || 'Targeted item repair failed. Your existing assessment item was preserved.';
+      setErrorMsg(msg);
+      setAlignmentNotice({ type: 'error', message: msg });
+    } finally {
+      itemRepairInFlightRef.current.delete(item.id);
+      setRepairingItemId(null);
+    }
   };
 
   return (
@@ -875,6 +984,18 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                 {alignmentReport.scorePercent}%
               </div>
             </div>
+            <div className="px-3 py-2 rounded-lg border border-slate-200 bg-surface text-right">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Course Readiness
+              </div>
+              <div className="text-sm font-mono font-bold text-primary tabular-nums">
+                {readinessSummary.overallPercent}%{' '}
+                <span className="text-[10px] font-sans font-semibold text-slate-500">
+                  ({readinessSummary.blockers.length}B / {readinessSummary.warnings.length}W /{' '}
+                  {readinessSummary.advisories.length}A)
+                </span>
+              </div>
+            </div>
             {!readOnly && (alignmentReport.scorePercent < 100 || liveFlags.length > 0 || weightMismatch) && (
               <button
                 type="button"
@@ -1131,19 +1252,54 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
             {liveFlags.map(flag => {
               const isStubFlag =
                 flag.id.startsWith('flag-unauthored-lesson-') ||
+                flag.id.startsWith('flag-stub-untaught-') ||
                 (flag.category === 'untaught_outcome' && stage5Stubs.length > 0);
+              const tier =
+                flag.tier || (flag.severity === 'critical' ? 'critical' : 'warning');
+              const repairStrategy =
+                flag.repairStrategy || (isStubFlag ? 'ai_item_repair' : 'deterministic');
+              const targetItem = flag.targetId
+                ? assessments.items.find(it => it.id === flag.targetId)
+                : undefined;
+              const isRepairingThis = Boolean(targetItem && repairingItemId === targetItem.id);
               return (
                 <div
                   key={flag.id}
                   className={`px-3 py-2 rounded-lg text-xs border flex flex-wrap items-center justify-between gap-2 ${
-                    flag.severity === 'critical'
-                      ? 'bg-red-50 border-red-200 text-red-800'
-                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                    tier === 'critical'
+                      ? 'bg-red-50 border-red-200 text-red-900'
+                      : tier === 'warning'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
                   }`}
                 >
-                  <span>
-                    <strong>[{flag.severity.toUpperCase()}]</strong> {flag.message}
-                  </span>
+                  <div className="space-y-0.5 flex-1 min-w-[220px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          tier === 'critical'
+                            ? 'bg-red-200 text-red-950'
+                            : tier === 'warning'
+                            ? 'bg-amber-200 text-amber-950'
+                            : 'bg-slate-200 text-slate-800'
+                        }`}
+                      >
+                        {tier === 'critical'
+                          ? 'Critical Blocker'
+                          : tier === 'warning'
+                          ? 'Warning · Non-Blocking'
+                          : 'Advisory'}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white/80 border border-current/20">
+                        {repairStrategy === 'deterministic'
+                          ? 'Quick Fix · 0 Tokens'
+                          : repairStrategy === 'ai_item_repair'
+                          ? 'Targeted AI (20B)'
+                          : 'Human Review'}
+                      </span>
+                    </div>
+                    <div>{flag.message}</div>
+                  </div>
                   {!readOnly && (
                     isStubFlag && stage5Stubs.length > 0 ? (
                       <button
@@ -1154,13 +1310,27 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                       >
                         {isExpandingStubs ? 'Expanding...' : 'Expand Stubs with AI'}
                       </button>
+                    ) : targetItem && repairStrategy === 'ai_item_repair' ? (
+                      <button
+                        type="button"
+                        disabled={isRepairingThis}
+                        onClick={() => void handleAiRepairItem(targetItem, flag.message)}
+                        className="px-2.5 py-1 rounded bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast text-[11px] font-bold shrink-0 flex items-center gap-1 cursor-pointer"
+                      >
+                        {isRepairingThis ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        <span>{isRepairingThis ? 'Repairing...' : 'AI Repair Item (20B)'}</span>
+                      </button>
                     ) : (
                       <button
                         type="button"
                         onClick={() => handleFixSingleFlag(flag)}
                         className="px-2.5 py-1 rounded bg-white hover:bg-slate-50 border border-current text-[11px] font-bold shrink-0 cursor-pointer"
                       >
-                        Fix Issue
+                        Fix Issue (0 Tokens)
                       </button>
                     )
                   )}
@@ -1239,25 +1409,77 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                     : 'border-slate-200 border-t-accent/70'
                 }`}
               >
-                {itemCriticalFlags.length > 0 && (
+                {(itemCriticalFlags.length > 0 || item.needsAiRepair) && (
                   <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      <strong>Critical Item Issue:</strong>{' '}
-                      {itemCriticalFlags.map(f => f.message).join(' ')}
+                      <strong>
+                        {itemCriticalFlags.length > 0 ? 'Critical Item Issue:' : 'Needs Authoring / Repair:'}
+                      </strong>{' '}
+                      {itemCriticalFlags.length > 0
+                        ? itemCriticalFlags.map(f => f.message).join(' ')
+                        : item.repairReason || 'Incomplete answer options, key, or rubric criteria.'}
                     </span>
                     {!readOnly && (
-                      <button
-                        type="button"
-                        onClick={() => handleRepairItem(item.id)}
-                        className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark text-primary-contrast text-[11px] font-bold shrink-0 cursor-pointer"
-                      >
-                        Fix This Item
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleRepairItem(item.id)}
+                          className="px-2.5 py-1 rounded bg-white hover:bg-slate-50 border border-red-300 text-red-900 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Wrench className="w-3 h-3" />
+                          <span>Quick Fix (0 Tokens)</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={repairingItemId === item.id}
+                          onClick={() =>
+                            void handleAiRepairItem(
+                              item,
+                              itemCriticalFlags.map(f => f.message).join(' ') || item.repairReason
+                            )
+                          }
+                          className="px-2.5 py-1 rounded bg-primary hover:bg-primary-dark disabled:opacity-60 text-primary-contrast text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          {repairingItemId === item.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3 text-accent" />
+                          )}
+                          <span>
+                            {repairingItemId === item.id ? 'Repairing...' : 'AI Repair Item (20B)'}
+                          </span>
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateItem(item.id, {
+                        approvalStatus: item.approvalStatus === 'approved' ? 'pending' : 'approved',
+                      })
+                    }
+                    title={
+                      item.approvalStatus === 'approved'
+                        ? 'Approved (preserved during targeted repairs). Click to unlock.'
+                        : 'Mark item as approved so its ID and wording are preserved.'
+                    }
+                    className={`px-2 py-1.5 rounded text-[11px] font-bold border flex items-center gap-1 cursor-pointer ${
+                      item.approvalStatus === 'approved'
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        : 'bg-surface border-slate-200 text-slate-600 hover:border-primary'
+                    }`}
+                  >
+                    {item.approvalStatus === 'approved' ? (
+                      <Lock className="w-3 h-3" />
+                    ) : (
+                      <Unlock className="w-3 h-3" />
+                    )}
+                    <span>{item.approvalStatus === 'approved' ? 'Approved' : 'Draft'}</span>
+                  </button>
                   <input
                     type="text"
                     value={item.title}
@@ -1436,7 +1658,7 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
                             type="button"
                             onClick={() =>
                               updateItem(item.id, {
-                                options: [...(item.options || []), `Option ${(item.options?.length || 0) + 1}`],
+                                options: [...(item.options || []), ''],
                               })
                             }
                             className="text-[11px] font-bold text-accent-ink hover:underline cursor-pointer"

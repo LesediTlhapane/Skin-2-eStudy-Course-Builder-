@@ -15,6 +15,7 @@ import {
   auditCurriculumCoverageWithAI,
   generateOutcomesWithAI,
   designAssessmentsWithAI,
+  repairAssessmentItemWithAI,
   generateModuleCaseStudiesWithAI,
   generateModuleScenariosWithAI,
   generateModuleKnowledgeChecksWithAI,
@@ -47,6 +48,10 @@ import {
   isSupabaseServerConfigured,
 } from './supabaseAdmin.js';
 import { attachTenantRoutes, type TenantRouterDependencies } from './tenantRoutes.js';
+import { runIdempotentAiOperation } from './ai/idempotencyCache.js';
+import { getAiUsageStats } from './ai/usageTelemetry.js';
+import { repairSingleAssessmentItemDeterministic } from '../utils/stage4Helpers.js';
+import { computeStemSimilarity, detectAnswerKeyContradiction } from '../utils/alignmentHelpers.js';
 
 const ALLOWED_UPLOAD_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.csv', '.json'];
 
@@ -150,7 +155,7 @@ function sendAiError(
   if (status === 429 || err?.name === 'GroqRateLimitError' || code === 'AI_PROVIDER_RATE_LIMIT') {
     const providerRetryAfterSeconds =
       Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
-        ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 30)
+        ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 120)
         : 6;
     res.setHeader('Retry-After', String(providerRetryAfterSeconds));
     return res.status(429).json({
@@ -693,13 +698,17 @@ function runWithAiTelemetry<T>(
 ): Promise<T> {
   const auth = req.tenantAuth;
   const preferBackupModel = Boolean(req.body?.useBackupModel);
-  if (!auth?.companyId && !preferBackupModel) return fn();
+  const rawRoutingMode = req.body?.routingMode;
+  const routingMode =
+    rawRoutingMode === 'manual' || rawRoutingMode === 'smart' ? rawRoutingMode : undefined;
+  if (!auth?.companyId && !preferBackupModel && !routingMode) return fn();
   return aiUsageContextStorage.run(
     {
       companyId: auth?.companyId || '',
       userId: auth?.userId,
       operation,
       preferBackupModel,
+      ...(routingMode ? { routingMode } : {}),
     },
     fn
   );
@@ -808,6 +817,18 @@ export function createApiRouter(options?: {
   const requireAuthorOrAdminRole = requireCompanyRole(['company_admin', 'author']);
   const requireAiConcurrencySlot = createAiConcurrencyLimiter(options?.aiConcurrency);
   const qaInFlightKeys = new Set<string>();
+
+  router.get('/v2/ai/usage-stats', requireTenantAuth, (req: AuthenticatedRequest, res) => {
+    const warnPct = Number(req.query?.warningPercent);
+    const elevPct = Number(req.query?.elevatedPercent);
+    const critPct = Number(req.query?.criticalPercent);
+    const report = getAiUsageStats(req.tenantAuth?.companyId, {
+      ...(Number.isFinite(warnPct) && warnPct > 0 ? { warningPercent: warnPct } : {}),
+      ...(Number.isFinite(elevPct) && elevPct > 0 ? { elevatedPercent: elevPct } : {}),
+      ...(Number.isFinite(critPct) && critPct > 0 ? { criticalPercent: critPct } : {}),
+    });
+    return res.json({ success: true, ...report });
+  });
 
   // Tenant-authenticated AI authoring, QA, Copilot, Source analysis, and Template round-trip endpoints
   router.post(
@@ -1020,15 +1041,28 @@ export function createApiRouter(options?: {
             error: 'Missing project payload or expansionQueue array.',
           });
         }
-        const result = await runWithAiTelemetry(req, 'templates.expand_stubs', () =>
-          expandTemplateStubsWithAI({
-            project,
-            expansionQueue,
-            provider,
-            model,
-          })
-        );
-        const { lastError, ...publicResult } = result;
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'templates.expand_stubs',
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          payload: { expansionQueue, provider, model, projectId: project?.id },
+          req,
+          shouldCache: r => r.expandedCount > 0,
+          handler: () =>
+            runWithAiTelemetry(req, 'templates.expand_stubs', () =>
+              expandTemplateStubsWithAI({
+                project,
+                expansionQueue,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        const { lastError, ...publicResult } = idemp.result;
         if (expansionQueue.length > 0 && publicResult.expandedCount === 0 && lastError) {
           return sendAiError(
             res,
@@ -1153,19 +1187,161 @@ export function createApiRouter(options?: {
         if (!brief || !curriculum || !outcomes) {
           return res.status(400).json({ success: false, error: 'Missing brief, curriculum, or outcomes.' });
         }
-        const design = await runWithAiTelemetry(req, 'assessments.design', () =>
-          designAssessmentsWithAI({
-            brief,
-            curriculum,
-            outcomes,
-            provider,
-            model,
-            enforceStrategyContract: true,
-          })
-        );
-        return res.json({ success: true, ...design });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'assessments.design',
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          payload: { briefTitle: brief?.title, outcomeCount: outcomes?.moduleOutcomes?.length, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'assessments.design', () =>
+              designAssessmentsWithAI({
+                brief,
+                curriculum,
+                outcomes,
+                provider,
+                model,
+                enforceStrategyContract: true,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, ...idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Assessment design failed.');
+      }
+    }
+  );
+
+  router.post(
+    '/v2/assessments/repair-item',
+    requireTenantAuth,
+    requireEditorRole,
+    requireAiConcurrencySlot,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const {
+          project,
+          item: directItem,
+          itemId,
+          mappedOutcomes: directOutcomes,
+          briefSummary: directBriefSummary,
+          reason,
+          otherQuestionStems: directOtherStems,
+          provider,
+          model,
+          routingMode,
+        } = req.body || {};
+
+        const targetItem =
+          directItem ||
+          (project?.assessments?.items || []).find((it: any) => it.id === itemId);
+        if (!targetItem || !targetItem.id) {
+          return res.status(400).json({ success: false, error: 'Missing assessment item to repair.' });
+        }
+
+        const allOutcomes = Array.isArray(directOutcomes)
+          ? directOutcomes
+          : [
+              ...(project?.outcomes?.courseOutcomes || []),
+              ...(project?.outcomes?.moduleOutcomes || []),
+            ].filter(
+              (o: any) =>
+                !Array.isArray(targetItem.outcomeIds) ||
+                targetItem.outcomeIds.length === 0 ||
+                targetItem.outcomeIds.includes(o.id)
+            );
+
+        const otherStems: string[] = Array.isArray(directOtherStems)
+          ? directOtherStems
+          : (project?.assessments?.items || [])
+              .filter((it: any) => it.id !== targetItem.id)
+              .map((it: any) => String(it.promptOrQuestion || it.title || '').trim())
+              .filter(Boolean);
+
+        // Step A: Try deterministic TypeScript repair FIRST (0 tokens)
+        const deterministicRepaired = repairSingleAssessmentItemDeterministic(targetItem, allOutcomes);
+        const isChoice =
+          deterministicRepaired.type === 'mcq' || deterministicRepaired.type === 'multi_response';
+        const keyMismatch = isChoice ? detectAnswerKeyContradiction(deterministicRepaired) : null;
+        const duplicateHit = otherStems.some(
+          s => computeStemSimilarity(s, deterministicRepaired.promptOrQuestion || deterministicRepaired.title) >= 0.78
+        );
+        const practicalIncomplete =
+          !isChoice &&
+          (String(deterministicRepaired.modelAnswer || '').trim().length < 8 ||
+            String(deterministicRepaired.markingGuide || '').trim().length < 6 ||
+            !Array.isArray(deterministicRepaired.rubric) ||
+            deterministicRepaired.rubric.length === 0);
+
+        const forceAi = /duplicate|contradict|rewrit|ai_repair/i.test(String(reason || ''));
+        const deterministicResolved =
+          !deterministicRepaired.needsAiRepair &&
+          !keyMismatch &&
+          !duplicateHit &&
+          !practicalIncomplete &&
+          !forceAi;
+
+        if (deterministicResolved) {
+          return res.json({
+            success: true,
+            item: deterministicRepaired,
+            deterministicOnly: true,
+            aiInvoked: false,
+            verified: true,
+          });
+        }
+
+        const briefSummary = directBriefSummary || {
+          title: project?.brief?.title || 'Course Programme',
+          industryDomain: project?.brief?.industryDomain || 'General Workplace',
+          targetAudience: project?.brief?.targetAudience || 'Practitioners',
+          targetJobRoles: project?.brief?.targetJobRoles || '',
+          experienceLevel: project?.brief?.experienceLevel || 'Intermediate',
+          aiIntegrationMode: project?.brief?.aiIntegrationMode || 'optional',
+        };
+
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'assessments.repair_item',
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          payload: { item: deterministicRepaired, reason, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'assessments.repair_item', () =>
+              repairAssessmentItemWithAI({
+                item: deterministicRepaired,
+                mappedOutcomes: allOutcomes,
+                briefSummary,
+                reason:
+                  reason ||
+                  keyMismatch ||
+                  (duplicateHit ? 'Avoid duplicating another question stem.' : deterministicRepaired.repairReason),
+                otherQuestionStems: otherStems,
+                provider,
+                model,
+                routingMode,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({
+          success: true,
+          item: idemp.result.repairedItem,
+          deterministicOnly: false,
+          aiInvoked: true,
+          verified: idemp.result.verified,
+          modelUsed: idemp.result.modelUsed,
+          providerUsed: idemp.result.providerUsed,
+        });
+      } catch (err: any) {
+        return sendAiError(res, err, 'Targeted assessment item repair failed.');
       }
     }
   );
@@ -1278,23 +1454,35 @@ export function createApiRouter(options?: {
         if (!brief || !modulePlan || !lessonPlan) {
           return res.status(400).json({ success: false, error: 'Missing brief, module plan, or lesson plan.' });
         }
-        const lesson = await runWithAiTelemetry(req, 'content.generate_lesson', () =>
-          generateSingleLessonWithAI({
-            brief,
-            modulePlan,
-            lessonPlan,
-            lessonIndex: Number(lessonIndex) || 0,
-            outcomes: outcomes || { courseOutcomes: [], moduleOutcomes: [], durationRealismNote: '', nqfSummaryNote: '', approval: { approved: false } },
-            sources: sources || [],
-            previousLessonSummaries: Array.isArray(previousLessonSummaries)
-              ? previousLessonSummaries
-              : undefined,
-            enforceQualityContract: Boolean(enforceQualityContract),
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, lesson });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'content.generate_lesson',
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          payload: { moduleId: modulePlan?.id, lessonId: lessonPlan?.id, lessonIndex, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'content.generate_lesson', () =>
+              generateSingleLessonWithAI({
+                brief,
+                modulePlan,
+                lessonPlan,
+                lessonIndex: Number(lessonIndex) || 0,
+                outcomes: outcomes || { courseOutcomes: [], moduleOutcomes: [], durationRealismNote: '', nqfSummaryNote: '', approval: { approved: false } },
+                sources: sources || [],
+                previousLessonSummaries: Array.isArray(previousLessonSummaries)
+                  ? previousLessonSummaries
+                  : undefined,
+                enforceQualityContract: Boolean(enforceQualityContract),
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, lesson: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Lesson generation failed.');
       }
@@ -1444,18 +1632,30 @@ export function createApiRouter(options?: {
         if (!project || !targetType || !moduleId) {
           return res.status(400).json({ success: false, error: 'Missing project, targetType, or moduleId.' });
         }
-        const result = await runWithAiTelemetry(req, 'content.regenerate', () =>
-          regenerateComponentWithAI({
-            project,
-            targetType,
-            moduleId,
-            targetId,
-            instruction,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, ...result });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'content.regenerate',
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          payload: { targetType, moduleId, targetId, instruction, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'content.regenerate', () =>
+              regenerateComponentWithAI({
+                project,
+                targetType,
+                moduleId,
+                targetId,
+                instruction,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, ...idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Selective regeneration failed.');
       }
@@ -1554,10 +1754,22 @@ export function createApiRouter(options?: {
         if (!project || typeof project !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing project payload.' });
         }
-        const result = await runWithAiTelemetry(req, 'qa.remediate', () =>
-          remediateCourseQualityWithAI({ project, provider, model })
-        );
-        return res.json({ success: true, ...result });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'qa.remediate',
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          payload: { projectId: project?.id, updatedAt: project?.updatedAt, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'qa.remediate', () =>
+              remediateCourseQualityWithAI({ project, provider, model })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, ...idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Guided QA remediation failed.');
       }

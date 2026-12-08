@@ -30,6 +30,7 @@ import type {
 import { DEFAULT_QA_WEIGHTS } from '../../data/templates';
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
 import {
+  evaluateCourseReadiness,
   runPreExportCompletenessCheck,
   runStructuralAndConsistencyAudit,
 } from '../../utils/courseValidation';
@@ -198,6 +199,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const liveAlignment = useMemo(() => computeFullAlignmentReport(project), [project]);
   const liveStructural = useMemo(() => runStructuralAndConsistencyAudit(project), [project]);
   const preExportReport = useMemo(() => runPreExportCompletenessCheck(project), [project]);
+  const readinessSummary = useMemo(() => evaluateCourseReadiness(project), [project]);
 
   const isQaStale = Boolean(
     qa && (!qa.evaluatedDataSignature || qa.evaluatedDataSignature !== liveStructural.dataSignature)
@@ -683,7 +685,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
             Stage 6: Quality Assurance, Accessibility & Multi-Role Sign-Off
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Separates critical release blockers from high/medium/low advisories across the 12-dimension QA framework, with verification-origin tracking.
+            Separates critical release blockers from non-blocking warnings and advisories across the 12-dimension QA framework, with verification-origin tracking.
           </p>
         </div>
 
@@ -728,6 +730,59 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           </div>
         )}
       </div>
+
+      {/* 11-Pillar Course Readiness & 3-Tier Classification Summary */}
+      <section className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-xs font-bold text-primary uppercase tracking-wide">
+              11-Pillar Course Readiness Index
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              {readinessSummary.explanation} Warnings and advisories are highlighted for review but never block progression on their own.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className={`px-2.5 py-1 rounded-lg font-mono font-bold border ${
+                readinessSummary.publicationReady100
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : readinessSummary.progressionReady
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-red-50 border-red-200 text-red-800'
+              }`}
+            >
+              {readinessSummary.overallPercent}% Ready
+            </span>
+            <span className="px-2 py-1 rounded bg-red-50 border border-red-200 text-red-800 font-semibold text-[11px]">
+              {readinessSummary.blockers.length} Critical Blocker(s)
+            </span>
+            <span className="px-2 py-1 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-[11px]">
+              {readinessSummary.warnings.length} Warning(s) · Non-Blocking
+            </span>
+            <span className="px-2 py-1 rounded bg-slate-100 border border-slate-200 text-slate-700 font-semibold text-[11px]">
+              {readinessSummary.advisories.length} Advisory
+            </span>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+          {readinessSummary.pillars.map(pillar => (
+            <div
+              key={pillar.id}
+              className={`px-2.5 py-1.5 rounded border text-[11px] flex items-center justify-between gap-2 ${
+                pillar.blockersCount > 0
+                  ? 'bg-red-50/70 border-red-200 text-red-900'
+                  : pillar.warningsCount > 0
+                  ? 'bg-amber-50/60 border-amber-200 text-amber-900'
+                  : 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
+              }`}
+            >
+              <span className="truncate font-semibold">{pillar.label}</span>
+              <span className="font-mono font-bold shrink-0">{pillar.score}%</span>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Clear 3-Step Path to Stage 7 Publish */}
       {!isCompleted && (

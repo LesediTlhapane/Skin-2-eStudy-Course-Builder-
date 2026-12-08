@@ -6,7 +6,6 @@ import type {
 } from '../types.js';
 import { computeFullAlignmentReport } from './alignmentHelpers.js';
 import { runStructuralAndConsistencyAudit } from './courseValidation.js';
-import { autoFixStage4Assessments } from './stage4Helpers.js';
 import { relinkOrphanedContentModules } from './stage5Helpers.js';
 import { parseEstimatedHours } from './validationChecks.js';
 
@@ -200,6 +199,26 @@ export function classifyStage5IssueAction(
     };
   }
 
+  // Check whether broken/weak KC can be fixed deterministically (only duplicate/giveaway/rationale cleanup
+  // with >= 4 real options and valid key; NEVER fabricate placeholder options)
+  let kcFixIsDeterministic = false;
+  if (
+    (issue.id.startsWith('warn-mcq-quality-kc-') || issue.id.startsWith('blk-mcq-key-kc-')) &&
+    loc.moduleId &&
+    loc.kcId
+  ) {
+    const mod = (project.content?.modules || []).find(m => m.moduleId === loc.moduleId);
+    const kc = mod?.knowledgeChecks?.find(k => k.id === loc.kcId);
+    if (kc) {
+      const cleaned = repairKnowledgeCheckItem(kc, mod?.title || '');
+      kcFixIsDeterministic =
+        cleaned.options.length >= 4 &&
+        Number.isInteger(cleaned.correctIndex) &&
+        cleaned.correctIndex >= 0 &&
+        cleaned.correctIndex < cleaned.options.length;
+    }
+  }
+
   // Deterministic 1-click Quick Fixes
   const isDeterministicQuickFix =
     issue.id === 'warn-missing-legal-disclaimer' ||
@@ -208,8 +227,7 @@ export function classifyStage5IssueAction(
     (issue.id.startsWith('warn-lesson-inline-statute-citation-') && (project.sources?.length || 0) > 0) ||
     (issue.id === 'warn-missing-inline-citations' && (project.sources?.length || 0) > 0) ||
     issue.id.startsWith('warn-unverified-stat-') ||
-    issue.id.startsWith('warn-mcq-quality-kc-') ||
-    issue.id.startsWith('blk-mcq-key-kc-') ||
+    kcFixIsDeterministic ||
     issue.id.startsWith('warn-missing-facilitator-separation-cs-') ||
     issue.id.startsWith('warn-missing-facilitator-separation-sc-') ||
     issue.id === 'warn-orphan-content-modules' ||
@@ -266,6 +284,21 @@ export function classifyStage5IssueAction(
     };
   }
 
+  if (loc.kcId && loc.moduleId) {
+    return {
+      kind: 'regenerate',
+      label: 'Repair KC with AI',
+      isSafeBatchFix: false,
+      moduleNumber: loc.moduleNumber,
+      moduleId: loc.moduleId,
+      targetType: 'knowledge_check',
+      targetId: loc.kcId,
+      instruction:
+        issue.recommendedFix ||
+        'Repair this knowledge check with 4 authentic domain-accurate options and a verified answer key.',
+    };
+  }
+
   if (loc.lessonId && loc.moduleId) {
     return {
       kind: 'regenerate',
@@ -295,7 +328,7 @@ function repairKnowledgeCheckItem(
   moduleTitle: string
 ) {
   const rawOpts = Array.isArray(kc.options) ? kc.options : [];
-  const rawCorrectIdx = Number.isInteger(kc.correctIndex) ? kc.correctIndex : 0;
+  const rawCorrectIdx = Number.isInteger(kc.correctIndex) ? kc.correctIndex : -1;
   const deduped: string[] = [];
   const seen = new Set<string>();
   let remappedCorrectIdx = -1;
@@ -303,6 +336,7 @@ function repairKnowledgeCheckItem(
   rawOpts.forEach((opt, idx) => {
     const trimmed = String(opt || '').trim();
     if (!trimmed || GIVEAWAY_OPTION_REGEX.test(trimmed)) return;
+    if (/^Option\s+[A-D]$/i.test(trimmed)) return;
     const key = trimmed.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -312,31 +346,27 @@ function repairKnowledgeCheckItem(
     deduped.push(trimmed);
   });
 
-  const fallbackPool = [
-    `Apply verified ${moduleTitle} procedures with documented human oversight`,
-    'Skip verification steps and apply unreviewed automated outputs directly',
-    'Proceed without recording governance checks or stakeholder confirmation',
-    'Defer compliance validation indefinitely until after full rollout',
-  ];
-  for (const fb of fallbackPool) {
-    if (deduped.length >= 4) break;
-    const key = fb.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      deduped.push(fb);
+  // Attempt deterministic key inference from explanation ONLY when real options match unambiguously
+  if (remappedCorrectIdx === -1 && deduped.length >= 2 && kc.explanation?.trim()) {
+    const expLower = kc.explanation.toLowerCase();
+    const matched = deduped
+      .map((opt, idx) => ({ idx, match: opt.length >= 6 && expLower.includes(opt.toLowerCase()) }))
+      .filter(x => x.match);
+    if (matched.length === 1) {
+      remappedCorrectIdx = matched[0].idx;
     }
   }
 
-  const finalCorrectIdx =
-    remappedCorrectIdx >= 0 && remappedCorrectIdx < deduped.length ? remappedCorrectIdx : 0;
-
+  const validKey = remappedCorrectIdx >= 0 && remappedCorrectIdx < deduped.length;
   return {
     ...kc,
     options: deduped,
-    correctIndex: finalCorrectIdx,
+    correctIndex: validKey ? remappedCorrectIdx : -1,
     explanation:
       kc.explanation?.trim() ||
-      `Option ${String.fromCharCode(65 + finalCorrectIdx)} is correct because it follows verified ${moduleTitle} standards and oversight controls.`,
+      (validKey
+        ? `Option ${String.fromCharCode(65 + remappedCorrectIdx)} is correct based on ${moduleTitle} standards.`
+        : ''),
   };
 }
 
@@ -394,17 +424,40 @@ export function applyStage5QuickFix(
     };
   }
 
-  // 2. Orphan authored Stage 5 lesson mapping
+  // 2. Orphan authored Stage 5 lesson mapping (surgical Stage 5/2 outcome link — never touches Stage 4 assessments)
   if (issue.id.startsWith('warn-align-flag-orphan-lesson-')) {
-    const aligned = autoFixStage4Assessments(clone, {
-      createStarterIfEmpty: true,
-      rebalanceWeights: true,
-      alignTo100: true,
-    });
+    const modOutcomes = clone.outcomes?.moduleOutcomes || [];
+    const courseOutcomes = clone.outcomes?.courseOutcomes || [];
+    const validIds = new Set([...courseOutcomes, ...modOutcomes].map(o => o.id));
+    let mappedCount = 0;
+
+    for (const gm of contentMods) {
+      const sameModPool = modOutcomes.filter(o => o.moduleId === gm.moduleId).map(o => o.id);
+      const fallbackPool =
+        sameModPool.length > 0 ? sameModPool : courseOutcomes.map(o => o.id);
+      if (fallbackPool.length === 0) continue;
+
+      const pm = clone.curriculum?.modules?.find(m => m.id === gm.moduleId);
+      for (const gl of gm.lessons || []) {
+        if (gl.needsAuthoring) continue;
+        const cleanExisting = (gl.outcomeIds || []).filter(id => validIds.has(id));
+        if (cleanExisting.length === 0) {
+          gl.outcomeIds = [fallbackPool[mappedCount % fallbackPool.length]];
+          mappedCount++;
+          if (pm && gl.lessonPlanId) {
+            const pl = pm.lessons?.find(l => l.id === gl.lessonPlanId);
+            if (pl && (!pl.outcomeIds || pl.outcomeIds.length === 0)) {
+              pl.outcomeIds = [...gl.outcomeIds];
+            }
+          }
+        }
+      }
+    }
+
     return {
-      nextProject: aligned,
-      applied: true,
-      detail: 'Mapped unlinked Stage 5 lessons cleanly to module & course outcomes.',
+      nextProject: clone,
+      applied: mappedCount > 0,
+      detail: 'Mapped unlinked Stage 5 lesson(s) directly to module/course outcomes without modifying Stage 4 assessments.',
     };
   }
 

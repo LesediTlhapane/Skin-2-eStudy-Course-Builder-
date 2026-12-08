@@ -291,6 +291,10 @@ export interface AssessmentRubricCriterion {
   notYetCompetentIndicator: string;
 }
 
+export type SeverityTier = 'critical' | 'warning' | 'advisory';
+
+export type RepairStrategy = 'deterministic' | 'ai_item_repair' | 'human_review' | 'none';
+
 export interface AssessmentItem {
   id: string;
   moduleId?: string;
@@ -314,11 +318,16 @@ export interface AssessmentItem {
   feedbackIncorrect: string;
   markingGuide: string;
   rubric: AssessmentRubricCriterion[];
+  approvalStatus?: 'pending' | 'approved';
+  needsAiRepair?: boolean;
+  repairReason?: string;
 }
 
 export interface AlignmentFlag {
   id: string;
   severity: 'critical' | 'warning';
+  tier?: SeverityTier;
+  repairStrategy?: RepairStrategy;
   category:
     | 'untaught_outcome'
     | 'orphan_lesson'
@@ -328,6 +337,8 @@ export interface AlignmentFlag {
     | 'missing_evidence'
     | 'ambiguous_item'
     | 'weak_distractors'
+    | 'duplicate_question'
+    | 'answer_key_mismatch'
     | 'insufficient_competence_evidence'
     | 'boilerplate_mapping'
     | 'unverified_import_mapping';
@@ -647,6 +658,8 @@ export interface CourseGovernanceApprovalRecord {
 export interface QAIssueItem {
   id: string;
   severity: 'blocking' | 'warning' | 'info';
+  tier?: SeverityTier;
+  repairStrategy?: RepairStrategy;
   prioritySeverity?: QAPrioritySeverity;
   verificationOrigin?: QAVerificationOrigin;
   rule: string;
@@ -894,4 +907,117 @@ export interface AiUsageSummary {
   totalEstimatedCost: number;
   recentRecords: AiUsageRecord[];
 }
+
+export interface ReadinessPillarScore {
+  id: string;
+  label: string;
+  weight: number;
+  score: number;
+  status: 'pass' | 'warning' | 'blocked';
+  blockersCount: number;
+  warningsCount: number;
+  advisoriesCount: number;
+  summary: string;
+}
+
+export interface CourseReadinessSummary {
+  dataSignature: string;
+  overallPercent: number;
+  progressionReady: boolean;
+  publicationReady100: boolean;
+  blockers: QAIssueItem[];
+  warnings: QAIssueItem[];
+  advisories: QAIssueItem[];
+  pillars: ReadinessPillarScore[];
+  explanation: string;
+}
+
+export interface ModuleValidationReport {
+  moduleId: string;
+  moduleNumber: number;
+  signature: string;
+  cachedAt: string;
+  fromCache?: boolean;
+  structuralComplete: boolean;
+  qualityPass: boolean;
+  blockers: QAIssueItem[];
+  warnings: QAIssueItem[];
+  advisories: QAIssueItem[];
+  issues: QAIssueItem[];
+}
+
+export type AiTaskComplexity = 'routine' | 'targeted' | 'complex';
+
+export interface ObservedRateLimitSnapshot {
+  model: string;
+  keyLabel?: string;
+  limitTokensPerDay?: number | null;
+  remainingTokensPerDay?: number | null;
+  limitTokensPerMinute?: number | null;
+  remainingTokensPerMinute?: number | null;
+  limitRequestsPerDay?: number | null;
+  remainingRequestsPerDay?: number | null;
+  limitRequestsPerMinute?: number | null;
+  remainingRequestsPerMinute?: number | null;
+  resetTokens?: string | null;
+  resetRequests?: string | null;
+  observedAt: string;
+}
+
+export interface AiUsageStatsReport {
+  companyId: string;
+  dateKey: string;
+  requestsToday: number;
+  inputTokensToday: number;
+  outputTokensToday: number;
+  totalTokensToday: number;
+  retriesToday: number;
+  rateLimits429Today: number;
+  disconnectRecoveries499Today: number;
+  idempotencyCacheHitsToday: number;
+  byModel: Record<
+    string,
+    {
+      requests: number;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      retries: number;
+      rateLimits429: number;
+    }
+  >;
+  byStage: Record<
+    string,
+    {
+      requests: number;
+      totalTokens: number;
+      operations: string[];
+    }
+  >;
+  byOperation: Record<
+    string,
+    {
+      requests: number;
+      totalTokens: number;
+      complexity: AiTaskComplexity;
+    }
+  >;
+  observedHeaders: ObservedRateLimitSnapshot[];
+  thresholds: {
+    warningPercent: number;
+    elevatedPercent: number;
+    criticalPercent: number;
+    currentLevel: 'ok' | 'warning_70' | 'elevated_85' | 'critical_95';
+    utilizationPercent: number | null;
+    utilizationBasis: 'header_reported' | 'estimated' | 'unavailable';
+    alerts: string[];
+  };
+  dataProvenance: {
+    sessionTotals: 'measured';
+    rateLimitRemaining: 'header_reported' | 'unavailable';
+    tpdPercent: 'header_reported' | 'estimated' | 'unavailable';
+  };
+  recentRecords: AiUsageRecord[];
+}
+
 

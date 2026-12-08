@@ -10,6 +10,11 @@ import {
   resolvePrimaryGroqModel,
   validateModelSelection,
 } from './modelRegistry.js';
+import { aiUsageContextStorage } from '../supabaseAdmin.js';
+import {
+  recordAiCallRetryOrRateLimit,
+  recordGroqRateLimitHeaders,
+} from './usageTelemetry.js';
 
 export { getGroqApiKeys };
 
@@ -75,15 +80,41 @@ export class GroqTimeoutError extends Error {
 const INVALID_KEY_TTL_MS = 5 * 60_000;
 const UNAVAILABLE_MODEL_TTL_MS = 10 * 60_000;
 
-// Tracks temporary 429 cooldown windows per (apiKey + model), invalid API keys, and 404/decommissioned models
+// Tracks temporary 429 cooldown windows per (apiKey + model) and shared (orgId + model), invalid API keys, 404/decommissioned models, and learned OTPM/TPM ceilings
 const modelKeyCooldowns = new Map<string, number>();
+const orgModelCooldowns = new Map<string, number>();
+const orgByKeyFingerprint = new Map<string, string>();
 const invalidKeyCooldowns = new Map<string, number>();
 const unavailableModelCooldowns = new Map<string, number>();
+const modelTokenCeilingCache = new Map<string, { maxTokens: number; expiresAt: number }>();
 
 export function clearGroqCooldownsForTest(): void {
   modelKeyCooldowns.clear();
+  orgModelCooldowns.clear();
+  orgByKeyFingerprint.clear();
   invalidKeyCooldowns.clear();
   unavailableModelCooldowns.clear();
+  modelTokenCeilingCache.clear();
+}
+
+function getCachedModelTokenCeiling(model: string): number | null {
+  const entry = modelTokenCeilingCache.get(model);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    modelTokenCeilingCache.delete(model);
+    return null;
+  }
+  return entry.maxTokens;
+}
+
+function setCachedModelTokenCeiling(model: string, maxTokens: number): void {
+  if (!Number.isFinite(maxTokens) || maxTokens < 256) return;
+  const existing = getCachedModelTokenCeiling(model);
+  const effective = existing !== null ? Math.min(existing, maxTokens) : maxTokens;
+  modelTokenCeilingCache.set(model, {
+    maxTokens: effective,
+    expiresAt: Date.now() + UNAVAILABLE_MODEL_TTL_MS,
+  });
 }
 
 function keyFingerprint(apiKey: string): string {
@@ -122,13 +153,31 @@ function markModelUnavailable(model: string): void {
   unavailableModelCooldowns.set(model, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
 }
 
+function extractOrgIdFromError(err: any): string | null {
+  const msg = String(err?.message || '');
+  const match = msg.match(/\bin organization [`'"]?(org_[A-Za-z0-9]+)[`'"]?/i);
+  return match?.[1] || null;
+}
+
 function getCooldownRemainingMs(apiKey: string, model: string): number {
+  const now = Date.now();
   const key = cooldownKey(apiKey, model);
   const until = modelKeyCooldowns.get(key) || 0;
-  const rem = until - Date.now();
+  let rem = until - now;
   if (rem <= 0) {
     if (until > 0) modelKeyCooldowns.delete(key);
-    return 0;
+    rem = 0;
+  }
+  const orgId = orgByKeyFingerprint.get(keyFingerprint(apiKey));
+  if (orgId) {
+    const orgKey = `${orgId}::${model}`;
+    const orgUntil = orgModelCooldowns.get(orgKey) || 0;
+    const orgRem = orgUntil - now;
+    if (orgRem > rem) {
+      rem = orgRem;
+    } else if (orgRem <= 0 && orgUntil > 0) {
+      orgModelCooldowns.delete(orgKey);
+    }
   }
   return rem;
 }
@@ -137,11 +186,18 @@ function setModelKeyCooldown(
   apiKey: string,
   model: string,
   waitMs: number,
-  explicitHint = false
+  explicitHint = false,
+  sourceErr?: any
 ): void {
   const minMs = explicitHint ? 900 : 3500;
-  const clamped = Math.min(Math.max(waitMs, minMs), 60000);
-  modelKeyCooldowns.set(cooldownKey(apiKey, model), Date.now() + clamped);
+  const clamped = Math.min(Math.max(waitMs, minMs), 15 * 60_000);
+  const until = Date.now() + clamped;
+  modelKeyCooldowns.set(cooldownKey(apiKey, model), until);
+  const orgId = sourceErr ? extractOrgIdFromError(sourceErr) : null;
+  if (orgId) {
+    orgByKeyFingerprint.set(keyFingerprint(apiKey), orgId);
+    orgModelCooldowns.set(`${orgId}::${model}`, until);
+  }
 }
 
 function isAuthFailureError(err: any): boolean {
@@ -165,8 +221,18 @@ function isRequestTooLargeError(err: any): boolean {
     msg.includes('413') ||
     msg.includes('request too large') ||
     msg.includes('reduce your message') ||
-    (msg.includes('requested') && msg.includes('limit') && msg.includes('tpm'))
+    msg.includes('reduce max_tokens') ||
+    (msg.includes('requested') && msg.includes('limit') && (msg.includes('tpm') || msg.includes('otpm')))
   );
+}
+
+function extractRequestedLimitCeiling(err: any): number | null {
+  const msg = String(err?.message || '');
+  const limitMatch = msg.match(/\blimit\s+(\d+)\b/i);
+  if (!limitMatch) return null;
+  const limitVal = Number(limitMatch[1]);
+  if (!Number.isFinite(limitVal) || limitVal <= 0 || limitVal >= 20_000) return null;
+  return Math.max(400, Math.min(limitVal - 80, Math.floor(limitVal * 0.9)));
 }
 
 function isRateLimitOrSizeError(err: any): boolean {
@@ -187,7 +253,12 @@ function isRateLimitOrSizeError(err: any): boolean {
 
 function isAccountWideRateLimit(err: any): boolean {
   const msg = String(err?.message || '').toLowerCase();
+  // Groq includes "in organization `org_...`" on per-model limits ("Rate limit reached for model `...` in organization `org_...`").
+  if (/\bfor model\b/i.test(msg)) {
+    return false;
+  }
   return (
+    msg.includes('for organization') ||
     msg.includes('organization') ||
     msg.includes('org_') ||
     /\borg\s+(?:rate|limit|quota)\b/.test(msg) ||
@@ -251,25 +322,53 @@ function isRetryableTransient(err: any): boolean {
 }
 
 function parseRetryDelayMs(err: any): number {
-  const headerVal =
-    err?.headers?.get?.('retry-after') ??
-    err?.headers?.['retry-after'] ??
+  let headerDelayMs = 0;
+  const retryAfterMsRaw =
+    err?.headers?.get?.('retry-after-ms') ??
     err?.headers?.['retry-after-ms'];
-  if (headerVal) {
-    const num = Number(headerVal);
-    if (!Number.isNaN(num) && num > 0) {
-      return num > 100 ? num : num * 1000;
+  if (retryAfterMsRaw != null) {
+    const msNum = Number(retryAfterMsRaw);
+    if (Number.isFinite(msNum) && msNum > 0) {
+      headerDelayMs = msNum;
     }
   }
+
+  // HTTP Retry-After is ALWAYS in seconds (or an HTTP date), never milliseconds (e.g. "562" => 562s).
+  const retryAfterRaw =
+    err?.headers?.get?.('retry-after') ??
+    err?.headers?.['retry-after'];
+  if (retryAfterRaw != null) {
+    const secNum = Number(retryAfterRaw);
+    if (Number.isFinite(secNum) && secNum > 0) {
+      headerDelayMs = Math.max(headerDelayMs, secNum * 1000);
+    } else if (typeof retryAfterRaw === 'string') {
+      const parsedDate = Date.parse(retryAfterRaw);
+      if (Number.isFinite(parsedDate)) {
+        headerDelayMs = Math.max(headerDelayMs, Math.max(0, parsedDate - Date.now()));
+      }
+    }
+  }
+
+  let bodyDelayMs = 0;
   const msg = String(err?.message || '');
-  const match = msg.match(/try again in\s+([\d.]+)\s*(ms|s)\b/i);
-  if (match) {
-    const val = Number(match[1]);
-    if (!Number.isNaN(val)) {
-      return match[2].toLowerCase() === 'ms' ? val : val * 1000;
+  const durationMatch = msg.match(
+    /try again in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:([\d.]+)\s*(ms|s))?/i
+  );
+  if (durationMatch && (durationMatch[1] || durationMatch[2] || durationMatch[3])) {
+    const hours = Number(durationMatch[1] || 0);
+    const mins = Number(durationMatch[2] || 0);
+    const val = Number(durationMatch[3] || 0);
+    const unit = (durationMatch[4] || 's').toLowerCase();
+    const totalMs =
+      hours * 3_600_000 +
+      mins * 60_000 +
+      (unit === 'ms' ? val : val * 1000);
+    if (Number.isFinite(totalMs) && totalMs > 0) {
+      bodyDelayMs = totalMs;
     }
   }
-  return 0;
+
+  return Math.max(headerDelayMs, bodyDelayMs);
 }
 
 export class GroqProvider implements AIProviderAdapter {
@@ -338,8 +437,16 @@ export class GroqProvider implements AIProviderAdapter {
     }
     messages.push({ role: 'user', content: request.prompt });
 
-    // Never default to 8192 unless explicitly requested; reserving 8192 tokens blows 6K-8K TPM limits immediately
-    const requestedMaxTokens = Math.min(Math.max(request.maxTokens || 3200, 256), 8192);
+    // Keep Groq requests safely within 8,000 TPM ceilings based on estimated prompt size
+    const estPromptTokens = Math.ceil(
+      (request.prompt.length + (request.systemInstruction?.length || 0)) / 3.5
+    );
+    const tpmSafeCeiling = Math.max(1400, 7200 - estPromptTokens);
+    const requestedMaxTokens = Math.min(
+      Math.max(request.maxTokens || 3200, 256),
+      tpmSafeCeiling,
+      3600
+    );
 
     let lastError: any = null;
     let sawRateLimit = false;
@@ -361,7 +468,8 @@ export class GroqProvider implements AIProviderAdapter {
       maxTokensOverride?: number
     ): Promise<AIResponse> => {
       triedModels.add(model);
-      const groq = new Groq({ apiKey });
+      // Disable hidden SDK retries so cooldowns, OTPM shrinks, and key rotation run strictly under our deadline
+      const groq = new Groq({ apiKey, maxRetries: 0 });
       const controller = new AbortController();
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
       const isGptOssModel = model.startsWith('openai/gpt-oss-');
@@ -369,7 +477,8 @@ export class GroqProvider implements AIProviderAdapter {
         request.reasoningEffort === 'medium' || request.reasoningEffort === 'high'
           ? request.reasoningEffort
           : 'low';
-      const callPromise = groq.chat.completions.create(
+      const usageCtx = aiUsageContextStorage.getStore();
+      const rawCall: any = groq.chat.completions.create(
         {
           model,
           messages,
@@ -382,6 +491,17 @@ export class GroqProvider implements AIProviderAdapter {
         },
         { signal: controller.signal }
       );
+      const callPromise: Promise<any> =
+        rawCall && typeof rawCall.withResponse === 'function'
+          ? rawCall.withResponse().then((wrapped: any) => {
+              recordGroqRateLimitHeaders({
+                model,
+                keyLabel: keyFingerprint(apiKey),
+                headers: wrapped?.response?.headers,
+              });
+              return wrapped?.data ?? wrapped;
+            })
+          : rawCall;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutHandle = setTimeout(() => {
           controller.abort();
@@ -399,6 +519,14 @@ export class GroqProvider implements AIProviderAdapter {
         const finishReason =
           String(completion.choices?.[0]?.finish_reason || '').trim() || undefined;
         if (!text.trim()) {
+          if (usageCtx?.companyId) {
+            recordAiCallRetryOrRateLimit({
+              companyId: usageCtx.companyId,
+              model,
+              operation: request.operation || usageCtx.operation,
+              isRetry: true,
+            });
+          }
           throw new Error('Groq returned an empty response.');
         }
         return {
@@ -472,9 +600,15 @@ export class GroqProvider implements AIProviderAdapter {
           await new Promise(resolve => setTimeout(resolve, soonestCooldownMs + 250));
           executionPairs = cooledPairs.slice(0, 1);
         } else {
+          const isLongCooldown = soonestCooldownMs >= 60_000;
           const retrySec = Math.min(Math.max(Math.ceil(soonestCooldownMs / 1000), 3), 30);
+          const waitDisplay = isLongCooldown
+            ? `${Math.max(1, Math.ceil(soonestCooldownMs / 60_000))}m`
+            : `${retrySec}s`;
           throw new GroqRateLimitError(
-            `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
+            isLongCooldown
+              ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Switch models, configure GEMINI_API_KEY, or retry after reset.`
+              : `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
             retrySec,
             true
           );
@@ -491,6 +625,7 @@ export class GroqProvider implements AIProviderAdapter {
       for (let idx = 0; idx < pairs.length; idx++) {
         const { model, apiKey, kIdx } = pairs[idx];
         if (deadKeys.has(apiKey) || unavailableModels.has(model)) continue;
+        if (idx > 0 && getCooldownRemainingMs(apiKey, model) > 0) continue;
 
         const remaining = deadline - Date.now();
         if (remaining < 3500) {
@@ -505,13 +640,18 @@ export class GroqProvider implements AIProviderAdapter {
         const perModelTimeout = Math.max(3000, Math.min(maxPerAttempt, remaining - 400));
         const isBackupAttempt =
           Boolean(request.preferBackupModel) || model !== primaryModel || kIdx > 0;
+        const cachedCeiling = getCachedModelTokenCeiling(model);
         const baseMaxTokens = maxTokensCap
           ? Math.min(requestedMaxTokens, maxTokensCap)
           : requestedMaxTokens;
-        const effectiveMaxTokens =
+        const rateAdjustedMaxTokens =
           sawRateLimit && baseMaxTokens > 2200
             ? Math.min(baseMaxTokens, 2200)
             : baseMaxTokens;
+        const effectiveMaxTokens =
+          cachedCeiling !== null
+            ? Math.max(256, Math.min(rateAdjustedMaxTokens, cachedCeiling))
+            : rateAdjustedMaxTokens;
 
         try {
           return await runCall(apiKey, model, true, perModelTimeout, isBackupAttempt, effectiveMaxTokens);
@@ -561,11 +701,22 @@ export class GroqProvider implements AIProviderAdapter {
             continue;
           }
 
-          // 4. 413 / per-request TPM exceeded: shrink max_tokens once immediately
+          // 4. 413 / per-request TPM or OTPM exceeded: cache reported ceiling and shrink max_tokens once immediately
           let activeErr: any = err;
-          if (isRequestTooLargeError(activeErr) && effectiveMaxTokens > 1500) {
+          const parsedCeiling = extractRequestedLimitCeiling(activeErr);
+          if (parsedCeiling !== null) {
+            setCachedModelTokenCeiling(model, parsedCeiling);
+          }
+          const shouldShrinkTokens =
+            isRequestTooLargeError(activeErr) &&
+            (effectiveMaxTokens > 1500 ||
+              (parsedCeiling !== null && effectiveMaxTokens > parsedCeiling));
+          if (shouldShrinkTokens) {
             const remCompact = deadline - Date.now();
             if (remCompact > 4500) {
+              const defaultShrink = Math.max(1000, Math.min(1500, Math.floor(effectiveMaxTokens * 0.55)));
+              const compactMaxTokens =
+                parsedCeiling !== null ? Math.max(400, Math.min(defaultShrink, parsedCeiling)) : defaultShrink;
               try {
                 return await runCall(
                   apiKey,
@@ -573,7 +724,7 @@ export class GroqProvider implements AIProviderAdapter {
                   true,
                   Math.min(12000, remCompact - 500),
                   isBackupAttempt,
-                  Math.max(1000, Math.min(1500, Math.floor(effectiveMaxTokens * 0.55)))
+                  compactMaxTokens
                 );
               } catch (compactErr: any) {
                 lastError = compactErr;
@@ -582,14 +733,27 @@ export class GroqProvider implements AIProviderAdapter {
             }
           }
 
-          // 5. 429 Rate limit: respect Retry-After and avoid flooding the same account across multiple retries
+          // 5. 429 Rate limit: record headers/TPD stats, respect Retry-After, and avoid flooding exhausted same-org models
           if (isRateLimitOrSizeError(activeErr)) {
             sawRateLimit = true;
+            const usageCtxErr = aiUsageContextStorage.getStore();
+            recordGroqRateLimitHeaders({
+              model,
+              keyLabel: keyFingerprint(apiKey),
+              headers: activeErr?.headers,
+              errorMessage: String(activeErr?.message || ''),
+            });
+            recordAiCallRetryOrRateLimit({
+              companyId: usageCtxErr?.companyId,
+              model,
+              operation: request.operation || usageCtxErr?.operation,
+              is429: true,
+            });
             const waitHint = parseRetryDelayMs(activeErr);
             if (waitHint > 0) {
               minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint);
             }
-            setModelKeyCooldown(apiKey, model, waitHint || 6500, waitHint > 0);
+            setModelKeyCooldown(apiKey, model, waitHint || 6500, waitHint > 0, activeErr);
             // Do not treat another model on the exact same account as a fallback when error explicitly flags org/account limit
             if (isAccountWideRateLimit(activeErr)) {
               sawAccountWideRateLimit = true;
@@ -600,7 +764,7 @@ export class GroqProvider implements AIProviderAdapter {
             continue;
           }
 
-          // 6. 502 / 503 / 504 / Timeout: switch immediately on timeout when other models/keys remain; bounded backoff for fast 502/503s
+          // 6. 502 / 503 / 504 / Timeout: switch immediately on timeout when other models/keys remain; bounded backoff with jitter for fast 502/503s
           if (isRetryableTransient(activeErr)) {
             const timedOut = isTimeoutError(activeErr);
             if (timedOut) {
@@ -610,11 +774,19 @@ export class GroqProvider implements AIProviderAdapter {
               }
             }
             if (transientRetriesUsed < 2) {
-              const backoffMs = 450 * Math.pow(2, transientRetriesUsed);
+              const jitterMs = Math.floor(Math.random() * 180);
+              const backoffMs = 450 * Math.pow(2, transientRetriesUsed) + jitterMs;
               const remRetry = deadline - Date.now();
               const minBudgetForRetry = timedOut ? 9000 : 5000;
               if (remRetry > backoffMs + minBudgetForRetry) {
                 transientRetriesUsed++;
+                const usageCtxRetry = aiUsageContextStorage.getStore();
+                recordAiCallRetryOrRateLimit({
+                  companyId: usageCtxRetry?.companyId,
+                  model,
+                  operation: request.operation || usageCtxRetry?.operation,
+                  isRetry: true,
+                });
                 await new Promise(resolve => setTimeout(resolve, backoffMs));
                 try {
                   return await runCall(
@@ -632,7 +804,7 @@ export class GroqProvider implements AIProviderAdapter {
                     sawRateLimit = true;
                     const waitHint2 = parseRetryDelayMs(err2);
                     if (waitHint2 > 0) minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint2);
-                    setModelKeyCooldown(apiKey, model, waitHint2 || 6500, waitHint2 > 0);
+                    setModelKeyCooldown(apiKey, model, waitHint2 || 6500, waitHint2 > 0, err2);
                   } else if (isModelUnavailableError(err2)) {
                     sawModelUnavailableError = true;
                     unavailableModels.add(model);
@@ -698,10 +870,10 @@ export class GroqProvider implements AIProviderAdapter {
         soonestPoolPair &&
         Number.isFinite(briefWaitMs) &&
         briefWaitMs > 0 &&
-        briefWaitMs <= 6500 &&
+        briefWaitMs <= 10_000 &&
         remBudget > briefWaitMs + 5000
       ) {
-        await new Promise(resolve => setTimeout(resolve, Math.min(briefWaitMs + 300, 6800)));
+        await new Promise(resolve => setTimeout(resolve, Math.min(briefWaitMs + 650, 10_800)));
         const remAfterWait = deadline - Date.now();
         if (remAfterWait >= 4500) {
           try {
@@ -711,7 +883,7 @@ export class GroqProvider implements AIProviderAdapter {
               true,
               Math.min(20000, remAfterWait - 400),
               true,
-              Math.min(requestedMaxTokens, 2000)
+              Math.min(requestedMaxTokens, Math.max(1200, tpmSafeCeiling - 400), 2000)
             );
           } catch (retryErr: any) {
             lastError = retryErr;
@@ -739,25 +911,47 @@ export class GroqProvider implements AIProviderAdapter {
       throw new GroqAuthError('Groq API authentication failed. Please check GROQ_API_KEY.');
     }
 
-    if (unavailableModels.size >= modelsToTry.length) {
+    if (modelsToTry.every(m => unavailableModels.has(m))) {
       throw new GroqModelUnavailableError(
-        `Configured Groq model(s) unavailable (${Array.from(unavailableModels).join(', ') || primaryModel}). Check model configuration.`,
-        Array.from(unavailableModels),
+        `Configured Groq model(s) unavailable (${modelsToTry.join(', ') || primaryModel}). Check model configuration.`,
+        modelsToTry.filter(m => unavailableModels.has(m)),
         backupAlreadyAttempted
       );
     }
 
     if (sawRateLimit || isRateLimitOrSizeError(lastError) || (sawModelUnavailableError && cooledPairs.length > 0)) {
-      const soonestCooledMs =
-        cooledPairs.length > 0
-          ? getCooldownRemainingMs(cooledPairs[0].apiKey, cooledPairs[0].model)
-          : Number.POSITIVE_INFINITY;
-      const effectiveWaitMs = Math.min(minSuggestedWaitMs, soonestCooledMs);
+      let soonestCooledMs = Number.POSITIVE_INFINITY;
+      for (const pair of allPairs) {
+        if (unavailableModels.has(pair.model) || deadKeys.has(pair.apiKey)) continue;
+        const remMs = getCooldownRemainingMs(pair.apiKey, pair.model);
+        if (remMs > 0 && remMs < soonestCooledMs) {
+          soonestCooledMs = remMs;
+        }
+      }
+      for (const htModel of highTpmModels) {
+        if (unavailableModels.has(htModel)) continue;
+        for (const key of orderedKeys) {
+          if (deadKeys.has(key)) continue;
+          const remMs = getCooldownRemainingMs(key, htModel);
+          if (remMs > 0 && remMs < soonestCooledMs) {
+            soonestCooledMs = remMs;
+          }
+        }
+      }
+      const effectiveWaitMs = Number.isFinite(minSuggestedWaitMs)
+        ? Math.min(minSuggestedWaitMs, soonestCooledMs)
+        : soonestCooledMs;
+      const isLongQuotaReset = Number.isFinite(effectiveWaitMs) && effectiveWaitMs >= 60_000;
       const retryAfterSec = Number.isFinite(effectiveWaitMs) && effectiveWaitMs > 0
-        ? Math.min(Math.max(Math.ceil(effectiveWaitMs / 1000), 3), 30)
+        ? Math.min(Math.max(Math.ceil(effectiveWaitMs / 1000), 3), 120)
         : 6;
+      const waitDisplay = isLongQuotaReset
+        ? `${Math.max(1, Math.ceil(effectiveWaitMs / 60_000))}m`
+        : `${retryAfterSec}s`;
       throw new GroqRateLimitError(
-        backupAlreadyAttempted
+        isLongQuotaReset
+          ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Switch models, configure GEMINI_API_KEY, or retry after reset.`
+          : backupAlreadyAttempted
           ? `Groq Cloud rate limit reached across primary and secondary models. Please retry in ${retryAfterSec}s.`
           : `Groq Cloud rate limit reached. Please retry in ${retryAfterSec}s.`,
         retryAfterSec,

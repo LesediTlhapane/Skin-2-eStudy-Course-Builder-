@@ -137,20 +137,22 @@ export const STATIC_MODEL_REGISTRY: AIModelMeta[] = [
     enabledForCopilot: true,
   },
   {
-    id: 'qwen/qwen3-32b',
+    id: 'qwen/qwen3.8-27b',
     provider: 'groq',
-    displayName: 'Qwen 3 32B (Groq)',
+    displayName: 'Qwen 3.8 27B (Groq Separate Quota)',
     description:
-      'Fast 32B reasoning and structured JSON model on Groq LPU.',
+      'Active 27B reasoning and structured JSON model on Groq with its own quota pool.',
     contextWindow: 131072,
     enabledForCourseGeneration: true,
     enabledForCopilot: true,
+    recommendedBadge: 'Quota Failover',
   },
 ];
 
-const VALID_GROQ_MODEL_IDS = new Set(
-  STATIC_MODEL_REGISTRY.filter(m => m.provider === 'groq').map(m => m.id)
-);
+const VALID_GROQ_MODEL_IDS = new Set([
+  ...STATIC_MODEL_REGISTRY.filter(m => m.provider === 'groq').map(m => m.id),
+  'qwen/qwen3-32b',
+]);
 
 export function isDeprecatedModelId(modelId?: string | null): boolean {
   const normalized = String(modelId || '').trim();
@@ -286,6 +288,7 @@ export function validateModelSelection(provider: AIProvider, requestedModel?: st
 }
 
 export const HIGH_TPM_GROQ_FALLBACK_MODELS = [
+  'qwen/qwen3.8-27b',
   'meta-llama/llama-4-scout-17b-16e-instruct',
   'llama-3.3-70b-versatile',
 ] as const;

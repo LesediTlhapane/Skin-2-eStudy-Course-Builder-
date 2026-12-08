@@ -286,7 +286,9 @@ describe('Course Creation Quality Engine & Pedagogical Benchmark Tests', () => {
     expect(totalItemWeight).toBe(100);
     const mcq = normalizedAssessments.items[0];
     expect(mcq.options).toEqual(['Alpha', 'Beta', 'Gamma', 'Delta']);
-    expect(mcq.correctIndices).toEqual([0]);
+    // Requirement H: out-of-range key [99] without a matching modelAnswer is NOT blindly fabricated as [0]
+    expect(mcq.correctIndices).toEqual([]);
+    expect(mcq.needsAiRepair).toBe(true);
 
     const normalizedLesson = normalizeLessonContentOutput(
       {

@@ -1,11 +1,15 @@
 import type {
   AssessmentValidationSummary,
   CourseProject,
+  CourseReadinessSummary,
   DurationValidationSummary,
   QAIssueItem,
+  ReadinessPillarScore,
+  SeverityTier,
   SourceVerificationSummary,
   WorkflowStage,
 } from '../types.js';
+import { getCachedCourseReadiness } from './validationCache.js';
 import {
   computeFullAlignmentReport,
   detectOutcomeGrammarIssues,
@@ -1223,3 +1227,214 @@ export function runPreExportCompletenessCheck(
     summary,
   };
 }
+
+export function classifyIssueTier(issue: QAIssueItem): SeverityTier {
+  if (issue.tier) return issue.tier;
+  if (issue.severity === 'blocking') return 'critical';
+  if (issue.severity === 'info') return 'advisory';
+  if (
+    issue.id === 'warn-unverified-sources' ||
+    issue.id === 'warn-sme-review-claims' ||
+    issue.id === 'warn-missing-diagnostics' ||
+    issue.id === 'warn-missing-workplace-need' ||
+    issue.id === 'warn-missing-root-cause-analysis' ||
+    issue.id === 'warn-missing-audience-readiness' ||
+    issue.id === 'warn-missing-ai-readiness' ||
+    issue.id === 'warn-duration-variance' ||
+    issue.prioritySeverity === 'low'
+  ) {
+    return 'advisory';
+  }
+  return 'warning';
+}
+
+function withTier(issue: QAIssueItem): QAIssueItem {
+  const tier = classifyIssueTier(issue);
+  return issue.tier === tier ? issue : { ...issue, tier };
+}
+
+function mapIssueToPillarId(issue: QAIssueItem): string {
+  const id = issue.id;
+  if (issue.stage === 1) {
+    if (
+      id.includes('source') ||
+      id.includes('conflict') ||
+      id.includes('empty-source-register')
+    ) {
+      return 'source_grounding';
+    }
+    return 'brief_metadata';
+  }
+  if (issue.stage === 2) {
+    if (id.includes('duration')) return 'duration_reconciliation';
+    return 'curriculum_coverage';
+  }
+  if (issue.stage === 3) {
+    return 'learning_outcomes';
+  }
+  if (issue.stage === 4) {
+    if (
+      id.includes('mcq-key') ||
+      id.includes('mcq-quality') ||
+      id.includes('dup-assessment') ||
+      id.includes('facilitator-separation-ass') ||
+      id.includes('placeholder-content-ass')
+    ) {
+      return 'assessment_integrity';
+    }
+    return 'assessment_alignment';
+  }
+  if (issue.stage === 5) {
+    if (id.startsWith('warn-acc-') || id === 'warn-lms-output-readiness') {
+      return 'accessibility_lms';
+    }
+    if (
+      id.startsWith('crit-') ||
+      id.startsWith('blk-unsupported') ||
+      id.includes('popia') ||
+      id.includes('pepuda') ||
+      id.includes('legal-disclaimer') ||
+      id.includes('statute') ||
+      id.includes('unverified-stat') ||
+      id.includes('unsupported-framework') ||
+      id.includes('ai-ethics') ||
+      id.includes('inline-citation')
+    ) {
+      return 'technical_statutory';
+    }
+    if (
+      id === 'blk-incomplete-content' ||
+      id === 'warn-partial-lessons' ||
+      id === 'warn-orphan-content-modules' ||
+      id.includes('placeholder-content')
+    ) {
+      return 'content_completeness';
+    }
+    return 'instructional_depth';
+  }
+  return 'accessibility_lms';
+}
+
+export function evaluateCourseReadiness(project: CourseProject): CourseReadinessSummary {
+  const dataSignature = computeCourseDataSignature(project);
+  const { result } = getCachedCourseReadiness(dataSignature, () => {
+    const audit = runStructuralAndConsistencyAudit(project);
+    const taggedBlockers = audit.blockingErrors.map(withTier);
+    const taggedOther = [...audit.warnings, ...audit.informationalFeedback].map(withTier);
+    const warnings = taggedOther.filter(i => classifyIssueTier(i) === 'warning');
+    const advisories = taggedOther.filter(i => classifyIssueTier(i) === 'advisory');
+
+    const pillarDefs: Array<{ id: string; label: string; weight: number }> = [
+      { id: 'brief_metadata', label: 'Course Brief & Metadata', weight: 8 },
+      { id: 'source_grounding', label: 'Source Grounding & Credibility', weight: 8 },
+      { id: 'curriculum_coverage', label: 'Curriculum Coverage & Sequencing', weight: 10 },
+      { id: 'learning_outcomes', label: 'Learning Outcomes Quality', weight: 10 },
+      { id: 'assessment_alignment', label: 'Assessment Structure & Alignment', weight: 12 },
+      { id: 'assessment_integrity', label: 'Assessment Item Integrity', weight: 10 },
+      { id: 'content_completeness', label: 'Stage 5 Content Completeness', weight: 12 },
+      { id: 'instructional_depth', label: 'Instructional Depth & Anti-Repetition', weight: 10 },
+      { id: 'technical_statutory', label: 'Technical, Statutory & Accuracy Controls', weight: 8 },
+      { id: 'duration_reconciliation', label: 'Duration Reconciliation', weight: 6 },
+      { id: 'accessibility_lms', label: 'Accessibility & LMS Export Readiness', weight: 6 },
+    ];
+
+    const grouped = new Map<
+      string,
+      { blockers: QAIssueItem[]; warnings: QAIssueItem[]; advisories: QAIssueItem[] }
+    >();
+    for (const def of pillarDefs) {
+      grouped.set(def.id, { blockers: [], warnings: [], advisories: [] });
+    }
+
+    for (const b of taggedBlockers) {
+      const pid = mapIssueToPillarId(b);
+      grouped.get(pid)?.blockers.push(b);
+    }
+    for (const w of warnings) {
+      const pid = mapIssueToPillarId(w);
+      grouped.get(pid)?.warnings.push(w);
+    }
+    for (const a of advisories) {
+      const pid = mapIssueToPillarId(a);
+      grouped.get(pid)?.advisories.push(a);
+    }
+
+    const pillars: ReadinessPillarScore[] = pillarDefs.map(def => {
+      const bucket = grouped.get(def.id)!;
+      const bCount = bucket.blockers.length;
+      const wCount = bucket.warnings.length;
+      const aCount = bucket.advisories.length;
+
+      let score = 100;
+      if (bCount > 0) {
+        score = Math.max(20, Math.min(75, 78 - bCount * 16 - wCount * 5));
+      } else if (wCount > 0) {
+        score = Math.max(76, 98 - wCount * 7);
+      }
+
+      const status: ReadinessPillarScore['status'] =
+        bCount > 0 ? 'blocked' : wCount > 0 ? 'warning' : 'pass';
+
+      const summary =
+        bCount > 0
+          ? `${bCount} critical blocker(s): ${bucket.blockers[0].rule}`
+          : wCount > 0
+          ? `${wCount} non-blocking warning(s): ${bucket.warnings[0].rule}`
+          : aCount > 0
+          ? `Pass (${aCount} optional advisory note(s))`
+          : '100% verified pass';
+
+      return {
+        id: def.id,
+        label: def.label,
+        weight: def.weight,
+        score,
+        status,
+        blockersCount: bCount,
+        warningsCount: wCount,
+        advisoriesCount: aCount,
+        summary,
+      };
+    });
+
+    const totalWeight = pillarDefs.reduce((s, d) => s + d.weight, 0);
+    const weightedRaw =
+      totalWeight > 0
+        ? Math.round(pillars.reduce((s, p) => s + (p.score * p.weight) / totalWeight, 0))
+        : 100;
+
+    const progressionReady = taggedBlockers.length === 0;
+    const publicationReady100 = taggedBlockers.length === 0 && warnings.length === 0;
+
+    const overallPercent =
+      taggedBlockers.length > 0
+        ? Math.min(94, weightedRaw)
+        : warnings.length > 0
+        ? Math.min(99, weightedRaw)
+        : 100;
+
+    const explanation =
+      taggedBlockers.length > 0
+        ? `Blocked (${overallPercent}%): ${taggedBlockers.length} critical blocker(s) must be resolved before progressing or publishing. Warnings (${warnings.length}) and advisories (${advisories.length}) never block progression.`
+        : warnings.length > 0
+        ? `Ready to progress (${overallPercent}%): 0 critical blockers. ${warnings.length} non-blocking warning(s) remain if targeting 100% polish.`
+        : advisories.length > 0
+        ? `100% publication-ready (0 blockers, 0 warnings; ${advisories.length} optional advisory note(s)).`
+        : '100% publication-ready across all 11 quality pillars.';
+
+    return {
+      dataSignature,
+      overallPercent,
+      progressionReady,
+      publicationReady100,
+      blockers: taggedBlockers,
+      warnings,
+      advisories,
+      pillars,
+      explanation,
+    };
+  });
+
+  return result;
+}
+

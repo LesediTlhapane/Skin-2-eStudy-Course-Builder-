@@ -5,7 +5,71 @@ import type {
   AssessmentItem,
   CourseProject,
   LearningOutcome,
+  RepairStrategy,
+  SeverityTier,
 } from '../types.js';
+
+function normalizeStemWords(text: string): string[] {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(w => w.length >= 3);
+}
+
+export function computeStemSimilarity(textA: string, textB: string): number {
+  const aWords = normalizeStemWords(textA);
+  const bWords = normalizeStemWords(textB);
+  if (aWords.length < 4 || bWords.length < 4) {
+    const na = aWords.join(' ');
+    const nb = bWords.join(' ');
+    return na.length >= 12 && na === nb ? 1 : 0;
+  }
+  const setA = new Set(aWords);
+  const setB = new Set(bWords);
+  let shared = 0;
+  for (const w of setA) {
+    if (setB.has(w)) shared++;
+  }
+  const union = new Set([...setA, ...setB]).size;
+  return union > 0 ? shared / union : 0;
+}
+
+export function detectAnswerKeyContradiction(item: AssessmentItem): string | undefined {
+  if (item.type !== 'mcq' && item.type !== 'multi_response') return undefined;
+  const opts = Array.isArray(item.options) ? item.options : [];
+  const keys = Array.isArray(item.correctIndices) ? item.correctIndices : [];
+  if (opts.length < 2 || keys.length === 0) return undefined;
+  if (keys.some(k => !Number.isInteger(k) || k < 0 || k >= opts.length)) return undefined;
+
+  const modelAns = String(item.modelAnswer || '').trim();
+  const expl = String(item.explanation || '').trim();
+  const combined = `${modelAns}\n${expl}`;
+  if (!combined.trim()) return undefined;
+
+  // Check explicit "Option X is correct" / "Answer: Option X" citations
+  const letterMatch = combined.match(
+    /\b(?:option|choice|answer)\s*[:#-]?\s*([A-F])\b(?:\s+is\s+(?:the\s+)?correct|\b)/i
+  );
+  if (letterMatch) {
+    const citedLetter = letterMatch[1].toUpperCase();
+    const citedIdx = citedLetter.charCodeAt(0) - 65;
+    if (citedIdx >= 0 && citedIdx < opts.length && !keys.includes(citedIdx)) {
+      const keyedLetters = keys.map(k => String.fromCharCode(65 + k)).join(', ');
+      return `Model answer/explanation references Option ${citedLetter}, which contradicts keyed correctIndices [${keyedLetters}].`;
+    }
+  }
+
+  return undefined;
+}
+
+function annotateFlag(
+  flag: AlignmentFlag,
+  tier: SeverityTier,
+  repairStrategy: RepairStrategy
+): AlignmentFlag {
+  return { ...flag, tier, repairStrategy };
+}
 
 const VAGUE_VERBS_REGEX =
   /\b(understand|know about|learn about|be aware of|appreciate|familiarise with|familiarize with)\b/i;
@@ -190,13 +254,19 @@ export function computeClientAlignmentFlags(
   for (const out of allOutcomes) {
     const mapped = items.filter(it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id));
     if (mapped.length === 0) {
-      flags.push({
-        id: `flag-unassessed-${out.id}`,
-        severity: 'critical',
-        category: 'unassessed_outcome',
-        message: `${out.code} ("${out.statement.slice(0, 65)}...") has no mapped assessment evidence.`,
-        targetId: out.id,
-      });
+      flags.push(
+        annotateFlag(
+          {
+            id: `flag-unassessed-${out.id}`,
+            severity: 'critical',
+            category: 'unassessed_outcome',
+            message: `${out.code} ("${out.statement.slice(0, 65)}...") has no mapped assessment evidence.`,
+            targetId: out.id,
+          },
+          'critical',
+          'deterministic'
+        )
+      );
     } else {
       const expectsPractical = HIGHER_ORDER_BLOOM.has(out.bloomLevel);
       const hasPractical = mapped.some(
@@ -205,13 +275,19 @@ export function computeClientAlignmentFlags(
           PRACTICAL_ASSESSMENT_TYPES.has(it.type)
       );
       if (expectsPractical && !hasPractical && mapped.every(it => it.assessmentDomain === 'knowledge')) {
-        flags.push({
-          id: `flag-recall-${out.id}`,
-          severity: 'warning',
-          category: 'recall_when_practical_expected',
-          message: `${out.code} (${out.bloomLevel}) is only tested by knowledge-domain items; include a practical task, scenario, or competency demonstration.`,
-          targetId: out.id,
-        });
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-recall-${out.id}`,
+              severity: 'warning',
+              category: 'recall_when_practical_expected',
+              message: `${out.code} (${out.bloomLevel}) is only tested by knowledge-domain items; include a practical task, scenario, or competency demonstration.`,
+              targetId: out.id,
+            },
+            'warning',
+            'ai_item_repair'
+          )
+        );
       }
 
       if (expectsPractical && hasPractical) {
@@ -219,39 +295,82 @@ export function computeClientAlignmentFlags(
           it => (!it.rubric || it.rubric.length === 0) && !it.markingGuide?.trim()
         );
         if (lacksRubricOrGuide) {
-          flags.push({
-            id: `flag-competence-evidence-${out.id}`,
-            severity: 'warning',
-            category: 'insufficient_competence_evidence',
-            message: `${out.code} expects applied competence, but its mapped assessments lack evaluation rubrics or marking criteria.`,
-            targetId: out.id,
-          });
+          flags.push(
+            annotateFlag(
+              {
+                id: `flag-competence-evidence-${out.id}`,
+                severity: 'warning',
+                category: 'insufficient_competence_evidence',
+                message: `${out.code} expects applied competence, but its mapped assessments lack evaluation rubrics or marking criteria.`,
+                targetId: out.id,
+              },
+              'warning',
+              'deterministic'
+            )
+          );
         }
+      }
+    }
+  }
+
+  // Detect duplicate or near-duplicate questions across Stage 4 items
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      const a = items[i];
+      const b = items[j];
+      const sim = computeStemSimilarity(a.promptOrQuestion || '', b.promptOrQuestion || '');
+      if (sim >= 0.78) {
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-dup-question-${b.id}`,
+              severity: 'critical',
+              category: 'duplicate_question',
+              message: `Assessment "${b.title}" duplicates or closely repeats "${a.title}" (${Math.round(sim * 100)}% overlap).`,
+              targetId: b.id,
+            },
+            'critical',
+            'ai_item_repair'
+          )
+        );
+        break;
       }
     }
   }
 
   for (const item of items) {
     if (!item.outcomeIds || item.outcomeIds.length === 0) {
-      flags.push({
-        id: `flag-unmapped-${item.id}`,
-        severity: 'warning',
-        category: 'uncovered_assessment',
-        message: `Assessment "${item.title}" is not mapped to any learning outcome.`,
-        targetId: item.id,
-      });
+      flags.push(
+        annotateFlag(
+          {
+            id: `flag-unmapped-${item.id}`,
+            severity: 'warning',
+            category: 'uncovered_assessment',
+            message: `Assessment "${item.title}" is not mapped to any learning outcome.`,
+            targetId: item.id,
+          },
+          'warning',
+          'deterministic'
+        )
+      );
     } else {
       const invalidRefs = (Array.isArray(item.outcomeIds) ? item.outcomeIds : []).filter(
         id => !outcomeIdSet.has(id)
       );
       if (invalidRefs.length > 0) {
-        flags.push({
-          id: `flag-invalid-ref-${item.id}`,
-          severity: 'critical',
-          category: 'uncovered_assessment',
-          message: `Assessment "${item.title}" links to removed outcome IDs.`,
-          targetId: item.id,
-        });
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-invalid-ref-${item.id}`,
+              severity: 'critical',
+              category: 'uncovered_assessment',
+              message: `Assessment "${item.title}" links to removed outcome IDs.`,
+              targetId: item.id,
+            },
+            'critical',
+            'deterministic'
+          )
+        );
       }
     }
 
@@ -261,15 +380,42 @@ export function computeClientAlignmentFlags(
       const hasOutOfRangeKey = keys.some(
         idx => !Number.isInteger(idx) || idx < 0 || idx >= opts.length
       );
+      const hasPlaceholderOpt = opts.some(o =>
+        /^(?:option\s+[a-d]|apply the verified standard operating procedure)$/i.test(String(o || '').trim())
+      );
+
       if (opts.length < 2 || keys.length === 0 || hasOutOfRangeKey) {
-        flags.push({
-          id: `flag-key-${item.id}`,
-          severity: 'critical',
-          category: 'ambiguous_item',
-          message: `Assessment "${item.title}" has missing options (<2), no answer key, or an out-of-range correct index.`,
-          targetId: item.id,
-        });
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-key-${item.id}`,
+              severity: 'critical',
+              category: 'ambiguous_item',
+              message: `Assessment "${item.title}" has missing options (<2), no answer key, or an out-of-range correct index.`,
+              targetId: item.id,
+            },
+            'critical',
+            'ai_item_repair'
+          )
+        );
       } else {
+        const keyMismatch = detectAnswerKeyContradiction(item);
+        if (keyMismatch) {
+          flags.push(
+            annotateFlag(
+              {
+                id: `flag-key-mismatch-${item.id}`,
+                severity: 'critical',
+                category: 'answer_key_mismatch',
+                message: `Assessment "${item.title}": ${keyMismatch}`,
+                targetId: item.id,
+              },
+              'critical',
+              'ai_item_repair'
+            )
+          );
+        }
+
         const normalizedOpts = opts.map(o => String(o || '').trim().toLowerCase()).filter(Boolean);
         const hasDuplicateOpts =
           normalizedOpts.length !== opts.length ||
@@ -277,34 +423,52 @@ export function computeClientAlignmentFlags(
         const hasGiveawayOpt = opts.some(o =>
           /\b(all of the above|none of the above|all the above|none the above)\b/i.test(String(o || ''))
         );
-        if (hasDuplicateOpts) {
-          flags.push({
-            id: `flag-dup-opts-${item.id}`,
-            severity: 'warning',
-            category: 'weak_distractors',
-            message: `Assessment "${item.title}" contains blank or duplicate answer options.`,
-            targetId: item.id,
-          });
+        if (hasDuplicateOpts || hasPlaceholderOpt) {
+          flags.push(
+            annotateFlag(
+              {
+                id: `flag-dup-opts-${item.id}`,
+                severity: 'warning',
+                category: 'weak_distractors',
+                message: `Assessment "${item.title}" contains blank, placeholder, or duplicate answer options.`,
+                targetId: item.id,
+              },
+              'warning',
+              'ai_item_repair'
+            )
+          );
         } else if (opts.length < 4 || hasGiveawayOpt) {
-          flags.push({
-            id: `flag-weak-distractors-${item.id}`,
-            severity: 'warning',
-            category: 'weak_distractors',
-            message: `Assessment "${item.title}" should use at least 4 plausible options without "all/none of the above" giveaways.`,
-            targetId: item.id,
-          });
+          flags.push(
+            annotateFlag(
+              {
+                id: `flag-weak-distractors-${item.id}`,
+                severity: 'warning',
+                category: 'weak_distractors',
+                message: `Assessment "${item.title}" should use at least 4 plausible options without "all/none of the above" giveaways.`,
+                targetId: item.id,
+              },
+              'warning',
+              'ai_item_repair'
+            )
+          );
         }
       }
     }
 
     if (!item.modelAnswer?.trim() && !item.markingGuide?.trim()) {
-      flags.push({
-        id: `flag-evidence-${item.id}`,
-        severity: 'warning',
-        category: 'missing_evidence',
-        message: `Assessment "${item.title}" is missing a model answer or marking guide.`,
-        targetId: item.id,
-      });
+      flags.push(
+        annotateFlag(
+          {
+            id: `flag-evidence-${item.id}`,
+            severity: 'warning',
+            category: 'missing_evidence',
+            message: `Assessment "${item.title}" is missing a model answer or marking guide.`,
+            targetId: item.id,
+          },
+          'warning',
+          'ai_item_repair'
+        )
+      );
     }
   }
 
@@ -411,41 +575,48 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
       /mapped\s*[–-]\s*imported directly/i.test(covText) ||
       /imported directly from uploaded word template/i.test(covText)
     ) {
-      flags.push({
-        id: `flag-unverified-import-${cov.id}`,
-        severity: 'critical',
-        category: 'unverified_import_mapping',
-        message: `Coverage mapping for "${cov.originalTopic}" uses unverified template import marker ("${(cov.notes || cov.mappedLocation || '').slice(0, 80)}").`,
-        targetId: cov.id,
-      });
+      flags.push(
+        annotateFlag(
+          {
+            id: `flag-unverified-import-${cov.id}`,
+            severity: 'critical',
+            category: 'unverified_import_mapping',
+            message: `Coverage mapping for "${cov.originalTopic}" uses unverified template import marker ("${(cov.notes || cov.mappedLocation || '').slice(0, 80)}").`,
+            targetId: cov.id,
+          },
+          'critical',
+          'deterministic'
+        )
+      );
     }
   }
 
   // Resolve lesson -> outcome links without silent courseOutcome fallback on unmapped lessons
   const lessonMappedOutcomes = new Map<string, string[]>();
+  const stubMappedOutcomes = new Map<string, string[]>();
   const explicitSignatures = new Map<string, string[]>();
 
   for (const node of lessonNodes) {
+    const fallbackSameMod = moduleOutcomes
+      .filter(mo => mo.moduleId === node.moduleId)
+      .map(mo => mo.id);
+    const validExplicit =
+      node.explicitOutcomeIds !== undefined
+        ? Array.from(new Set(node.explicitOutcomeIds.filter(id => outcomeIdSet.has(id))))
+        : fallbackSameMod;
+
     if (node.needsAuthoring) {
       lessonMappedOutcomes.set(node.id, []);
+      stubMappedOutcomes.set(node.id, validExplicit);
       continue;
     }
-    if (node.explicitOutcomeIds !== undefined) {
-      const validExplicit = Array.from(
-        new Set(node.explicitOutcomeIds.filter(id => outcomeIdSet.has(id)))
-      );
-      lessonMappedOutcomes.set(node.id, validExplicit);
-      if (validExplicit.length > 0) {
-        const sig = [...validExplicit].sort().join('|');
-        const list = explicitSignatures.get(sig) || [];
-        list.push(node.id);
-        explicitSignatures.set(sig, list);
-      }
-    } else {
-      const sameModuleOutcomes = moduleOutcomes
-        .filter(mo => mo.moduleId === node.moduleId)
-        .map(mo => mo.id);
-      lessonMappedOutcomes.set(node.id, sameModuleOutcomes);
+
+    lessonMappedOutcomes.set(node.id, validExplicit);
+    if (node.explicitOutcomeIds !== undefined && validExplicit.length > 0) {
+      const sig = [...validExplicit].sort().join('|');
+      const list = explicitSignatures.get(sig) || [];
+      list.push(node.id);
+      explicitSignatures.set(sig, list);
     }
   }
 
@@ -455,13 +626,19 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
     for (const [, lessonIds] of explicitSignatures.entries()) {
       if (lessonIds.length > 3) {
         boilerplateCount += 1;
-        flags.push({
-          id: `flag-boilerplate-mapping-${boilerplateCount}`,
-          severity: 'warning',
-          category: 'boilerplate_mapping',
-          message: `${lessonIds.length} lessons share an identical boilerplate outcome mapping; map each lesson specifically to the outcomes it genuinely teaches.`,
-          targetId: lessonIds[0],
-        });
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-boilerplate-mapping-${boilerplateCount}`,
+              severity: 'warning',
+              category: 'boilerplate_mapping',
+              message: `${lessonIds.length} lessons share an identical boilerplate outcome mapping; map each lesson specifically to the outcomes it genuinely teaches.`,
+              targetId: lessonIds[0],
+            },
+            'warning',
+            'deterministic'
+          )
+        );
       }
     }
   }
@@ -471,22 +648,34 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
     const linked = lessonMappedOutcomes.get(node.id) || [];
     if (node.needsAuthoring) {
       unmappedLessonIds.push(node.id);
-      flags.push({
-        id: `flag-unauthored-lesson-${node.id}`,
-        severity: 'warning',
-        category: 'orphan_lesson',
-        message: `Lesson/stub "${node.title}" needs authoring and cannot satisfy learning outcome coverage until expanded.`,
-        targetId: node.id,
-      });
+      flags.push(
+        annotateFlag(
+          {
+            id: `flag-unauthored-lesson-${node.id}`,
+            severity: 'warning',
+            category: 'orphan_lesson',
+            message: `Lesson/stub "${node.title}" needs authoring and cannot satisfy learning outcome coverage until expanded.`,
+            targetId: node.id,
+          },
+          'warning',
+          'ai_item_repair'
+        )
+      );
     } else if (linked.length === 0) {
       unmappedLessonIds.push(node.id);
-      flags.push({
-        id: `flag-orphan-lesson-${node.id}`,
-        severity: 'warning',
-        category: 'orphan_lesson',
-        message: `Lesson/activity "${node.title}" is not mapped to support any learning outcome.`,
-        targetId: node.id,
-      });
+      flags.push(
+        annotateFlag(
+          {
+            id: `flag-orphan-lesson-${node.id}`,
+            severity: 'warning',
+            category: 'orphan_lesson',
+            message: `Lesson/activity "${node.title}" is not mapped to support any learning outcome.`,
+            targetId: node.id,
+          },
+          'warning',
+          'deterministic'
+        )
+      );
     }
   }
 
@@ -512,13 +701,42 @@ export function computeFullAlignmentReport(project: CourseProject): AlignmentRep
     );
 
     if (teachingLessons.length === 0) {
-      flags.push({
-        id: `flag-untaught-${out.id}`,
-        severity: 'critical',
-        category: 'untaught_outcome',
-        message: `${out.code} ("${out.statement.slice(0, 60)}...") has no authored lesson or learning activity teaching it.`,
-        targetId: out.id,
-      });
+      const coveredByPlannedStub = lessonNodes.some(
+        node =>
+          node.needsAuthoring &&
+          ((stubMappedOutcomes.get(node.id) || []).includes(out.id) ||
+            (out.scope === 'course' && lessonNodes.length > 0))
+      );
+
+      if (coveredByPlannedStub) {
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-stub-untaught-${out.id}`,
+              severity: 'warning',
+              category: 'untaught_outcome',
+              message: `${out.code} ("${out.statement.slice(0, 60)}...") is mapped only to an unexpanded lesson stub; expand the stub in Stage 5 to complete delivery.`,
+              targetId: out.id,
+            },
+            'warning',
+            'ai_item_repair'
+          )
+        );
+      } else {
+        flags.push(
+          annotateFlag(
+            {
+              id: `flag-untaught-${out.id}`,
+              severity: 'critical',
+              category: 'untaught_outcome',
+              message: `${out.code} ("${out.statement.slice(0, 60)}...") has no authored lesson or learning activity teaching it.`,
+              targetId: out.id,
+            },
+            'critical',
+            'deterministic'
+          )
+        );
+      }
     }
 
     const rowFlags = flags.filter(f => f.targetId === out.id);

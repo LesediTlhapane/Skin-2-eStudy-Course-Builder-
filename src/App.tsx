@@ -215,6 +215,10 @@ export default function App() {
           setCompanySettingsTab('branding');
           setIsCompanySettingsOpen(true);
         }}
+        onOpenUsageMonitor={() => {
+          setCompanySettingsTab('usage');
+          setIsCompanySettingsOpen(true);
+        }}
         onOpenLocalMigration={() => {
           if (!perms.canCreateOrDeleteCourse) return;
           setIsLocalMigrationOpen(true);
