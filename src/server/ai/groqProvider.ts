@@ -454,13 +454,13 @@ export class GroqProvider implements AIProviderAdapter {
 
     let lastError: any = null;
     let sawRateLimit = false;
-    let sawAccountWideRateLimit = false;
     let sawAuthError = false;
     let sawTimeoutError = false;
     let sawModelUnavailableError = false;
     let minSuggestedWaitMs = Number.POSITIVE_INFINITY;
     const triedModels = new Set<string>();
     const deadKeys = new Set<string>();
+    const accountRateLimitedKeys = new Set<string>();
     const unavailableModels = new Set<string>();
 
     const runCall = async (
@@ -628,7 +628,7 @@ export class GroqProvider implements AIProviderAdapter {
     ): Promise<AIResponse | null> => {
       for (let idx = 0; idx < pairs.length; idx++) {
         const { model, apiKey, kIdx } = pairs[idx];
-        if (deadKeys.has(apiKey) || unavailableModels.has(model)) continue;
+        if (deadKeys.has(apiKey) || accountRateLimitedKeys.has(apiKey) || unavailableModels.has(model)) continue;
         if (idx > 0 && getCooldownRemainingMs(apiKey, model) > 0) continue;
 
         const remaining = deadline - Date.now();
@@ -760,8 +760,8 @@ export class GroqProvider implements AIProviderAdapter {
             setModelKeyCooldown(apiKey, model, waitHint || 6500, waitHint > 0, activeErr);
             // Do not treat another model on the exact same account as a fallback when error explicitly flags org/account limit
             if (isAccountWideRateLimit(activeErr)) {
-              sawAccountWideRateLimit = true;
-              if (orderedKeys.length <= 1) {
+              accountRateLimitedKeys.add(apiKey);
+              if (orderedKeys.every(k => deadKeys.has(k) || accountRateLimitedKeys.has(k))) {
                 break;
               }
             }
@@ -836,15 +836,23 @@ export class GroqProvider implements AIProviderAdapter {
     );
     if (primaryLoopResult) return primaryLoopResult;
 
-    // 7. If primary/secondary hit per-model 429/413 TPM limits (not 404, not org-wide), try higher-TPM Groq models
+    const allKeysAccountRateLimited = orderedKeys.every(
+      k => deadKeys.has(k) || accountRateLimitedKeys.has(k)
+    );
+
+    // 7. If primary/secondary hit per-model 429/413 TPM limits (not 404, not org-wide on all keys), try higher-TPM Groq models
     if (
       sawRateLimit &&
-      !sawAccountWideRateLimit &&
+      !allKeysAccountRateLimited &&
       deadKeys.size < orderedKeys.length &&
       deadline - Date.now() >= 4500
     ) {
       const untriedHighTpmPairs = readyHighTpmPairs.filter(
-        p => !triedModels.has(p.model) && !deadKeys.has(p.apiKey) && !unavailableModels.has(p.model)
+        p =>
+          !triedModels.has(p.model) &&
+          !deadKeys.has(p.apiKey) &&
+          !accountRateLimitedKeys.has(p.apiKey) &&
+          !unavailableModels.has(p.model)
       );
       if (untriedHighTpmPairs.length > 0) {
         const highTpmResult = await runExecutionLoop(untriedHighTpmPairs, highTpmSafeCap);
@@ -855,13 +863,18 @@ export class GroqProvider implements AIProviderAdapter {
     // 8. If all Groq models hit a BRIEF rate limit (<= 6.5s, e.g. "retry in 3s") and budget remains, wait once and retry cleanly
     if (
       sawRateLimit &&
-      !sawAccountWideRateLimit &&
+      !allKeysAccountRateLimited &&
       deadKeys.size < orderedKeys.length
     ) {
       const candidatePool = [
         ...executionPairs,
         ...readyHighTpmPairs,
-      ].filter(p => !deadKeys.has(p.apiKey) && !unavailableModels.has(p.model));
+      ].filter(
+        p =>
+          !deadKeys.has(p.apiKey) &&
+          !accountRateLimitedKeys.has(p.apiKey) &&
+          !unavailableModels.has(p.model)
+      );
 
       let soonestPoolWaitMs = Number.POSITIVE_INFINITY;
       let soonestPoolPair = candidatePool[0];

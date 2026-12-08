@@ -538,4 +538,50 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
     expect(qwenCall).toBeDefined();
     expect(qwenCall!.maxTokens).toBeLessThanOrEqual(2200);
   });
+
+  it('fails over in strict order from GROQ_API_KEY -> GROQ_API_KEY_2 -> GROQ_API_KEY_3 when the first two keys hit rate limits', async () => {
+    process.env.GROQ_API_KEY = 'gsk_key_one_111111111111';
+    process.env.GROQ_API_KEY_2 = 'gsk_key_two_222222222222';
+    process.env.GROQ_API_KEY_3 = 'gsk_key_three_3333333333';
+
+    const { getGroqApiKeys, groqProvider } = await import('../src/server/ai/groqProvider.js');
+    expect(getGroqApiKeys()).toEqual([
+      'gsk_key_one_111111111111',
+      'gsk_key_two_222222222222',
+      'gsk_key_three_3333333333',
+    ]);
+
+    let attempt = 0;
+    mockCreate.mockImplementation(async () => {
+      attempt++;
+      if (attempt <= 2) {
+        const err: any = new Error(
+          `429 Rate limit reached on key ${attempt}. Please try again in 30s.`
+        );
+        err.status = 429;
+        throw err;
+      }
+      return {
+        choices: [{ message: { content: JSON.stringify({ servedByKey: 3 }) } }],
+      };
+    });
+
+    try {
+      const res = await groqProvider.execute({
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+        prompt: 'Test 3rd key failover',
+        responseFormat: 'json',
+        timeoutMs: 15000,
+      });
+
+      expect(attempt).toBe(3);
+      expect(res.model).toBe('openai/gpt-oss-120b');
+      expect(res.failoverUsed).toBe(true);
+      expect(JSON.parse(res.text)).toEqual({ servedByKey: 3 });
+    } finally {
+      delete process.env.GROQ_API_KEY_2;
+      delete process.env.GROQ_API_KEY_3;
+    }
+  });
 });

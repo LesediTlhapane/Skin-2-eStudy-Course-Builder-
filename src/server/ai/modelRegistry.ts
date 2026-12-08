@@ -4,6 +4,7 @@ import { hasIndependentBackupConfigured } from './backupProvider.js';
 const GROQ_PLACEHOLDER_KEYS = new Set([
   'MY_GROQ_API_KEY',
   'MY_SECOND_GROQ_API_KEY',
+  'MY_THIRD_GROQ_API_KEY',
   'MY_BACKUP_GROQ_API_KEY',
   'YOUR_GROQ_API_KEY',
 ]);
@@ -12,6 +13,9 @@ export function getGroqApiKeys(): string[] {
   const rawSources = [
     process.env.GROQ_API_KEY,
     process.env.GROQ_API_KEY_2,
+    process.env.GROQ_API_KEY_3,
+    process.env.GROQ_API_KEY_4,
+    process.env.GROQ_API_KEY_5,
     process.env.GROQ_BACKUP_API_KEY,
     process.env.GROQ_API_KEY_BACKUP,
     process.env.GROQ_API_KEYS,
