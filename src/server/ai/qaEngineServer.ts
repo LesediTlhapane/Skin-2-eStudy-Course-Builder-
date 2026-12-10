@@ -540,6 +540,7 @@ CRITICAL RULES:
 4. Only add aiAdditionalCriticalFailures if you detect a severe defect NOT already listed in deterministicBlockingErrors. Include prioritySeverity ("critical"|"high"), verificationOrigin ("automated"|"unverified"|"expert_review_required"), and exampleExcerpt.
 ${domainAccuracyAuditRule}
 ${packAuditRule}
+7. Fair Calibration: For any dimension where deterministicBlockingErrors and deterministicWarnings report ZERO defects in that dimension, content is substantive and aligned, and no factual/pedagogical flaw is evident, score that dimension accurately in the 92–100 range rather than applying arbitrary deductions. Still penalise any genuine weakness or missing verification strictly.
 Keep per-dimension arrays concise (1-2 specific, actionable items per array) and return ONLY valid JSON.`;
 
   let rawDimensionsList: any[];

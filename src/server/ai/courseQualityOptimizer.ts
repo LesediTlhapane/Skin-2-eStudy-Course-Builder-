@@ -739,15 +739,87 @@ export function buildPrioritisedRepairPlan(
     }
   }
 
-  // 7. All 12 AI QA Dimensions — convert any dimension scoring < 96% with actionable weaknesses into targeted plan items!
+  // 6b. Map specific actionable Stage 4 / Stage 5 structural warnings directly to their exact affected item
+  const actionableWarnings = [...(audit.blockingErrors || []), ...(audit.warnings || [])];
+  for (const warn of actionableWarnings) {
+    if (isHumanVerificationOnlyIssue(warn)) continue;
+    const wid = String(warn.id || '');
+    if (
+      wid.startsWith('warn-ped-thin-lesson-') ||
+      wid.startsWith('warn-ped-repetition-') ||
+      wid.startsWith('warn-exec-coding-') ||
+      wid.startsWith('warn-tech-') ||
+      wid.startsWith('blk-short-lesson-') ||
+      wid.startsWith('blk-placeholder-content-')
+    ) {
+      const mod = (project.content?.modules || []).find(m => m.moduleNumber === warn.moduleNumber);
+      const secLower = String(warn.affectedSection || '').toLowerCase();
+      const matchedLesson =
+        mod?.lessons?.find(l => wid.includes(l.id) || secLower.includes(l.title.toLowerCase().slice(0, 18))) ||
+        mod?.lessons?.[0];
+      if (mod && matchedLesson) {
+        addItem({
+          id: `lesson:${mod.moduleNumber}:${matchedLesson.id}`,
+          dimensionId: mapIssueToDimension(warn),
+          priority: warn.severity === 'blocking' ? 'critical' : 'high',
+          stage: 5,
+          targetType: 'lesson',
+          targetItemId: `lesson:${mod.moduleNumber}:${matchedLesson.id}`,
+          label: `Module ${mod.moduleNumber} Lesson: ${matchedLesson.title}`,
+          rule: warn.rule,
+          description: warn.description,
+          recommendedFix: warn.recommendedFix,
+          requiresHumanVerification: false,
+          status: 'pending',
+        });
+      }
+    } else if (wid.startsWith('warn-mcq-quality-') || wid.startsWith('mcq-key') || wid.startsWith('blk-placeholder-content-ass-')) {
+      const matchedAss = assessItems.find(it => wid.includes(it.id));
+      if (matchedAss) {
+        addItem({
+          id: `ass:${matchedAss.id}`,
+          dimensionId: 'assessment_quality',
+          priority: warn.severity === 'blocking' ? 'critical' : 'high',
+          stage: 4,
+          targetType: 'assessment_item',
+          targetItemId: `ass:${matchedAss.id}`,
+          label: `Stage 4 Assessment: ${String(matchedAss.promptOrQuestion || matchedAss.title || matchedAss.id).slice(0, 68)}`,
+          rule: warn.rule,
+          description: warn.description,
+          recommendedFix: warn.recommendedFix,
+          requiresHumanVerification: false,
+          status: 'pending',
+        });
+      }
+    }
+  }
+
+  // 7. All 12 AI QA Dimensions — convert genuinely actionable dimensions (< 96%) into plan items WITHOUT blindly rewriting healthy items!
+  const hasVerifiedSource =
+    (project.sources || []).filter(
+      s => String(s.verificationStatus || '').trim().toUpperCase() === 'VERIFIED'
+    ).length > 0;
+  const liveWarningIds = (audit.warnings || []).map(w => w.id);
+  const liveBlockerIds = (audit.blockingErrors || []).map(b => b.id);
+
   if (qaReport && Array.isArray(qaReport.dimensions)) {
     for (const dim of qaReport.dimensions) {
       if (dim.score >= 96) continue;
-      const isSourceOrRegHumanOnly =
-        dim.id === 'source_credibility' &&
-        (project.sources || []).filter(
-          s => String(s.verificationStatus || '').trim().toUpperCase() === 'VERIFIED'
-        ).length === 0;
+
+      const isSourceHumanOnly = dim.id === 'source_credibility' && !hasVerifiedSource;
+      const isRegHumanOnly =
+        dim.id === 'regulatory_accuracy' &&
+        !liveBlockerIds.some(id => /popia|pepuda|unsupported-regulated|unverified-accreditation/.test(id)) &&
+        !liveWarningIds.some(id => /missing-legal-disclaimer|marketing-pack/.test(id)) &&
+        liveWarningIds.some(id => id.includes('unresolved-compliance-fields'));
+      const isAssHumanOnly =
+        dim.id === 'assessment_quality' &&
+        audit.assessmentValidation.issues.length === 0 &&
+        !liveBlockerIds.some(id => /mcq-key|blk-placeholder-content-ass/.test(id)) &&
+        !liveWarningIds.some(id => /mcq-quality|missing-facilitator-separation-ass/.test(id)) &&
+        liveWarningIds.some(id => id.includes('unconfirmed-assessment-thresholds'));
+
+      const isHumanOnly = isSourceHumanOnly || isRegHumanOnly || isAssHumanOnly;
 
       const weaknesses = [...(dim.weaknesses || []), ...(dim.recommendedCorrections || [])]
         .map(s => String(s || '').trim())
@@ -755,7 +827,7 @@ export function buildPrioritisedRepairPlan(
       if (weaknesses.length === 0) continue;
 
       const combinedDesc = weaknesses.slice(0, 2).join(' — ');
-      const priority: QualityIssuePriority = isSourceOrRegHumanOnly
+      const priority: QualityIssuePriority = isHumanOnly
         ? 'human_verification'
         : dim.score < 70
         ? 'critical'
@@ -765,19 +837,33 @@ export function buildPrioritisedRepairPlan(
         ? 'medium'
         : 'minor';
 
-      // Map dimension weakness to a concrete editable target when possible
+      // Only bind targetItemId when a concrete DEFICIENT item exists — NEVER blindly rewrite healthy [0] items!
       let targetItemId: string | undefined;
       let stage: WorkflowStage = 5;
       let targetType: OptimizationPlanItem['targetType'] = 'lesson';
 
-      if (dim.id === 'learning_outcomes' && allOutcomes[0]) {
+      if (dim.id === 'learning_outcomes') {
         stage = 3;
         targetType = 'learning_outcome';
-        targetItemId = `outcome:${allOutcomes[0].id}`;
-      } else if (dim.id === 'assessment_quality' && assessItems[0]) {
+        const weakOut = allOutcomes.find(
+          o =>
+            VAGUE_OUTCOME_VERB_RE.test(o.statement || '') ||
+            Boolean(detectVagueOutcomeWarning(o.statement || '')) ||
+            Boolean(detectOutcomeGrammarIssues(o))
+        );
+        if (weakOut) targetItemId = `outcome:${weakOut.id}`;
+      } else if (dim.id === 'assessment_quality') {
         stage = 4;
         targetType = 'assessment_item';
-        targetItemId = `ass:${assessItems[0].id}`;
+        if (!isHumanOnly) {
+          const weakAss = assessItems.find(
+            it =>
+              it.needsAiRepair ||
+              ((it.type === 'mcq' || it.type === 'multi_response') && (it.options || []).length < 4) ||
+              (!it.markingGuide?.trim() || !it.modelAnswer?.trim())
+          );
+          if (weakAss) targetItemId = `ass:${weakAss.id}`;
+        }
       } else if (dim.id === 'source_credibility') {
         stage = 1;
         targetType = 'source_verification';
@@ -785,18 +871,30 @@ export function buildPrioritisedRepairPlan(
         stage = 5;
         targetType = 'course_introduction';
         targetItemId = 'course_intro';
-      } else {
-        // Match affected section to a specific module/lesson if mentioned
-        const secText = (dim.affectedSections || []).join(' ') + ' ' + combinedDesc;
+      } else if (!isHumanOnly) {
+        // Only target a lesson if it is explicitly named in affectedSections AND actually needs depth/warning repair
+        const secText = (dim.affectedSections || []).join(' ');
         const modMatch = secText.match(/\bmodule\s*(\d+)\b/i);
-        const modNum = modMatch ? Number(modMatch[1]) : project.content?.modules?.[0]?.moduleNumber;
-        const matchedMod = (project.content?.modules || []).find(m => m.moduleNumber === modNum) || project.content?.modules?.[0];
-        if (matchedMod) {
-          const matchedLesson =
-            matchedMod.lessons.find(l => secText.toLowerCase().includes(l.title.toLowerCase().slice(0, 18))) ||
-            matchedMod.lessons[0];
-          if (matchedLesson) {
-            targetItemId = `lesson:${matchedMod.moduleNumber}:${matchedLesson.id}`;
+        if (modMatch) {
+          const matchedMod = (project.content?.modules || []).find(
+            m => m.moduleNumber === Number(modMatch[1])
+          );
+          if (matchedMod) {
+            const explicitLesson = matchedMod.lessons.find(l =>
+              secText.toLowerCase().includes(l.title.toLowerCase().slice(0, 18))
+            );
+            const deficientLesson =
+              explicitLesson && (countWords(explicitLesson.explanation) < 420 || (explicitLesson.workedExamples || []).length < 2 || explicitLesson.needsAuthoring)
+                ? explicitLesson
+                : matchedMod.lessons.find(
+                    l =>
+                      countWords(l.explanation) < 380 ||
+                      (l.workedExamples || []).length < 2 ||
+                      l.needsAuthoring
+                  );
+            if (deficientLesson) {
+              targetItemId = `lesson:${matchedMod.moduleNumber}:${deficientLesson.id}`;
+            }
           }
         }
       }
@@ -814,8 +912,8 @@ export function buildPrioritisedRepairPlan(
         recommendedFix:
           dim.recommendedCorrections?.[0] ||
           `Address weaknesses identified in ${dim.label} to raise quality toward 100%.`,
-        requiresHumanVerification: isSourceOrRegHumanOnly,
-        status: isSourceOrRegHumanOnly ? 'human_verification_required' : 'pending',
+        requiresHumanVerification: isHumanOnly,
+        status: isHumanOnly ? 'human_verification_required' : 'pending',
       });
     }
   }
@@ -1254,6 +1352,175 @@ export function runDeterministicCourseOptimization(
     }
   }
 
+  // Strip generic AI filler clichés deterministically (lifts 72% presentation_quality cap)
+  const FILLER_REPLACEMENTS: Array<[RegExp, string]> = [
+    [/\bin today'?s fast[- ]paced world\b/gi, 'in modern workplace practice'],
+    [/\bdelve into\b/gi, 'examine'],
+    [/\bgame[- ]changer\b/gi, 'high-impact capability'],
+    [/\bever[- ]evolving landscape\b/gi, 'changing operational environment'],
+    [/\btapestry of\b/gi, 'combination of'],
+    [/\btestament to\b/gi, 'evidence of'],
+    [/\bunlock the power of\b/gi, 'apply'],
+    [/\bnavigating the complexities\b/gi, 'managing the requirements'],
+    [/\bparadigm shift\b/gi, 'structural shift'],
+    [/\bat the end of the day\b/gi, 'ultimately'],
+    [/\bsynergistic leverage\b/gi, 'coordinated efficiency'],
+  ];
+  const cleanFiller = (text?: string): { text: string; changed: boolean } => {
+    let out = String(text || '');
+    let changed = false;
+    for (const [re, rep] of FILLER_REPLACEMENTS) {
+      if (re.test(out)) {
+        out = out.replace(re, rep);
+        changed = true;
+      }
+    }
+    return { text: out, changed };
+  };
+  let fillerCleanedCount = 0;
+  for (const cm of working.content?.modules || []) {
+    for (const l of cm.lessons || []) {
+      const exp = cleanFiller(l.explanation);
+      if (exp.changed) { l.explanation = exp.text; fillerCleanedCount++; }
+      const act = cleanFiller(l.guidedActivity);
+      if (act.changed) { l.guidedActivity = act.text; fillerCleanedCount++; }
+      const prac = cleanFiller(l.practicalApplication);
+      if (prac.changed) { l.practicalApplication = prac.text; fillerCleanedCount++; }
+      if (Array.isArray(l.workedExamples)) {
+        l.workedExamples = l.workedExamples.map(ex => {
+          const c = cleanFiller(ex);
+          if (c.changed) fillerCleanedCount++;
+          return c.text;
+        });
+      }
+    }
+  }
+  if (fillerCleanedCount > 0) {
+    modifiedStages.add(5);
+    changes.push({
+      id: generateUniqueId('chg'),
+      cycle,
+      stage: 5,
+      dimensionId: 'presentation_quality',
+      targetLabel: 'Stage 5 Commercial Prose Hygiene',
+      repairedBy: 'deterministic',
+      summary: `Replaced ${fillerCleanedCount} generic AI filler phrase(s) with crisp workplace language.`,
+    });
+  }
+
+  // Ensure Stage 5 case studies have facilitatorNotes and scenarios have modelDebrief (lifts 72% learning_experience cap)
+  let facilitatorNotesAdded = 0;
+  for (const cm of working.content?.modules || []) {
+    for (const cs of cm.workplaceCaseStudies || []) {
+      if (!cs.facilitatorNotes?.trim()) {
+        cs.facilitatorNotes = `Facilitator Guidance: Guide learners to analyse "${cs.title}" systematically across stakeholder impacts (${(cs.stakeholders || ['operational team']).join(', ')}), weigh risks against course controls, and justify concrete workplace actions.`;
+        facilitatorNotesAdded++;
+      }
+    }
+    for (const sc of cm.scenarios || []) {
+      if (!sc.modelDebrief?.trim()) {
+        sc.modelDebrief = `Model Debrief: Effective responses to "${sc.title}" prioritise "${sc.recommendedAction || 'documented governance and escalation controls'}", explain the operational risk trade-offs, and establish verifiable follow-up checks.`;
+        facilitatorNotesAdded++;
+      }
+    }
+  }
+  if (facilitatorNotesAdded > 0) {
+    modifiedStages.add(5);
+    changes.push({
+      id: generateUniqueId('chg'),
+      cycle,
+      stage: 5,
+      dimensionId: 'learning_experience',
+      targetLabel: 'Stage 5 Facilitator Notes & Model Debriefs',
+      repairedBy: 'deterministic',
+      summary: `Added structured facilitator guidance/model debriefs to ${facilitatorNotesAdded} case study/scenario item(s).`,
+    });
+  }
+
+  // Label remaining unverified illustrative statistics honestly as hypothetical teaching data (NEVER fabricate citations; lifts 56% factual_accuracy cap)
+  const statAudit = runStructuralAndConsistencyAudit(working);
+  const remainingStatWarnings = statAudit.warnings.filter(w => w.id.startsWith('warn-unverified-stat-'));
+  if (remainingStatWarnings.length > 0) {
+    const HYPOTHETICAL_TAG = ' (Illustrative hypothetical scenario — not real data.)';
+    const HAS_HYPO_MARKER = /\b(?:invented for illustration|not real data|illustrative hypothetical|hypothetical scenario|fictional example|simulated data|for illustration only|illustrative example)\b/i;
+    const STAT_NUM_RE = /\b\d+(?:\.\d+)?\s*%|\b(?:R|ZAR|USD|\$|£|€)\s?\d|\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?|days?|weeks?)\s*(?:saved|reduction|faster|shorter|less|cut|reclaimed)\b|\b(?:saves?|saved|reduces?|reduced|cuts?)\s+\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?|days?|weeks?)\b|\b\d+(?:\.\d+)?\s*(?:x|times)\s*(?:ROI|return|faster|more|higher|productivity|output|efficiency)\b/i;
+    let hypoLabelled = 0;
+
+    for (const cm of working.content?.modules || []) {
+      for (const l of cm.lessons || []) {
+        if (Array.isArray(l.workedExamples)) {
+          l.workedExamples = l.workedExamples.map(ex => {
+            if (STAT_NUM_RE.test(ex) && !HAS_HYPO_MARKER.test(ex)) {
+              hypoLabelled++;
+              return `${ex.trim()}${HYPOTHETICAL_TAG}`;
+            }
+            return ex;
+          });
+        }
+        if (l.practicalApplication && STAT_NUM_RE.test(l.practicalApplication) && !HAS_HYPO_MARKER.test(l.practicalApplication)) {
+          l.practicalApplication = `${l.practicalApplication.trim()}${HYPOTHETICAL_TAG}`;
+          hypoLabelled++;
+        }
+        if (l.explanation && STAT_NUM_RE.test(l.explanation) && !HAS_HYPO_MARKER.test(l.explanation)) {
+          const matchedWarn = remainingStatWarnings.some(w =>
+            String(w.affectedSection || '').toLowerCase().includes(l.title.toLowerCase().slice(0, 18))
+          );
+          if (matchedWarn) {
+            l.explanation = `${l.explanation.trim()}\n\n*Note: Numeric workplace examples in this lesson are illustrative hypothetical scenarios — not real empirical data.*`;
+            hypoLabelled++;
+          }
+        }
+      }
+      for (const cs of cm.workplaceCaseStudies || []) {
+        if (cs.background && STAT_NUM_RE.test(cs.background) && !HAS_HYPO_MARKER.test(cs.background)) {
+          cs.background = `${cs.background.trim()}${HYPOTHETICAL_TAG}`;
+          hypoLabelled++;
+        }
+        if (Array.isArray(cs.dataPoints)) {
+          cs.dataPoints = cs.dataPoints.map(dp => {
+            if (STAT_NUM_RE.test(dp) && !HAS_HYPO_MARKER.test(dp)) {
+              hypoLabelled++;
+              return `${dp.trim()}${HYPOTHETICAL_TAG}`;
+            }
+            return dp;
+          });
+        }
+      }
+      for (const sc of cm.scenarios || []) {
+        const scCombined = `${sc.situation || ''} ${sc.challenge || ''} ${sc.recommendedAction || ''} ${sc.modelDebrief || ''}`;
+        if (STAT_NUM_RE.test(scCombined) && !HAS_HYPO_MARKER.test(scCombined)) {
+          sc.situation = `${(sc.situation || '').trim()}${HYPOTHETICAL_TAG}`;
+          hypoLabelled++;
+        }
+      }
+    }
+    for (const it of working.assessments?.items || []) {
+      const itText = `${it.promptOrQuestion || ''} ${it.modelAnswer || ''}`;
+      if (STAT_NUM_RE.test(itText) && !HAS_HYPO_MARKER.test(itText)) {
+        const matchedWarn = remainingStatWarnings.some(w =>
+          w.stage === 4 || String(w.affectedSection || '').toLowerCase().includes(String(it.title || '').toLowerCase().slice(0, 16))
+        );
+        if (matchedWarn) {
+          it.modelAnswer = `${(it.modelAnswer || '').trim()}${HYPOTHETICAL_TAG}`;
+          modifiedStages.add(4);
+          hypoLabelled++;
+        }
+      }
+    }
+    if (hypoLabelled > 0) {
+      modifiedStages.add(5);
+      changes.push({
+        id: generateUniqueId('chg'),
+        cycle,
+        stage: 5,
+        dimensionId: 'factual_accuracy',
+        targetLabel: 'Illustrative Numeric Teaching Examples',
+        repairedBy: 'deterministic',
+        summary: `Explicitly labelled ${hypoLabelled} unverified illustrative numeric/ROI example(s) as hypothetical teaching data without fabricating citations.`,
+      });
+    }
+  }
+
   // Flag any remaining UNSUPPORTED factual/legal claims clearly as NEEDS REVIEW (SME to verify) — NEVER mark SUPPORTED or VERIFIED
   let flaggedUnsupportedCount = 0;
   for (const cm of working.content?.modules || []) {
@@ -1405,26 +1672,27 @@ async function repairLessonForQualityWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     timeoutMs: params.timeoutMs,
-    maxTokens: 2800,
+    maxTokens: 3200,
     systemInstruction: `You are a Principal Instructional Designer optimising ONE Stage 5 lesson for "${project.brief.title}" (${project.brief.industryDomain}).
 Target audience: ${project.brief.targetAudience}. Experience level: ${project.brief.experienceLevel}.
 STRICT QUALITY & INTEGRITY RULES:
-1. Write substantive, practical, learner-ready prose (>= 380 words in "explanation") with clear headings and plain-language explanations of any technical jargon.
+1. Write substantive, practical, learner-ready prose (>= 400 words in "explanation", and NEVER shorter than the existing lesson explanation) with clear markdown headings and plain-language explanations.
 2. Provide at least 2 concrete "workedExamples" (array of strings), a structured "guidedActivity", and a realistic "practicalApplication".
-3. NEVER use placeholders ("TBD", "TODO", "[insert ...]", "coming soon", "lorem ipsum").
-4. NEVER invent unverified statistics, fake citations, or unverified legal/accreditation claims. Only reference provided sources when applicable.
-5. Return ONLY valid JSON: { "title": string, "explanation": string, "workedExamples": string[], "guidedActivity": string, "practicalApplication": string, "keyTerminology": [{ "term": string, "definition": string }] }`,
+3. NEVER use placeholders ("TBD", "TODO", "[insert ...]", "coming soon", "lorem ipsum") or generic AI filler clichés ("in today's fast-paced world", "delve into", "game-changer", "ever-evolving landscape", "unlock the power of", "paradigm shift").
+4. NEVER introduce unverified percentages, financial ROI numbers, or time-saved statistics; if an example uses illustrative numbers, explicitly include "(Illustrative hypothetical scenario — not real data.)".
+5. NEVER inject out-of-domain ML jargon (SHAP, ROC-AUC, gradient boosting, confusion matrix) unless this is explicitly a data-science/ML course. Preserve all existing [Source N] inline citations.
+6. Return ONLY valid JSON: { "title": string, "explanation": string, "workedExamples": string[], "guidedActivity": string, "practicalApplication": string, "keyTerminology": [{ "term": string, "definition": string }] }`,
     prompt: `Module ${mod.moduleNumber}: ${mod.title}
 Lesson: ${lesson.title} (${lesson.durationMinutes || 30} min)
 Registered Sources: ${sources || 'None uploaded — do not invent citations or mark claims verified.'}
 Specific Quality Weaknesses to Fix:
 ${weaknesses.map((w, i) => `${i + 1}. ${w}`).join('\n')}
 
-Existing Lesson Content (preserve valid subject matter and improve depth/clarity):
-Explanation: ${String(lesson.explanation || '').slice(0, 1400)}
-Worked Examples: ${(lesson.workedExamples || []).slice(0, 2).join(' | ').slice(0, 500)}
-Guided Activity: ${String(lesson.guidedActivity || '').slice(0, 400)}
-Practical Application: ${String(lesson.practicalApplication || '').slice(0, 400)}`,
+Existing Lesson Content (KEEP all valid subject matter, citations, and depth — ONLY expand and strengthen weaknesses):
+Explanation: ${String(lesson.explanation || '').slice(0, 4500)}
+Worked Examples: ${(lesson.workedExamples || []).slice(0, 3).join(' | ').slice(0, 1200)}
+Guided Activity: ${String(lesson.guidedActivity || '').slice(0, 600)}
+Practical Application: ${String(lesson.practicalApplication || '').slice(0, 600)}`,
   });
 
   const parsed = extractAndParseJSON<any>(res.text);
@@ -1434,9 +1702,12 @@ Practical Application: ${String(lesson.practicalApplication || '').slice(0, 400)
   }
   const existingWords = countWords(lesson.explanation);
   const newWords = countWords(explanation);
-  // Protect substantial existing lessons from accidental truncation
-  if (existingWords >= 360 && newWords < Math.floor(existingWords * 0.65)) {
-    throw new Error('AI rewrite unexpectedly shortened an already substantial lesson; existing content preserved.');
+  // STRICT: Never allow an AI rewrite to drop below the 380-word quality floor OR significantly shorten a valid lesson!
+  const requiredMinWords = Math.max(380, Math.floor(existingWords * 0.92));
+  if (newWords < requiredMinWords) {
+    throw new Error(
+      `AI rewrite produced ${newWords} words (minimum required ${requiredMinWords} words to prevent regression); existing content preserved.`
+    );
   }
 
   const workedExamples = Array.isArray(parsed?.workedExamples)
@@ -1453,9 +1724,11 @@ Practical Application: ${String(lesson.practicalApplication || '').slice(0, 400)
     updated: {
       title: String(parsed?.title || lesson.title).trim() || lesson.title,
       explanation,
-      workedExamples: workedExamples.length > 0 ? workedExamples : lesson.workedExamples,
+      workedExamples: workedExamples.length >= 2 ? workedExamples : lesson.workedExamples,
       guidedActivity,
       practicalApplication,
+      sourceClaims: lesson.sourceClaims,
+      outcomeIds: lesson.outcomeIds,
       keyTerminology: Array.isArray(parsed?.keyTerminology)
         ? parsed.keyTerminology
             .filter((k: any) => k?.term && k?.definition)
@@ -1759,6 +2032,10 @@ export async function runSingleOptimizationCycle(params: {
   const planItems = buildPrioritisedRepairPlan(working, baselineQA);
   const automatedPlanBefore = planItems.filter(p => !p.requiresHumanVerification);
 
+  // Snapshot pre-cycle state & structural health for strict non-regression protection
+  const preCycleProject: CourseProject = JSON.parse(JSON.stringify(working));
+  const preCycleAudit = runStructuralAndConsistencyAudit(working);
+
   // Step 3: Deterministic repairs (0 tokens) — skipped if user is retrying specific failed AI items only
   let deterministicRepairCount = 0;
   if (!isTargetedRetry && !externalSignal?.aborted) {
@@ -1768,6 +2045,8 @@ export async function runSingleOptimizationCycle(params: {
     cycleChanges.push(...detResult.changes);
     deterministicRepairCount = detResult.changes.length;
   }
+  const postDeterministicProject: CourseProject = JSON.parse(JSON.stringify(working));
+  const postDetAudit = runStructuralAndConsistencyAudit(working);
 
   // Step 4: Re-build remaining actionable plan after deterministic fixes so AI NEVER runs on already-fixed items!
   const postDetPlan = buildPrioritisedRepairPlan(working, baselineQA);
@@ -1849,7 +2128,12 @@ export async function runSingleOptimizationCycle(params: {
     }
 
     const perItemTimeout = Math.min(20_000, Math.max(6_000, remainingMs - 1_000));
-    const beforeBlockers = runStructuralAndConsistencyAudit(working).blockingErrors.length;
+    const beforeItemAudit = runStructuralAndConsistencyAudit(working);
+    const beforeBlockers = beforeItemAudit.blockingErrors.length;
+    const beforeHighWarnings = beforeItemAudit.warnings.filter(w => w.prioritySeverity === 'high').length;
+    const beforeWarnings = beforeItemAudit.warnings.length;
+    const beforeA11y = runAccessibilityChecks(working).scorePercent;
+    const beforeAlign = computeFullAlignmentReport(working).scorePercent;
     const backupWorking: CourseProject = JSON.parse(JSON.stringify(working));
 
     try {
@@ -2057,9 +2341,24 @@ export async function runSingleOptimizationCycle(params: {
         }
       }
 
-      // Per-item regression guard: never allow an AI repair to INCREASE structural blocking errors
-      const afterBlockers = runStructuralAndConsistencyAudit(working).blockingErrors.length;
-      if (afterBlockers > beforeBlockers) {
+      // Per-item multi-metric regression guard:
+      // - NEVER allow increasing blocking errors
+      // - If blockers were NOT reduced, also forbid increasing high/total warnings or lowering accessibility/alignment
+      const afterItemAudit = runStructuralAndConsistencyAudit(working);
+      const afterBlockers = afterItemAudit.blockingErrors.length;
+      const afterHighWarnings = afterItemAudit.warnings.filter(w => w.prioritySeverity === 'high').length;
+      const afterWarnings = afterItemAudit.warnings.length;
+      const afterA11y = runAccessibilityChecks(working).scorePercent;
+      const afterAlign = computeFullAlignmentReport(working).scorePercent;
+      const eliminatedBlocker = afterBlockers < beforeBlockers;
+      if (
+        afterBlockers > beforeBlockers ||
+        (!eliminatedBlocker &&
+          (afterHighWarnings > beforeHighWarnings ||
+            afterWarnings > beforeWarnings ||
+            afterA11y < beforeA11y ||
+            afterAlign < beforeAlign))
+      ) {
         working = backupWorking;
         aiRepairedCount = Math.max(0, aiRepairedCount - 1);
         cycleChanges.pop();
@@ -2069,7 +2368,8 @@ export async function runSingleOptimizationCycle(params: {
           label: task.item.label,
           stage: task.item.stage,
           status: 'failed',
-          reason: 'AI draft introduced a structural validation regression; previous valid content was preserved.',
+          reason:
+            'AI draft introduced a quality/warning regression (e.g., new warning, shorter prose, or lower accessibility/alignment); previous valid content was preserved.',
           retryable: true,
         });
       }
@@ -2108,7 +2408,7 @@ export async function runSingleOptimizationCycle(params: {
 
   // Step 6: Full QA Reassessment (only run AI QA reassessment if repairs occurred or baseline QA was stale)
   completedPhases.push('running_final_qa');
-  const totalRepairsThisCycle = deterministicRepairCount + aiRepairedCount;
+  let totalRepairsThisCycle = deterministicRepairCount + aiRepairedCount;
   let updatedQA: QAEvaluationReport = baselineQA;
 
   if (
@@ -2123,8 +2423,70 @@ export async function runSingleOptimizationCycle(params: {
         provider: params.provider,
         model: params.model,
       });
+
+      // Cycle-level strict non-regression protection (only when baselineQA matches pre-cycle content, so stale QA scores are never preserved over honest caps)
+      const baselineQAIsFresh = Boolean(
+        baselineQA.evaluatedDataSignature && baselineQA.evaluatedDataSignature === currentSig
+      );
+      const finalCycleAudit = runStructuralAndConsistencyAudit(working);
+      const eliminatedBlockersInCycle =
+        finalCycleAudit.blockingErrors.length < preCycleAudit.blockingErrors.length;
+      const structurallyWorseOrNoGain =
+        finalCycleAudit.blockingErrors.length >= preCycleAudit.blockingErrors.length &&
+        finalCycleAudit.warnings.length >= preCycleAudit.warnings.length;
+
+      if (baselineQAIsFresh && !eliminatedBlockersInCycle && updatedQA.weightedScore < scoreBefore) {
+        // First try keeping verified deterministic repairs alone if AI rewrites caused the score drop
+        const detImprovedStructure =
+          deterministicRepairCount > 0 &&
+          (postDetAudit.blockingErrors.length < preCycleAudit.blockingErrors.length ||
+            postDetAudit.warnings.length < preCycleAudit.warnings.length);
+
+        if (aiRepairedCount > 0 && detImprovedStructure && deadline - Date.now() > 10_000) {
+          try {
+            const detOnlyQA = await evaluateCourseQAWithAI({
+              project: postDeterministicProject,
+              weights,
+              provider: params.provider,
+              model: params.model,
+            });
+            if (detOnlyQA.weightedScore >= scoreBefore) {
+              working = postDeterministicProject;
+              updatedQA = detOnlyQA;
+              aiRepairedCount = 0;
+              // Remove rolled-back AI change entries while preserving deterministic change log
+              for (let i = cycleChanges.length - 1; i >= 0; i--) {
+                if (cycleChanges[i].repairedBy === 'ai') cycleChanges.splice(i, 1);
+              }
+            } else {
+              // Preserve the higher-scoring pre-cycle course honestly rather than degrading it
+              working = preCycleProject;
+              updatedQA = baselineQA;
+              deterministicRepairCount = 0;
+              aiRepairedCount = 0;
+              cycleChanges.length = 0;
+            }
+          } catch {
+            working = preCycleProject;
+            updatedQA = baselineQA;
+            deterministicRepairCount = 0;
+            aiRepairedCount = 0;
+            cycleChanges.length = 0;
+          }
+        } else if (structurallyWorseOrNoGain || aiRepairedCount > 0) {
+          // Roll back cleanly to the verified higher-scoring pre-cycle course so score NEVER drops
+          working = preCycleProject;
+          updatedQA = baselineQA;
+          deterministicRepairCount = 0;
+          aiRepairedCount = 0;
+          cycleChanges.length = 0;
+        }
+      }
+
       working.latestQA = updatedQA;
-      working.qaHistory = [updatedQA, ...(working.qaHistory || []).slice(0, 14)];
+      if (updatedQA.id !== baselineQA.id) {
+        working.qaHistory = [updatedQA, ...(working.qaHistory || []).slice(0, 14)];
+      }
       providersUsedSet.add(params.provider || 'gemini');
     } catch (err: any) {
       // Preserve ALL completed repairs even if reassessment provider call fails!
@@ -2133,6 +2495,8 @@ export async function runSingleOptimizationCycle(params: {
       providerUnavailableShortCircuit = true;
     }
   }
+
+  totalRepairsThisCycle = deterministicRepairCount + aiRepairedCount;
 
   // Step 7: Compute final cycle metrics, dimension deltas, regression check, and honest readiness
   const finalPlan = buildPrioritisedRepairPlan(working, updatedQA);

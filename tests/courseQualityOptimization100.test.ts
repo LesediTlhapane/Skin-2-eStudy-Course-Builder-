@@ -7,6 +7,7 @@ import { aiRouter, AIUnavailableError } from '../src/server/ai/aiRouter.js';
 import {
   buildPrioritisedRepairPlan,
   runCourseQualityOptimizationLoop,
+  runDeterministicCourseOptimization,
   runSingleOptimizationCycle,
 } from '../src/server/ai/courseQualityOptimizer.js';
 import { DEFAULT_QA_WEIGHTS } from '../src/data/templates.js';
@@ -780,4 +781,74 @@ describe('One-Click Course Quality Optimisation to 100% (20 Acceptance Criteria)
       expect(okRes.body.preservedExistingContent).toBe(true);
     });
   });
+
+  it('prevents QA score regressions (73% -> 64%): rejects truncating AI lesson drafts, cleans filler/unverified stats deterministically, and rolls back regressive cycles', async () => {
+    const project = buildCleanVerifiedProject();
+    // Introduce real deterministic caps: generic filler + duration mismatch + missing facilitator notes + unverified stat in worked example
+    project.brief.estimatedDuration = '4 hours';
+    project.curriculum.modules[0].lessons[0].durationMinutes = 30;
+    project.content.modules[0].lessons[0].durationMinutes = 30;
+    project.content.modules[0].lessons[0].explanation =
+      `In today's fast-paced world, let us delve into POPIA governance. ${project.content.modules[0].lessons[0].explanation}`;
+    project.content.modules[0].lessons[0].workedExamples = [
+      'Worked Example 1: Automation saves 42% of processing time and cuts costs by R250,000 per year.',
+      'Worked Example 2: Executing a Section 22 breach escalation log within two hours of an email incident.',
+    ];
+    project.content.modules[0].workplaceCaseStudies[0].facilitatorNotes = '';
+    project.content.modules[0].scenarios[0].modelDebrief = '';
+
+    // Verify deterministic pass fixes filler, duration, facilitator notes, and labels unverified stat honestly as hypothetical
+    const detRes = runDeterministicCourseOptimization(project, 1);
+    expect(detRes.nextProject.content.modules[0].lessons[0].explanation).not.toMatch(/fast-paced world|delve into/i);
+    expect(detRes.nextProject.content.modules[0].workplaceCaseStudies[0].facilitatorNotes?.length).toBeGreaterThan(20);
+    expect(detRes.nextProject.content.modules[0].scenarios[0].modelDebrief?.length).toBeGreaterThan(20);
+    expect(detRes.nextProject.content.modules[0].lessons[0].workedExamples[0]).toMatch(/Illustrative hypothetical scenario/i);
+    expect(detRes.nextProject.curriculum.modules[0].lessons[0].durationMinutes).toBeGreaterThan(30);
+
+    // Now simulate a course at 73% where QA reassessment returns a lower 64% score — optimizer MUST NOT degrade the course to 64%
+    const regProj = buildCleanVerifiedProject();
+    regProj.content.modules[0].lessons[0].explanation = 'Too short lesson [TBD]';
+    regProj.content.modules[0].lessons[0].needsAuthoring = true;
+    regProj.latestQA = {
+      ...buildSampleQAReport({ weightedScore: 73, verdict: 'REVISION REQUIRED' }),
+      evaluatedDataSignature: computeCourseDataSignature(regProj),
+    };
+
+    vi.spyOn(aiRouter, 'execute').mockImplementation(async (req: any) => {
+      if (req.operation === 'qa.optimize') {
+        // AI returns an overly short rewrite (< 380 words) — must be rejected!
+        return {
+          text: JSON.stringify({
+            title: 'Shortened Lesson',
+            explanation: 'This explanation is only about twenty words long and should be strictly rejected by the word floor guard.',
+            workedExamples: ['Ex 1'],
+            guidedActivity: 'Do activity.',
+            practicalApplication: 'Apply it.',
+          }),
+          provider: 'gemini',
+          model: 'gemini-2.5-flash',
+          durationMs: 10,
+        };
+      }
+      // QA reassessment returns 64% (lower than baseline 73%)
+      return {
+        text: buildMockQaJson(64),
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        durationMs: 12,
+      };
+    });
+
+    const cycleRes = await runSingleOptimizationCycle({
+      project: regProj,
+      cycle: 1,
+      maxCycles: 3,
+    });
+
+    // Score MUST NEVER drop from 73% to 64%!
+    expect(cycleRes.updatedQA.weightedScore).toBeGreaterThanOrEqual(73);
+    expect(cycleRes.report.currentScore).toBeGreaterThanOrEqual(73);
+    expect(cycleRes.report.failedItems.length).toBeGreaterThan(0);
+  });
 });
+
