@@ -1057,6 +1057,89 @@ export interface AiUsageStatsReport {
   staleLocksRecoveredToday?: number;
   activeConcurrency?: AiConcurrencySnapshot;
   recentDiagnostics?: AiDiagnosticEvent[];
+  remediationTelemetry?: {
+    deterministicRepairsCompletedToday: number;
+    aiRepairsCompletedToday: number;
+    aiRepairsFailedToday: number;
+    partialRemediationsToday: number;
+    timeoutsToday: number;
+    dailyQuotaExhaustionsToday: number;
+  };
+}
+
+export type AiProviderErrorCategory =
+  | 'timeout'
+  | 'rate_limited'
+  | 'daily_quota_exhausted'
+  | 'auth_failed'
+  | 'model_unavailable'
+  | 'network_or_transient'
+  | 'invalid_config'
+  | 'unknown';
+
+export type RemediationItemStatus = 'repaired' | 'failed' | 'skipped';
+
+export type RemediationItemTargetType =
+  | 'deterministic'
+  | 'assessment_item'
+  | 'lesson'
+  | 'case_study'
+  | 'scenario'
+  | 'knowledge_check'
+  | 'module_overview';
+
+export interface RemediationItemResult {
+  itemId: string;
+  targetType: RemediationItemTargetType;
+  label: string;
+  stage: WorkflowStage;
+  moduleNumber?: number;
+  rule?: string;
+  status: RemediationItemStatus;
+  repairedBy?: 'deterministic' | 'ai';
+  provider?: AIProvider;
+  model?: string;
+  durationMs?: number;
+  errorCategory?: AiProviderErrorCategory;
+  errorCode?: string;
+  reason?: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+}
+
+export interface RemediationProviderFailure {
+  primaryProvider?: AIProvider;
+  primaryCategory?: AiProviderErrorCategory;
+  primaryCode?: string;
+  primaryMessage?: string;
+  backupProvider?: AIProvider;
+  backupCategory?: AiProviderErrorCategory;
+  backupCode?: string;
+  backupMessage?: string;
+  failoverAttempts: number;
+  retryAfterSeconds?: number;
+  bothProvidersUnavailable: boolean;
+  summary: string;
+}
+
+export interface QARemediationReport {
+  status: 'completed' | 'partial' | 'provider_unavailable' | 'no_changes_needed';
+  partial: boolean;
+  deterministicOnly: boolean;
+  preservedExistingContent: boolean;
+  targetedRetry: boolean;
+  totalActionableBefore: number;
+  remainingActionableAfter: number;
+  deterministicRepairsCompleted: number;
+  aiRepairsAttempted: number;
+  aiRepairsCompleted: number;
+  aiRepairsFailed: number;
+  durationMs: number;
+  deterministicChanges: string[];
+  aiChanges: string[];
+  repairedItems: RemediationItemResult[];
+  failedItems: RemediationItemResult[];
+  providerFailure?: RemediationProviderFailure;
 }
 
 export interface AiConcurrencySnapshot {
@@ -1083,6 +1166,8 @@ export type AiDiagnosticEventType =
   | 'lock_lease_expired'
   | 'duplicate_detected'
   | 'provider_failover'
+  | 'provider_error'
+  | 'remediation_summary'
   | 'timeout'
   | 'request_completed'
   | 'request_failed'
@@ -1102,8 +1187,16 @@ export interface AiDiagnosticEvent {
   completedAt?: string;
   durationMs?: number;
   code?: string;
+  errorCategory?: AiProviderErrorCategory;
+  retryAfterSeconds?: number;
+  failoverAttempts?: number;
+  deterministicRepairsCompleted?: number;
+  aiRepairsCompleted?: number;
+  aiRepairsFailed?: number;
+  partialRemediation?: boolean;
   reason?: string;
 }
+
 
 
 

@@ -834,6 +834,7 @@ export async function repairAssessmentItemWithAI(params: {
   provider?: AIProvider;
   model?: string;
   routingMode?: 'smart' | 'manual';
+  timeoutMs?: number;
 }): Promise<{
   repairedItem: AssessmentItem;
   modelUsed: string;
@@ -853,7 +854,7 @@ export async function repairAssessmentItemWithAI(params: {
     model: params.model,
     responseFormat: 'json',
     maxTokens: 1300,
-    timeoutMs: 28000,
+    timeoutMs: params.timeoutMs ?? 28000,
     temperature: 0.2,
     systemInstruction: `You are repairing a SINGLE Stage 4 assessment item for "${params.briefSummary.title}" (${params.briefSummary.industryDomain}).
 RULES:

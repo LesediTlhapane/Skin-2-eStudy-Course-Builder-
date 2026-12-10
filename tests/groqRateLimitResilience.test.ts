@@ -369,7 +369,7 @@ describe('Groq Cloud Rate-Limit Resilience, Cooldowns & Retry-After Propagation'
       })
     ).rejects.toMatchObject({
       name: 'GroqRateLimitError',
-      retryAfterSeconds: 120,
+      retryAfterSeconds: 562,
       message: expect.stringMatching(/daily token quota reached.*resets in ~10m/i),
     });
 

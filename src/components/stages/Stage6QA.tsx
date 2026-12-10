@@ -24,6 +24,7 @@ import type {
   PartialQAEvaluationResult,
   QADimensionWeight,
   QAIssueItem,
+  QARemediationReport,
   RoleSignOffRecord,
   WorkflowStage,
 } from '../../types';
@@ -150,6 +151,8 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [repairNotice, setRepairNotice] = useState<string | null>(null);
   const [remediationNotes, setRemediationNotes] = useState<string[] | null>(null);
+  const [remediationReport, setRemediationReport] = useState<QARemediationReport | null>(null);
+  const [remediationCooldownSec, setRemediationCooldownSec] = useState<number>(0);
   const [releaseFeedback, setReleaseFeedback] = useState<string | null>(null);
   const [govBusyRole, setGovBusyRole] = useState<GovernanceRole | 'all' | null>(null);
   const [isCompleting, setIsCompleting] = useState(false);
@@ -209,6 +212,16 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     syncActiveOps();
     return subscribeActiveAiOperations(syncActiveOps);
   }, [qaOpKey, remediateOpKey]);
+
+  // Live countdown ticker for short provider retry-after cooldowns without forcing a page refresh
+  const isRemediationCoolingDown = remediationCooldownSec > 0;
+  useEffect(() => {
+    if (!isRemediationCoolingDown) return;
+    const timer = setInterval(() => {
+      setRemediationCooldownSec(prev => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isRemediationCoolingDown]);
 
   const totalWeight = weights.reduce((sum, w) => sum + w.weight, 0);
   const qa = project.latestQA;
@@ -454,13 +467,20 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     await executeQaEvaluation();
   };
 
-  const handleGuidedRemediation = async () => {
+  const handleGuidedRemediation = async (targetItemIds?: string[]) => {
     if (remediateInFlightRef.current || isActiveAiOperation(remediateOpKey)) return;
+    const cleanTargetIds =
+      Array.isArray(targetItemIds) && targetItemIds.length > 0
+        ? targetItemIds.filter(id => typeof id === 'string' && id.trim().length > 0)
+        : undefined;
+
     remediateInFlightRef.current = true;
     setIsRemediating(true);
     setErrorMsg(null);
     setBackupNotice(null);
-    setRemediationNotes(null);
+    if (!cleanTargetIds) {
+      setRemediationNotes(null);
+    }
     try {
       const { res, data, usedBackupModel, failureCategory } = await apiFetchWithAiBackup<any>(
         '/api/v2/qa/remediate',
@@ -468,6 +488,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           project: compactProjectForApi(project),
           provider: selectedProvider,
           model: selectedModel,
+          ...(cleanTargetIds ? { targetItemIds: cleanTargetIds } : {}),
         },
         { operationKey: remediateOpKey }
       );
@@ -475,35 +496,70 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         setErrorMsg(formatAiErrorMessage(res, data, false));
         return;
       }
-      if (!res.ok || !data.success || !data.updatedProject) {
-        throw new Error(
-          formatAiErrorMessage(res, data, usedBackupModel, 'Guided QA remediation failed.')
+
+      const report: QARemediationReport | null = data?.remediationReport || null;
+      if (report) {
+        setRemediationReport(report);
+        const waitSec = Number(
+          report.providerFailure?.retryAfterSeconds || data?.providerRetryAfterSeconds || 0
         );
+        if (Number.isFinite(waitSec) && waitSec > 0) {
+          setRemediationCooldownSec(Math.min(Math.round(waitSec), 3600));
+        } else {
+          setRemediationCooldownSec(0);
+        }
       }
-      if (usedBackupModel) {
+
+      const appliedCount =
+        (report?.deterministicRepairsCompleted || 0) + (report?.aiRepairsCompleted || 0);
+      const changes: string[] = Array.isArray(data?.changesSummary) ? data.changesSummary : [];
+
+      // Preserve and apply any completed deterministic or partial AI repairs safely
+      if (data?.updatedProject && (appliedCount > 0 || (res.ok && data?.success))) {
+        onUpdateProject(
+          prev => ({
+            ...prev,
+            brief: data.updatedProject.brief || prev.brief,
+            curriculum: data.updatedProject.curriculum || prev.curriculum,
+            outcomes: data.updatedProject.outcomes || prev.outcomes,
+            assessments: data.updatedProject.assessments || prev.assessments,
+            content: data.updatedProject.content || prev.content,
+            updatedAt: new Date().toISOString(),
+          }),
+          {
+            trigger: 'ai_generation',
+            summary: report?.partial
+              ? `Applied Partial QA Remediation (${appliedCount} completed, ${report.aiRepairsFailed} remaining)`
+              : `Applied Guided QA Remediation (${changes.length} targeted update(s))`,
+          }
+        );
+        setRemediationNotes(changes);
+      }
+
+      if (usedBackupModel && res.ok && data?.success) {
         setBackupNotice(
           'Primary AI request hit temporary capacity — backup AI model completed Guided QA Remediation.'
         );
       }
-      const changes: string[] = Array.isArray(data.changesSummary) ? data.changesSummary : [];
-      onUpdateProject(
-        prev => ({
-          ...prev,
-          brief: data.updatedProject.brief || prev.brief,
-          curriculum: data.updatedProject.curriculum || prev.curriculum,
-          outcomes: data.updatedProject.outcomes || prev.outcomes,
-          assessments: data.updatedProject.assessments || prev.assessments,
-          content: data.updatedProject.content || prev.content,
-          updatedAt: new Date().toISOString(),
-        }),
-        {
-          trigger: 'ai_generation',
-          summary: `Applied Guided QA Remediation (${changes.length} targeted update(s))`,
+
+      if (!res.ok || !data?.success) {
+        if (report?.status === 'provider_unavailable') {
+          setErrorMsg(
+            formatAiErrorMessage(
+              res,
+              data,
+              usedBackupModel,
+              'AI providers are temporarily unavailable. Existing course content and QA results were preserved.'
+            )
+          );
+          return;
         }
-      );
-      setRemediationNotes(changes);
+        throw new Error(
+          formatAiErrorMessage(res, data, usedBackupModel, 'Guided QA remediation failed.')
+        );
+      }
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Guided QA remediation failed.');
+      setErrorMsg(err?.message || 'Guided QA remediation failed. Existing course content was preserved.');
     } finally {
       remediateInFlightRef.current = false;
       setIsRemediating(false);
@@ -736,7 +792,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
               <button
                 type="button"
                 disabled={isRemediating || isRunning}
-                onClick={handleGuidedRemediation}
+                onClick={() => handleGuidedRemediation()}
                 className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark disabled:opacity-60 text-primary-contrast border-b-2 border-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 {isRemediating ? (
@@ -959,7 +1015,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                   <button
                     type="button"
                     disabled={isRemediating || isRunning}
-                    onClick={handleGuidedRemediation}
+                    onClick={() => handleGuidedRemediation()}
                     className="px-2.5 py-1 rounded bg-primary text-primary-contrast font-bold text-[11px] cursor-pointer disabled:opacity-60"
                   >
                     {isRemediating ? 'Fixing...' : 'AI Guided Fix'}
@@ -1058,10 +1114,110 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         </div>
       )}
 
+      {remediationReport && remediationReport.failedItems.length > 0 && (
+        <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="font-bold flex items-center gap-1.5 text-amber-950">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>
+                  {remediationReport.partial
+                    ? `Partial QA Remediation Completed — ${remediationReport.failedItems.length} Item(s) Still Need Attention`
+                    : `AI Providers Temporarily Unavailable — ${remediationReport.failedItems.length} Remediation Item(s) Pending`}
+                </span>
+              </div>
+              <p className="text-amber-900">
+                {remediationReport.providerFailure?.summary ||
+                  'One or more AI-assisted remediation items could not be completed due to provider timeout or quota limits.'}{' '}
+                All existing course content, completed QA evaluations, and applied deterministic repairs have been safely preserved.
+              </p>
+              <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-semibold text-amber-900">
+                <span>Deterministic fixes: {remediationReport.deterministicRepairsCompleted}</span>
+                <span>AI items repaired: {remediationReport.aiRepairsCompleted}</span>
+                <span>Remaining failed items: {remediationReport.failedItems.length}</span>
+                {remediationCooldownSec > 0 && (
+                  <span>
+                    Provider wait:{' '}
+                    {remediationCooldownSec >= 60
+                      ? `~${Math.ceil(remediationCooldownSec / 60)}m`
+                      : `${remediationCooldownSec}s`}
+                  </span>
+                )}
+              </div>
+            </div>
+            {!isReadOnly && (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={
+                    isRemediating ||
+                    isRunning ||
+                    (remediationCooldownSec > 0 && remediationCooldownSec <= 60)
+                  }
+                  onClick={() =>
+                    handleGuidedRemediation(remediationReport.failedItems.map(i => i.itemId))
+                  }
+                  className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark disabled:opacity-60 text-primary-contrast border-b-2 border-accent font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isRemediating ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5 text-accent" />
+                  )}
+                  <span>
+                    {remediationCooldownSec > 0 && remediationCooldownSec <= 60
+                      ? `Retry Failed Items in ${remediationCooldownSec}s`
+                      : `Retry Failed Items Only (${remediationReport.failedItems.length})`}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1.5 border-t border-amber-200 pt-2.5">
+            <div className="font-bold text-[11px] uppercase tracking-wide text-amber-900">
+              Unresolved Remediation Items
+            </div>
+            {remediationReport.failedItems.map(item => (
+              <div
+                key={item.itemId}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 bg-white/80 border border-amber-200 rounded-lg"
+              >
+                <div className="space-y-0.5">
+                  <div className="font-bold text-slate-900">
+                    {item.label}
+                    {item.rule ? (
+                      <span className="ml-2 font-normal text-slate-600">({item.rule})</span>
+                    ) : null}
+                  </div>
+                  {item.reason && <div className="text-[11px] text-amber-900">{item.reason}</div>}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onJumpToStage(item.stage, {
+                      moduleNumber: item.moduleNumber,
+                      reason: item.rule || item.label,
+                    })
+                  }
+                  className="px-2.5 py-1 rounded bg-white border border-amber-300 hover:border-primary text-primary font-bold text-[11px] shrink-0 cursor-pointer"
+                >
+                  Inspect in Stage {item.stage} →
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {remediationNotes && remediationNotes.length > 0 && (
         <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-xl text-xs text-emerald-950 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-bold">Guided QA Remediation Applied — Re-run Quality Assurance to verify updated score</span>
+            <span className="font-bold">
+              {remediationReport?.partial
+                ? 'Preserved QA Remediation Updates — Review remaining items above or re-run QA'
+                : 'Guided QA Remediation Applied — Re-run Quality Assurance to verify updated score'}
+            </span>
             <button
               type="button"
               onClick={handleRunQA}

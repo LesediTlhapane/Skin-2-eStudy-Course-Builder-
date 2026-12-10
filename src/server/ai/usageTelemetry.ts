@@ -3,6 +3,7 @@ import type {
   AiConcurrencySnapshot,
   AiDiagnosticEvent,
   AiDiagnosticEventType,
+  AiProviderErrorCategory,
   AiTaskComplexity,
   AiUsageRecord,
   AiUsageStatsReport,
@@ -27,6 +28,12 @@ interface DailyCompanyLedger {
   idempotencyCacheHitsToday: number;
   responseCacheHitsToday: number;
   staleLocksRecoveredToday: number;
+  deterministicRepairsCompletedToday: number;
+  aiRepairsCompletedToday: number;
+  aiRepairsFailedToday: number;
+  partialRemediationsToday: number;
+  timeoutsToday: number;
+  dailyQuotaExhaustionsToday: number;
   providerReportedCallsToday: number;
   estimatedTokenCallsToday: number;
   byProvider: Record<string, ProviderUsageBucket>;
@@ -122,6 +129,12 @@ function getOrCreateLedger(companyId: string): DailyCompanyLedger {
     idempotencyCacheHitsToday: 0,
     responseCacheHitsToday: 0,
     staleLocksRecoveredToday: 0,
+    deterministicRepairsCompletedToday: 0,
+    aiRepairsCompletedToday: 0,
+    aiRepairsFailedToday: 0,
+    partialRemediationsToday: 0,
+    timeoutsToday: 0,
+    dailyQuotaExhaustionsToday: 0,
     providerReportedCallsToday: 0,
     estimatedTokenCallsToday: 0,
     byProvider: {},
@@ -329,6 +342,52 @@ function sanitizeDiagnosticText(text?: string): string | undefined {
     .slice(0, 200);
 }
 
+export function recordRemediationSummary(params: {
+  requestId?: string;
+  companyId?: string;
+  userId?: string | null;
+  deterministicRepairsCompleted: number;
+  aiRepairsCompleted: number;
+  aiRepairsFailed: number;
+  partial: boolean;
+  durationMs: number;
+  provider?: string;
+  model?: string;
+  errorCategory?: AiProviderErrorCategory;
+  retryAfterSeconds?: number;
+  failoverAttempts?: number;
+}): void {
+  const ledger = getOrCreateLedger(params.companyId || 'local');
+  ledger.deterministicRepairsCompletedToday += Math.max(0, params.deterministicRepairsCompleted);
+  ledger.aiRepairsCompletedToday += Math.max(0, params.aiRepairsCompleted);
+  ledger.aiRepairsFailedToday += Math.max(0, params.aiRepairsFailed);
+  if (params.partial) {
+    ledger.partialRemediationsToday += 1;
+  }
+
+  recordAiDiagnosticEvent({
+    requestId: params.requestId || `remed-${Date.now().toString(36)}`,
+    companyId: params.companyId,
+    userId: params.userId,
+    event: 'remediation_summary',
+    endpoint: '/v2/qa/remediate',
+    operation: 'qa.remediate',
+    provider: params.provider,
+    model: params.model,
+    durationMs: params.durationMs,
+    errorCategory: params.errorCategory,
+    retryAfterSeconds: params.retryAfterSeconds,
+    failoverAttempts: params.failoverAttempts,
+    deterministicRepairsCompleted: params.deterministicRepairsCompleted,
+    aiRepairsCompleted: params.aiRepairsCompleted,
+    aiRepairsFailed: params.aiRepairsFailed,
+    partialRemediation: params.partial,
+    reason: params.partial
+      ? `Partial remediation: ${params.deterministicRepairsCompleted} deterministic, ${params.aiRepairsCompleted} AI repaired, ${params.aiRepairsFailed} failed`
+      : `Remediation complete: ${params.deterministicRepairsCompleted} deterministic, ${params.aiRepairsCompleted} AI repaired`,
+  });
+}
+
 export function recordAiDiagnosticEvent(params: {
   requestId: string;
   companyId?: string;
@@ -344,9 +403,22 @@ export function recordAiDiagnosticEvent(params: {
   completedAt?: string;
   durationMs?: number;
   code?: string;
+  errorCategory?: AiProviderErrorCategory;
+  retryAfterSeconds?: number;
+  failoverAttempts?: number;
+  deterministicRepairsCompleted?: number;
+  aiRepairsCompleted?: number;
+  aiRepairsFailed?: number;
+  partialRemediation?: boolean;
   reason?: string;
 }): void {
   const ledger = getOrCreateLedger(params.companyId || 'local');
+  if (params.errorCategory === 'timeout' || params.event === 'timeout') {
+    ledger.timeoutsToday += 1;
+  }
+  if (params.errorCategory === 'daily_quota_exhausted') {
+    ledger.dailyQuotaExhaustionsToday += 1;
+  }
   const safeReason = sanitizeDiagnosticText(params.reason);
   const entry: AiDiagnosticEvent = {
     requestId: params.requestId,
@@ -364,6 +436,25 @@ export function recordAiDiagnosticEvent(params: {
     ...(params.completedAt ? { completedAt: params.completedAt } : {}),
     ...(typeof params.durationMs === 'number' ? { durationMs: Math.round(params.durationMs) } : {}),
     ...(params.code ? { code: params.code } : {}),
+    ...(params.errorCategory ? { errorCategory: params.errorCategory } : {}),
+    ...(typeof params.retryAfterSeconds === 'number' && params.retryAfterSeconds > 0
+      ? { retryAfterSeconds: Math.round(params.retryAfterSeconds) }
+      : {}),
+    ...(typeof params.failoverAttempts === 'number'
+      ? { failoverAttempts: params.failoverAttempts }
+      : {}),
+    ...(typeof params.deterministicRepairsCompleted === 'number'
+      ? { deterministicRepairsCompleted: params.deterministicRepairsCompleted }
+      : {}),
+    ...(typeof params.aiRepairsCompleted === 'number'
+      ? { aiRepairsCompleted: params.aiRepairsCompleted }
+      : {}),
+    ...(typeof params.aiRepairsFailed === 'number'
+      ? { aiRepairsFailed: params.aiRepairsFailed }
+      : {}),
+    ...(typeof params.partialRemediation === 'boolean'
+      ? { partialRemediation: params.partialRemediation }
+      : {}),
     ...(safeReason ? { reason: safeReason } : {}),
   };
 
@@ -380,6 +471,8 @@ export function recordAiDiagnosticEvent(params: {
       params.event === 'lock_lease_expired' ||
       params.event === 'duplicate_detected' ||
       params.event === 'provider_failover' ||
+      params.event === 'provider_error' ||
+      params.event === 'remediation_summary' ||
       params.event === 'timeout' ||
       params.event === 'client_cancelled')
   ) {
@@ -630,6 +723,14 @@ export function getAiUsageStats(
     staleLocksRecoveredToday: ledger.staleLocksRecoveredToday,
     ...(thresholds?.activeConcurrency ? { activeConcurrency: thresholds.activeConcurrency } : {}),
     recentDiagnostics: ledger.recentDiagnostics,
+    remediationTelemetry: {
+      deterministicRepairsCompletedToday: ledger.deterministicRepairsCompletedToday,
+      aiRepairsCompletedToday: ledger.aiRepairsCompletedToday,
+      aiRepairsFailedToday: ledger.aiRepairsFailedToday,
+      partialRemediationsToday: ledger.partialRemediationsToday,
+      timeoutsToday: ledger.timeoutsToday,
+      dailyQuotaExhaustionsToday: ledger.dailyQuotaExhaustionsToday,
+    },
   };
 }
 

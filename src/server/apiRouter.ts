@@ -162,11 +162,36 @@ function sendAiError(
   }
 
   if (err?.name === 'AIUnavailableError' || code === 'AI_BOTH_PROVIDERS_UNAVAILABLE') {
+    const retryAfter =
+      typeof err?.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
+        ? Math.min(Math.round(err.retryAfterSeconds), 3600)
+        : undefined;
+    if (retryAfter) {
+      res.setHeader('Retry-After', String(retryAfter));
+    }
     return res.status(status).json({
       success: false,
       code: 'AI_BOTH_PROVIDERS_UNAVAILABLE',
       retryable: Boolean(err?.retryable ?? true),
       backupAlreadyAttempted: true,
+      ...(retryAfter ? { providerRetryAfterSeconds: retryAfter } : {}),
+      ...(err?.primaryProvider || err?.backupProvider
+        ? {
+            providerFailure: {
+              primaryProvider: err.primaryProvider,
+              primaryCategory: err.primaryCategory,
+              primaryCode: err.primaryCode,
+              primaryMessage: err.primaryError,
+              backupProvider: err.backupProvider,
+              backupCategory: err.backupCategory,
+              backupCode: err.backupCode,
+              backupMessage: err.backupError,
+              failoverAttempts: err.failoverAttempts ?? 1,
+              retryAfterSeconds: retryAfter,
+              bothProvidersUnavailable: true,
+            },
+          }
+        : {}),
       error: sanitizeErrorMessage(err, 'Both primary and backup AI providers are unavailable.'),
       ...extra,
     });
@@ -193,9 +218,9 @@ function sendAiError(
     const isDailyQuota = code === 'AI_DAILY_QUOTA_EXHAUSTED';
     const providerRetryAfterSeconds =
       Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
-        ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 120)
+        ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 3600)
         : isDailyQuota
-        ? 60
+        ? 600
         : 6;
     res.setHeader('Retry-After', String(providerRetryAfterSeconds));
     return res.status(429).json({
@@ -693,19 +718,29 @@ export function createAiConcurrencyLimiter(options?: {
     const endpoint = String(req.path || req.originalUrl || '/v2/ai');
     const operation = endpoint.replace(/^\/v2\//, '').replace(/\//g, '.');
 
-    // For Stage 6 QA, detect duplicate in-flight evaluation for the same course BEFORE consuming a second user slot
-    if (endpoint === '/v2/qa/evaluate' && req.body?.project && typeof req.body.project === 'object') {
-      const qaKey = `${auth.companyId}:${auth.userId}:${String(req.body.project.id || 'default')}`;
-      if (manager.hasActiveQaLock(qaKey)) {
+    // For Stage 6 QA & remediation, detect duplicate in-flight work for the same course BEFORE consuming a second user slot
+    if (
+      (endpoint === '/v2/qa/evaluate' || endpoint === '/v2/qa/remediate') &&
+      req.body?.project &&
+      typeof req.body.project === 'object'
+    ) {
+      const courseId = String(req.body.project.id || 'default');
+      const lockKey =
+        endpoint === '/v2/qa/remediate'
+          ? `remediate:${auth.companyId}:${auth.userId}:${courseId}`
+          : `${auth.companyId}:${auth.userId}:${courseId}`;
+      if (manager.hasActiveQaLock(lockKey)) {
         res.setHeader('Retry-After', '5');
         return res.status(429).json({
           success: false,
           code: 'AI_CONCURRENCY_LIMIT',
-          scope: 'qa_duplicate',
+          scope: endpoint === '/v2/qa/remediate' ? 'qa_remediate_duplicate' : 'qa_duplicate',
           requestId,
           retryAfterSeconds: 5,
           error:
-            'A Quality Assurance evaluation is already in progress for this course. Please wait for it to finish.',
+            endpoint === '/v2/qa/remediate'
+              ? 'A Quality Assurance remediation is already running for this course. Please wait for it to finish.'
+              : 'A Quality Assurance evaluation is already in progress for this course. Please wait for it to finish.',
         });
       }
     }
@@ -2173,12 +2208,57 @@ export function createApiRouter(options?: {
     requireTenantAuth,
     requireEditorRole,
     requireAiConcurrencySlot,
-    async (req: AuthenticatedRequest, res) => {
-      try {
-        const { project, provider, model } = req.body || {};
-        if (!project || typeof project !== 'object') {
-          return res.status(400).json({ success: false, error: 'Missing project payload.' });
+    async (req: AiAuthenticatedRequest, res) => {
+      const { project, provider, model, targetItemIds, forceRegenerate, bypassCache } = req.body || {};
+      if (!project || typeof project !== 'object') {
+        req.aiReleaseLock?.('route_error');
+        return res.status(400).json({ success: false, error: 'Missing project payload.' });
+      }
+
+      const sanitizedTargetItemIds = Array.isArray(targetItemIds)
+        ? targetItemIds
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= 120)
+            .map(v => v.trim())
+            .slice(0, 50)
+        : undefined;
+
+      const remediateKey = req.tenantAuth
+        ? `remediate:${req.tenantAuth.companyId}:${req.tenantAuth.userId}:${String(project.id || 'default')}`
+        : null;
+
+      let releaseRemediateLock:
+        | ((reason: 'handler_finally' | 'response_finish' | 'client_close' | 'timeout') => void)
+        | undefined;
+
+      if (remediateKey && req.tenantAuth) {
+        const remLock = concurrencyManager.acquireQaLock({
+          qaKey: remediateKey,
+          requestId: req.aiRequestId || generateAiRequestId(),
+          companyId: req.tenantAuth.companyId,
+          userId: req.tenantAuth.userId,
+          courseId: String(project.id || 'default'),
+          endpoint: '/v2/qa/remediate',
+          operation: 'qa.remediate',
+        });
+        if (!remLock.allowed) {
+          req.aiReleaseLock?.('qa_duplicate_reject');
+          res.setHeader('Retry-After', '5');
+          return res.status(429).json({
+            success: false,
+            code: 'AI_CONCURRENCY_LIMIT',
+            scope: 'qa_remediate_duplicate',
+            requestId: req.aiRequestId,
+            retryAfterSeconds: 5,
+            error:
+              'A Quality Assurance remediation is already running for this course. Please wait for it to finish.',
+          });
         }
+        releaseRemediateLock = remLock.release;
+        res.once('close', () => releaseRemediateLock?.('client_close'));
+      }
+
+      try {
+        const QA_ROUTE_DEADLINE_MS = options?.qaRouteDeadlineMs || 50_000;
         const preAudit = runStructuralAndConsistencyAudit(project);
         const idemp = await runIdempotentAiOperation({
           companyId: req.tenantAuth?.companyId,
@@ -2186,20 +2266,99 @@ export function createApiRouter(options?: {
           operation: 'qa.remediate',
           cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
-          payload: { projectId: project?.id, dataSignature: preAudit.dataSignature, provider, model },
+          bypassCache: Boolean(forceRegenerate || bypassCache || (sanitizedTargetItemIds && sanitizedTargetItemIds.length > 0)),
+          payload: {
+            projectId: project?.id,
+            dataSignature: preAudit.dataSignature,
+            targetItemIds: sanitizedTargetItemIds,
+            routingMode: req.body?.routingMode || 'smart',
+            ...(req.body?.routingMode === 'manual' ? { provider, model } : {}),
+          },
           req,
+          shouldCache: result =>
+            !result.remediationReport?.partial &&
+            result.remediationReport?.status !== 'provider_unavailable',
           handler: () =>
-            runWithAiTelemetry(req, 'qa.remediate', () =>
-              remediateCourseQualityWithAI({ project, provider, model })
+            runWithAiTelemetry(
+              req,
+              'qa.remediate',
+              () =>
+                remediateCourseQualityWithAI({
+                  project,
+                  provider,
+                  model,
+                  targetItemIds: sanitizedTargetItemIds,
+                  deadlineMs: Math.max(8_000, QA_ROUTE_DEADLINE_MS - 4_000),
+                }),
+              { deadlineMs: QA_ROUTE_DEADLINE_MS }
             ),
         });
+
         if (idemp.fromCache || idemp.recoveredFromDisconnect) {
           res.setHeader('X-Idempotency-Recovered', 'true');
         }
-        return res.json({ success: true, ...idemp.result });
+
+        const report = idemp.result.remediationReport;
+        if (report?.status === 'provider_unavailable') {
+          const pf = report.providerFailure;
+          const retryAfter =
+            typeof pf?.retryAfterSeconds === 'number' && pf.retryAfterSeconds > 0
+              ? Math.min(Math.round(pf.retryAfterSeconds), 3600)
+              : undefined;
+          if (retryAfter) {
+            res.setHeader('Retry-After', String(retryAfter));
+          }
+          const isDailyQuota =
+            pf?.primaryCategory === 'daily_quota_exhausted' ||
+            pf?.backupCategory === 'daily_quota_exhausted';
+          const isRateLimited =
+            isDailyQuota ||
+            pf?.primaryCategory === 'rate_limited' ||
+            pf?.backupCategory === 'rate_limited';
+          const isTimeoutOnly =
+            pf?.primaryCategory === 'timeout' &&
+            (!pf?.backupCategory || pf.backupCategory === 'timeout');
+          // Return structured 429 / 504 / 503 instead of raw 502 so clients render exact unresolved items & retry actions
+          const httpStatus = isRateLimited ? 429 : isTimeoutOnly ? 504 : 503;
+          return res.status(httpStatus).json({
+            success: false,
+            code: isDailyQuota
+              ? 'AI_DAILY_QUOTA_EXHAUSTED'
+              : isRateLimited
+              ? 'AI_PROVIDER_RATE_LIMIT'
+              : isTimeoutOnly
+              ? 'AI_SERVER_TIMEOUT'
+              : 'AI_BOTH_PROVIDERS_UNAVAILABLE',
+            error:
+              pf?.summary ||
+              'Both primary and backup AI providers were unavailable. All existing course content was preserved.',
+            retryable: report.failedItems.some(i => i.retryable !== false),
+            ...(retryAfter ? { providerRetryAfterSeconds: retryAfter } : {}),
+            backupAlreadyAttempted: true,
+            preservedExistingContent: true,
+            updatedProject: idemp.result.updatedProject,
+            changesSummary: idemp.result.changesSummary,
+            remediationReport: report,
+            failedItems: report.failedItems,
+            providerFailure: pf,
+            ...(req.aiRequestId ? { requestId: req.aiRequestId } : {}),
+          });
+        }
+
+        return res.json({
+          success: true,
+          ...idemp.result,
+          preservedExistingContent: true,
+          backupAlreadyAttempted: Boolean(report?.providerFailure?.bothProvidersUnavailable),
+          ...(req.aiRequestId ? { requestId: req.aiRequestId } : {}),
+        });
       } catch (err: any) {
-        return sendAiError(res, err, 'Guided QA remediation failed.');
+        return sendAiError(res, err, 'Guided QA remediation failed.', {
+          preservedExistingContent: true,
+        });
+      } finally {
+        releaseRemediateLock?.('handler_finally');
+        req.aiReleaseLock?.('handler_finally');
       }
     }
   );

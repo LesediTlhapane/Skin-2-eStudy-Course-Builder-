@@ -1,13 +1,14 @@
-import type { AIProvider } from '../../types.js';
+import type { AIProvider, AiProviderErrorCategory } from '../../types.js';
 import type { AIProviderAdapter, AIRequest, AIResponse } from './types.js';
 import { geminiBackupProvider, openaiBackupProvider } from './backupProvider.js';
-import { isGeminiInCooldown } from './geminiProvider.js';
+import { getGeminiCooldownStatus, isGeminiInCooldown } from './geminiProvider.js';
 import {
   groqProvider,
   GroqAuthError,
   GroqModelUnavailableError,
   GroqRateLimitError,
   GroqTimeoutError,
+  getGroqCooldownStatus,
   isGroqFullyCooledDown,
 } from './groqProvider.js';
 import {
@@ -28,6 +29,103 @@ import {
   recordAiFailover,
 } from './usageTelemetry.js';
 
+function redactSecrets(text: string): string {
+  return String(text || '')
+    .replace(/gsk_[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]{10,}/gi, 'Bearer [redacted]');
+}
+
+export function classifyProviderError(err: any): {
+  category: AiProviderErrorCategory;
+  code: string;
+  retryable: boolean;
+  retryAfterSeconds?: number;
+  message: string;
+} {
+  const message = redactSecrets(String(err?.message || 'AI provider unavailable.'));
+  const code = String(err?.code || 'AI_GENERATION_FAILED');
+  const retryAfterSeconds =
+    typeof err?.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
+      ? Math.round(err.retryAfterSeconds)
+      : undefined;
+
+  if (err?.errorCategory) {
+    return {
+      category: err.errorCategory as AiProviderErrorCategory,
+      code,
+      retryable: err?.retryable !== false,
+      retryAfterSeconds,
+      message,
+    };
+  }
+
+  if (err instanceof InvalidModelConfigError || code === 'AI_INVALID_MODEL_CONFIG') {
+    return { category: 'invalid_config', code: 'AI_INVALID_MODEL_CONFIG', retryable: false, message };
+  }
+  if (
+    err instanceof GroqTimeoutError ||
+    code === 'AI_SERVER_TIMEOUT' ||
+    err?.status === 504 ||
+    /timed out|timeout|aborted/i.test(message)
+  ) {
+    return { category: 'timeout', code: 'AI_SERVER_TIMEOUT', retryable: true, retryAfterSeconds, message };
+  }
+  if (
+    code === 'AI_DAILY_QUOTA_EXHAUSTED' ||
+    /daily\s+(?:token|request|limit|quota)|tokens\s+per\s+day|\bTPD\b|\bRPD\b|plan and billing/i.test(message)
+  ) {
+    return {
+      category: 'daily_quota_exhausted',
+      code: 'AI_DAILY_QUOTA_EXHAUSTED',
+      retryable: false,
+      retryAfterSeconds,
+      message,
+    };
+  }
+  if (
+    err instanceof GroqRateLimitError ||
+    code === 'AI_PROVIDER_RATE_LIMIT' ||
+    code === 'BACKUP_PROVIDER_RATE_LIMIT' ||
+    err?.status === 429 ||
+    /rate limit|too many requests|quota/i.test(message)
+  ) {
+    return {
+      category: 'rate_limited',
+      code: 'AI_PROVIDER_RATE_LIMIT',
+      retryable: true,
+      retryAfterSeconds,
+      message,
+    };
+  }
+  if (
+    err instanceof GroqAuthError ||
+    code === 'AI_PROVIDER_AUTH_FAILED' ||
+    code === 'BACKUP_PROVIDER_AUTH_FAILED' ||
+    err?.status === 401 ||
+    err?.status === 403 ||
+    /auth|invalid api key|unauthorized/i.test(message)
+  ) {
+    return { category: 'auth_failed', code: 'AI_PROVIDER_AUTH_FAILED', retryable: false, message };
+  }
+  if (
+    err instanceof GroqModelUnavailableError ||
+    code === 'AI_MODEL_UNAVAILABLE' ||
+    err?.status === 404 ||
+    /model.*unavailable|model_not_found|decommissioned/i.test(message)
+  ) {
+    return { category: 'model_unavailable', code: 'AI_MODEL_UNAVAILABLE', retryable: false, message };
+  }
+  return {
+    category: 'network_or_transient',
+    code,
+    retryable: err?.retryable !== false,
+    retryAfterSeconds,
+    message,
+  };
+}
+
 export class AIUnavailableError extends Error {
   status: number;
   code = 'AI_BOTH_PROVIDERS_UNAVAILABLE';
@@ -35,6 +133,14 @@ export class AIUnavailableError extends Error {
   backupAlreadyAttempted = true;
   primaryError: string;
   backupError: string;
+  primaryProvider?: AIProvider;
+  primaryCategory?: AiProviderErrorCategory;
+  primaryCode?: string;
+  backupProvider?: AIProvider;
+  backupCategory?: AiProviderErrorCategory;
+  backupCode?: string;
+  failoverAttempts: number;
+  retryAfterSeconds?: number;
 
   constructor(params: {
     message: string;
@@ -42,13 +148,29 @@ export class AIUnavailableError extends Error {
     retryable?: boolean;
     primaryError: string;
     backupError: string;
+    primaryProvider?: AIProvider;
+    primaryCategory?: AiProviderErrorCategory;
+    primaryCode?: string;
+    backupProvider?: AIProvider;
+    backupCategory?: AiProviderErrorCategory;
+    backupCode?: string;
+    failoverAttempts?: number;
+    retryAfterSeconds?: number;
   }) {
-    super(params.message);
+    super(redactSecrets(params.message));
     this.name = 'AIUnavailableError';
     this.status = params.status ?? 502;
     this.retryable = params.retryable ?? true;
-    this.primaryError = params.primaryError;
-    this.backupError = params.backupError;
+    this.primaryError = redactSecrets(params.primaryError);
+    this.backupError = redactSecrets(params.backupError);
+    this.primaryProvider = params.primaryProvider;
+    this.primaryCategory = params.primaryCategory;
+    this.primaryCode = params.primaryCode;
+    this.backupProvider = params.backupProvider;
+    this.backupCategory = params.backupCategory;
+    this.backupCode = params.backupCode;
+    this.failoverAttempts = params.failoverAttempts ?? 1;
+    this.retryAfterSeconds = params.retryAfterSeconds;
   }
 }
 
@@ -400,21 +522,70 @@ class AIRouter {
         is429: primaryErr?.status === 429,
       });
 
-      // Automatic failover to configured independent secondary provider (Gemini <-> Groq <-> OpenAI)
+      // Automatic failover to configured independent secondary provider (Gemini <-> Groq <-> OpenAI) without retry loops
       if (usageCtx?.abortSignal?.aborted) {
         throw primaryErr;
       }
-      const independentBackups = this.getConfiguredIndependentBackupAdapters(provider);
+      const attemptedProviders = new Set<AIProvider>([provider]);
+      const independentBackups = this.getConfiguredIndependentBackupAdapters(provider).filter(
+        b => !attemptedProviders.has(b.provider)
+      );
       const remainingBackupMs = overallDeadlineMs - (Date.now() - startMs);
       if (independentBackups.length === 0 || remainingBackupMs < 4000) {
         throw primaryErr;
       }
 
       let lastBackupErr: any = null;
+      let lastBackupProvider: AIProvider | undefined;
+      let failoverAttempts = 0;
+
       for (const backupAdapter of independentBackups) {
         if (usageCtx?.abortSignal?.aborted) break;
+        if (attemptedProviders.has(backupAdapter.provider)) continue;
+        attemptedProviders.add(backupAdapter.provider);
+
+        // If this backup provider was ALREADY skipped preemptively because it is in active cooldown,
+        // do NOT loop back and re-hit it — synthesize its cooldown state cleanly.
+        if (
+          preemptiveFailoverFrom &&
+          backupAdapter.provider === preemptiveFailoverFrom &&
+          this.isProviderInCooldown(backupAdapter.provider)
+        ) {
+          const cd =
+            backupAdapter.provider === 'gemini'
+              ? getGeminiCooldownStatus()
+              : backupAdapter.provider === 'groq'
+              ? getGroqCooldownStatus()
+              : null;
+          lastBackupProvider = backupAdapter.provider;
+          lastBackupErr = {
+            status: cd?.status === 'auth_failed' ? 401 : 429,
+            code:
+              cd?.status === 'daily_quota_exhausted'
+                ? 'AI_DAILY_QUOTA_EXHAUSTED'
+                : cd?.status === 'auth_failed'
+                ? 'AI_PROVIDER_AUTH_FAILED'
+                : 'AI_PROVIDER_RATE_LIMIT',
+            errorCategory:
+              cd?.status === 'daily_quota_exhausted'
+                ? 'daily_quota_exhausted'
+                : cd?.status === 'auth_failed'
+                ? 'auth_failed'
+                : 'rate_limited',
+            retryable: cd?.status === 'rate_limited',
+            retryAfterSeconds: cd?.cooldownRemainingSeconds || undefined,
+            message:
+              cd?.message ||
+              `${backupAdapter.provider} is in active cooldown (${cd?.cooldownRemainingSeconds || 0}s remaining).`,
+          };
+          continue;
+        }
+
         const budgetNow = overallDeadlineMs - (Date.now() - startMs);
         if (budgetNow < 3500) break;
+        failoverAttempts += 1;
+        lastBackupProvider = backupAdapter.provider;
+
         try {
           const backupRouted = resolveRoutedRequestParams({
             operation,
@@ -465,6 +636,7 @@ class AIRouter {
               provider: backupResponse.provider,
               model: backupResponse.model,
               durationMs: Date.now() - startMs,
+              failoverAttempts,
               reason: `Reactive failover from ${provider} to ${backupAdapter.provider}`,
             });
           }
@@ -487,29 +659,63 @@ class AIRouter {
         }
       }
 
+      const primaryInfo = classifyProviderError(primaryErr);
+      const backupInfo = classifyProviderError(lastBackupErr);
+
       const bothTimedOut =
-        (primaryErr instanceof GroqTimeoutError || primaryErr?.status === 504) &&
-        (lastBackupErr?.status === 504 ||
-          /timeout|timed out/i.test(String(lastBackupErr?.message || '')));
+        primaryInfo.category === 'timeout' && backupInfo.category === 'timeout';
       const bothRateLimited =
-        (primaryErr instanceof GroqRateLimitError || primaryErr?.status === 429) &&
-        lastBackupErr?.status === 429;
+        (primaryInfo.category === 'rate_limited' ||
+          primaryInfo.category === 'daily_quota_exhausted') &&
+        (backupInfo.category === 'rate_limited' ||
+          backupInfo.category === 'daily_quota_exhausted');
       const bothAuthFailed =
-        (primaryErr?.code === 'AI_PROVIDER_AUTH_FAILED' ||
-          primaryErr?.status === 401 ||
-          primaryErr instanceof GroqAuthError) &&
-        (lastBackupErr?.code === 'AI_PROVIDER_AUTH_FAILED' ||
-          lastBackupErr?.status === 401 ||
-          lastBackupErr instanceof GroqAuthError);
+        primaryInfo.category === 'auth_failed' && backupInfo.category === 'auth_failed';
+
+      // Respect real provider Retry-After: choose soonest actionable retry window if both have one, or the available one
+      const retryCandidates = [primaryInfo.retryAfterSeconds, backupInfo.retryAfterSeconds].filter(
+        (v): v is number => typeof v === 'number' && v > 0
+      );
+      const effectiveRetryAfterSeconds =
+        retryCandidates.length > 0 ? Math.min(...retryCandidates) : undefined;
+
+      if (usageCtx?.requestId) {
+        recordAiDiagnosticEvent({
+          requestId: usageCtx.requestId,
+          companyId: usageCtx.companyId,
+          userId: usageCtx.userId,
+          event: 'provider_error',
+          endpoint: usageCtx.endpoint,
+          operation,
+          provider,
+          model,
+          durationMs: Date.now() - startMs,
+          code: 'AI_BOTH_PROVIDERS_UNAVAILABLE',
+          errorCategory:
+            backupInfo.category === 'daily_quota_exhausted' ||
+            primaryInfo.category === 'daily_quota_exhausted'
+              ? 'daily_quota_exhausted'
+              : primaryInfo.category,
+          retryAfterSeconds: effectiveRetryAfterSeconds,
+          failoverAttempts,
+          reason: `Primary (${provider}: ${primaryInfo.category}) and backup (${lastBackupProvider || 'backup'}: ${backupInfo.category}) unavailable`,
+        });
+      }
 
       throw new AIUnavailableError({
         status: bothTimedOut ? 504 : bothRateLimited ? 429 : 502,
-        retryable: !bothAuthFailed,
-        primaryError: String(primaryErr?.message || 'Primary AI provider unavailable.'),
-        backupError: String(lastBackupErr?.message || 'Backup AI provider unavailable.'),
-        message: `Both primary (${provider}) and backup AI providers failed: Primary: ${String(
-          primaryErr?.message || 'unavailable'
-        )}. Backup: ${String(lastBackupErr?.message || 'unavailable')}.`,
+        retryable: !bothAuthFailed && (primaryInfo.retryable || backupInfo.retryable),
+        primaryError: primaryInfo.message,
+        backupError: backupInfo.message,
+        primaryProvider: provider,
+        primaryCategory: primaryInfo.category,
+        primaryCode: primaryInfo.code,
+        backupProvider: lastBackupProvider,
+        backupCategory: backupInfo.category,
+        backupCode: backupInfo.code,
+        failoverAttempts,
+        retryAfterSeconds: effectiveRetryAfterSeconds,
+        message: `Both primary (${provider}) and backup (${lastBackupProvider || 'backup'}) AI providers failed: Primary: ${primaryInfo.message}. Backup: ${backupInfo.message}.`,
       });
     }
   }

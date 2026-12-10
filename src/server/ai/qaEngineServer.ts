@@ -1,6 +1,7 @@
 import type {
   AIProvider,
   AlignmentFlag,
+  AssessmentItem,
   CourseProject,
   GeneratedModuleContent,
   PartialQAEvaluationResult,
@@ -10,12 +11,25 @@ import type {
   QADimensionWeight,
   QAEvaluationReport,
   QAIssueItem,
+  QARemediationReport,
   QAVerdict,
+  RemediationItemResult,
+  RemediationItemTargetType,
+  RemediationProviderFailure,
+  WorkflowStage,
 } from '../../types.js';
-import { aiRouter, extractAndParseJSON } from './aiRouter.js';
+import {
+  AIUnavailableError,
+  aiRouter,
+  classifyProviderError,
+  extractAndParseJSON,
+} from './aiRouter.js';
 import { aiUsageContextStorage } from '../supabaseAdmin.js';
+import { recordRemediationSummary } from './usageTelemetry.js';
+import { repairAssessmentItemWithAI } from './stageTasks.js';
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers.js';
 import { runStructuralAndConsistencyAudit } from '../../utils/courseValidation.js';
+import { repairSingleAssessmentItemDeterministic } from '../../utils/stage4Helpers.js';
 import {
   EXTERNAL_VERIFICATION_LIMITATION_NOTE,
   runAccessibilityChecks,
@@ -995,355 +1009,1645 @@ Return JSON containing ALL ${batch2Weights.length} dimension IDs from WEIGHTS:
   };
 }
 
+const BANNED_REMEDIATION_PLACEHOLDER_RE =
+  /(?:\{\{[^}]+\}\}|\[INSERT\s+[^\]]+\]|\blorem\s+ipsum\b|\bTODO\b|\bTBD\b|\bplaceholder\s+(?:text|content|example)\b|\bcoming\s+soon\b)/i;
+
+const KC_GIVEAWAY_OPTION_RE =
+  /\b(all of the above|none of the above|all the above|none the above)\b/i;
+
+function isSafeReplacementText(candidate: unknown, existing: string, minKeepRatio = 0.25): candidate is string {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (BANNED_REMEDIATION_PLACEHOLDER_RE.test(trimmed)) return false;
+  // Never replace substantial valid existing content with a stub
+  if (existing.trim().length >= 80 && trimmed.length < Math.max(40, Math.floor(existing.trim().length * minKeepRatio))) {
+    return false;
+  }
+  return true;
+}
+
+interface GranularRemediationTask {
+  itemId: string;
+  targetType: RemediationItemTargetType;
+  label: string;
+  stage: WorkflowStage;
+  moduleNumber?: number;
+  priority: number; // 0 = blocking, 1 = warning
+  findings: QAIssueItem[];
+  assessmentItemId?: string;
+  lessonId?: string;
+  caseStudyId?: string;
+  scenarioId?: string;
+  knowledgeCheckId?: string;
+}
+
+function buildProviderFailureFromError(
+  err: any,
+  fallbackProvider?: AIProvider
+): RemediationProviderFailure {
+  if (err instanceof AIUnavailableError) {
+    const primaryLabel = err.primaryProvider || fallbackProvider || 'gemini';
+    const backupLabel = err.backupProvider || (primaryLabel === 'gemini' ? 'groq' : 'gemini');
+    return {
+      primaryProvider: err.primaryProvider || fallbackProvider,
+      primaryCategory: err.primaryCategory,
+      primaryCode: err.primaryCode,
+      primaryMessage: err.primaryError,
+      backupProvider: err.backupProvider,
+      backupCategory: err.backupCategory,
+      backupCode: err.backupCode,
+      backupMessage: err.backupError,
+      failoverAttempts: err.failoverAttempts || 1,
+      retryAfterSeconds: err.retryAfterSeconds,
+      bothProvidersUnavailable: true,
+      summary: `Primary (${primaryLabel}: ${err.primaryCategory || 'unavailable'}) and backup (${backupLabel}: ${err.backupCategory || 'unavailable'}) providers were unavailable.`,
+    };
+  }
+  const info = classifyProviderError(err);
+  const prov: AIProvider | undefined = (err?.provider as AIProvider) || fallbackProvider;
+  return {
+    primaryProvider: prov,
+    primaryCategory: info.category,
+    primaryCode: info.code,
+    primaryMessage: info.message,
+    failoverAttempts: err?.backupAlreadyAttempted ? 1 : 0,
+    retryAfterSeconds: info.retryAfterSeconds,
+    bothProvidersUnavailable: Boolean(err?.backupAlreadyAttempted),
+    summary: info.message,
+  };
+}
+
+function shouldShortCircuitRemainingItems(err: any, failure: RemediationProviderFailure): boolean {
+  if (err instanceof AIUnavailableError || failure.bothProvidersUnavailable) return true;
+  const cat = failure.primaryCategory;
+  return (
+    cat === 'daily_quota_exhausted' ||
+    cat === 'auth_failed' ||
+    cat === 'model_unavailable' ||
+    cat === 'rate_limited'
+  );
+}
+
+function buildGranularAiQueue(
+  project: CourseProject,
+  findings: QAIssueItem[],
+  targetItemIds?: string[]
+): GranularRemediationTask[] {
+  const taskMap = new Map<string, GranularRemediationTask>();
+  const targetSet =
+    Array.isArray(targetItemIds) && targetItemIds.length > 0
+      ? new Set(targetItemIds.map(s => String(s || '').trim()).filter(Boolean))
+      : null;
+
+  const upsertTask = (task: Omit<GranularRemediationTask, 'findings'>, finding?: QAIssueItem) => {
+    const existing = taskMap.get(task.itemId);
+    if (existing) {
+      existing.priority = Math.min(existing.priority, task.priority);
+      if (finding && !existing.findings.some(f => f.id === finding.id && f.rule === finding.rule)) {
+        existing.findings.push(finding);
+      }
+      return;
+    }
+    taskMap.set(task.itemId, {
+      ...task,
+      findings: finding ? [finding] : [],
+    });
+  };
+
+  const assessItems = project.assessments?.items || [];
+  const modList = project.content?.modules || [];
+
+  // 1. Flagged Stage 4 individual assessment items needing AI repair (never touch passing siblings)
+  for (const item of assessItems) {
+    const itemFindings = findings.filter(f => {
+      if (f.stage !== 4 && !f.id.includes('ass')) return false;
+      const section = String(f.affectedSection || '').toLowerCase();
+      const idStr = String(f.id || '').toLowerCase();
+      const itemIdLower = String(item.id || '').toLowerCase();
+      const qPrefix = String(item.promptOrQuestion || item.title || '').trim().toLowerCase().slice(0, 32);
+      return (
+        idStr.includes(itemIdLower) ||
+        section.includes(itemIdLower) ||
+        (qPrefix.length >= 12 && section.includes(qPrefix)) ||
+        (qPrefix.length >= 12 && String(f.description || '').toLowerCase().includes(qPrefix))
+      );
+    });
+
+    const hasAiRepairFlag = Boolean(item.needsAiRepair);
+    const hasPlaceholder = BANNED_REMEDIATION_PLACEHOLDER_RE.test(
+      `${item.promptOrQuestion || ''} ${item.title || ''} ${item.modelAnswer || ''} ${(item.options || []).join(' ')}`
+    );
+    const hasInvalidChoiceOptions =
+      (item.type === 'mcq' || item.type === 'multi_response') &&
+      ((item.options || []).length < 4 || (item.correctIndices || []).length === 0);
+
+    if (itemFindings.length > 0 || hasAiRepairFlag || hasPlaceholder || hasInvalidChoiceOptions) {
+      const priority =
+        itemFindings.some(f => f.severity === 'blocking') || hasInvalidChoiceOptions || hasPlaceholder
+          ? 0
+          : 1;
+      const syntheticFinding: QAIssueItem = itemFindings[0] || {
+        id: `ass-repair-${item.id}`,
+        severity: priority === 0 ? 'blocking' : 'warning',
+        rule: 'Assessment Item Quality',
+        description: item.repairReason || 'Assessment item requires authentic distractors, verified key, or rubric completion.',
+        stage: 4,
+        affectedSection: `Stage 4 — ${item.type.toUpperCase()} (${item.id})`,
+        recommendedFix: 'Repair this single assessment item with authentic workplace options, verifiable answer key, and rationale.',
+      };
+      upsertTask(
+        {
+          itemId: `ass:${item.id}`,
+          targetType: 'assessment_item',
+          label: `Stage 4 Assessment: ${String(item.promptOrQuestion || item.title || item.id).slice(0, 72)}`,
+          stage: 4,
+          priority,
+          assessmentItemId: item.id,
+        },
+        syntheticFinding
+      );
+      for (const extra of itemFindings.slice(1)) {
+        upsertTask(
+          {
+            itemId: `ass:${item.id}`,
+            targetType: 'assessment_item',
+            label: `Stage 4 Assessment: ${String(item.promptOrQuestion || item.title || item.id).slice(0, 72)}`,
+            stage: 4,
+            priority,
+            assessmentItemId: item.id,
+          },
+          extra
+        );
+      }
+    }
+  }
+
+  // 2. Map Stage 5 findings to individual lessons, case studies, scenarios, knowledge checks, or module overview
+  const stage5Findings = findings.filter(
+    f => f.stage === 5 || typeof f.moduleNumber === 'number' || /\bmodule\s*\d+/i.test(String(f.affectedSection || ''))
+  );
+
+  for (const f of stage5Findings) {
+    const modNumMatch = String(f.affectedSection || '').match(/\bmodule\s*(\d+)\b/i);
+    const modNum =
+      typeof f.moduleNumber === 'number'
+        ? f.moduleNumber
+        : modNumMatch
+        ? Number(modNumMatch[1])
+        : modList[0]?.moduleNumber;
+    const mod = modList.find(m => m.moduleNumber === modNum);
+    if (!mod) continue;
+
+    const priority = f.severity === 'blocking' ? 0 : 1;
+    const sectionLower = String(f.affectedSection || '').toLowerCase();
+    const ruleLower = String(f.rule || '').toLowerCase();
+    const idLower = String(f.id || '').toLowerCase();
+    const excerpt = String(f.exampleExcerpt || '').trim().toLowerCase();
+    let matchedChild = false;
+
+    // 2a. Exact lesson match via lessonId, lesson title, or "Lesson N"
+    if (f.lessonId) {
+      const lesson = (mod.lessons || []).find(l => l.id === f.lessonId);
+      if (lesson) {
+        upsertTask(
+          {
+            itemId: `lesson:${mod.moduleNumber}:${lesson.id}`,
+            targetType: 'lesson',
+            label: `Module ${mod.moduleNumber} · Lesson: ${lesson.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+            lessonId: lesson.id,
+          },
+          f
+        );
+        matchedChild = true;
+      }
+    }
+
+    if (!matchedChild) {
+      const lessonIdxMatch = sectionLower.match(/\blesson\s*(\d+)\b/i);
+      const byTitle = (mod.lessons || []).find(
+        l => l.title && sectionLower.includes(l.title.toLowerCase().slice(0, 28))
+      );
+      const byIdx =
+        lessonIdxMatch && Number(lessonIdxMatch[1]) >= 1
+          ? (mod.lessons || [])[Number(lessonIdxMatch[1]) - 1]
+          : undefined;
+      const targetLesson = byTitle || byIdx;
+      if (targetLesson) {
+        upsertTask(
+          {
+            itemId: `lesson:${mod.moduleNumber}:${targetLesson.id}`,
+            targetType: 'lesson',
+            label: `Module ${mod.moduleNumber} · Lesson: ${targetLesson.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+            lessonId: targetLesson.id,
+          },
+          f
+        );
+        matchedChild = true;
+      }
+    }
+
+    // 2b. Case study match
+    if (!matchedChild && /case[\s-]?stud/i.test(`${sectionLower} ${ruleLower} ${idLower}`)) {
+      const cs =
+        (mod.workplaceCaseStudies || []).find(
+          c => c.title && sectionLower.includes(c.title.toLowerCase().slice(0, 24))
+        ) || (mod.workplaceCaseStudies || [])[0];
+      if (cs) {
+        upsertTask(
+          {
+            itemId: `cs:${mod.moduleNumber}:${cs.id}`,
+            targetType: 'case_study',
+            label: `Module ${mod.moduleNumber} · Case Study: ${cs.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+            caseStudyId: cs.id,
+          },
+          f
+        );
+        matchedChild = true;
+      }
+    }
+
+    // 2c. Scenario match
+    if (!matchedChild && /\bscenario\b/i.test(`${sectionLower} ${ruleLower} ${idLower}`)) {
+      const sc =
+        (mod.scenarios || []).find(
+          s => s.title && sectionLower.includes(s.title.toLowerCase().slice(0, 24))
+        ) || (mod.scenarios || [])[0];
+      if (sc) {
+        upsertTask(
+          {
+            itemId: `sc:${mod.moduleNumber}:${sc.id}`,
+            targetType: 'scenario',
+            label: `Module ${mod.moduleNumber} · Scenario: ${sc.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+            scenarioId: sc.id,
+          },
+          f
+        );
+        matchedChild = true;
+      }
+    }
+
+    // 2d. Knowledge check match
+    if (!matchedChild && /knowledge[\s-]?check/i.test(`${sectionLower} ${ruleLower} ${idLower}`)) {
+      const kcIdxMatch = sectionLower.match(/knowledge[\s-]?check\s*#?(\d+)/i);
+      const kc =
+        (kcIdxMatch && (mod.knowledgeChecks || [])[Number(kcIdxMatch[1]) - 1]) ||
+        (mod.knowledgeChecks || []).find(
+          k => (k.options || []).length < 4 || (k.options || []).some(o => KC_GIVEAWAY_OPTION_RE.test(o))
+        ) ||
+        (mod.knowledgeChecks || [])[0];
+      if (kc) {
+        upsertTask(
+          {
+            itemId: `kc:${mod.moduleNumber}:${kc.id}`,
+            targetType: 'knowledge_check',
+            label: `Module ${mod.moduleNumber} · Knowledge Check: ${String(kc.question || kc.id).slice(0, 60)}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+            knowledgeCheckId: kc.id,
+          },
+          f
+        );
+        matchedChild = true;
+      }
+    }
+
+    // 2e. Module overview (introduction/summary) match
+    if (!matchedChild && /\b(introduction|intro|summary|overview)\b/i.test(`${sectionLower} ${f.field || ''}`)) {
+      upsertTask(
+        {
+          itemId: `mod_overview:${mod.moduleNumber}`,
+          targetType: 'module_overview',
+          label: `Module ${mod.moduleNumber} · Introduction & Summary`,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          priority,
+        },
+        f
+      );
+      matchedChild = true;
+    }
+
+    // 2f. Match via excerpt text inside specific child item
+    if (!matchedChild && excerpt.length >= 8) {
+      const snippet = excerpt.slice(0, 48);
+      for (const l of mod.lessons || []) {
+        const hay = `${l.title} ${l.explanation} ${l.practicalApplication} ${l.guidedActivity} ${(l.workedExamples || []).join(' ')}`.toLowerCase();
+        if (hay.includes(snippet)) {
+          upsertTask(
+            {
+              itemId: `lesson:${mod.moduleNumber}:${l.id}`,
+              targetType: 'lesson',
+              label: `Module ${mod.moduleNumber} · Lesson: ${l.title}`,
+              stage: 5,
+              moduleNumber: mod.moduleNumber,
+              priority,
+              lessonId: l.id,
+            },
+            f
+          );
+          matchedChild = true;
+          break;
+        }
+      }
+      if (!matchedChild) {
+        for (const c of mod.workplaceCaseStudies || []) {
+          if (`${c.title} ${c.background} ${c.facilitatorNotes}`.toLowerCase().includes(snippet)) {
+            upsertTask(
+              {
+                itemId: `cs:${mod.moduleNumber}:${c.id}`,
+                targetType: 'case_study',
+                label: `Module ${mod.moduleNumber} · Case Study: ${c.title}`,
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                priority,
+                caseStudyId: c.id,
+              },
+              f
+            );
+            matchedChild = true;
+            break;
+          }
+        }
+      }
+      if (!matchedChild) {
+        for (const s of mod.scenarios || []) {
+          if (`${s.title} ${s.situation} ${s.challenge} ${s.decisionPrompt} ${s.modelDebrief}`.toLowerCase().includes(snippet)) {
+            upsertTask(
+              {
+                itemId: `sc:${mod.moduleNumber}:${s.id}`,
+                targetType: 'scenario',
+                label: `Module ${mod.moduleNumber} · Scenario: ${s.title}`,
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                priority,
+                scenarioId: s.id,
+              },
+              f
+            );
+            matchedChild = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // 2g. Fallback: pick ONLY the most relevant single item (never enqueue the entire module!)
+    if (!matchedChild) {
+      const firstFlaggedLesson =
+        (mod.lessons || []).find(
+          l =>
+            BANNED_REMEDIATION_PLACEHOLDER_RE.test(`${l.explanation} ${l.practicalApplication} ${l.guidedActivity}`) ||
+            String(l.explanation || '').trim().split(/\s+/).filter(Boolean).length < 350
+        ) || (mod.lessons || [])[0];
+      if (firstFlaggedLesson) {
+        upsertTask(
+          {
+            itemId: `lesson:${mod.moduleNumber}:${firstFlaggedLesson.id}`,
+            targetType: 'lesson',
+            label: `Module ${mod.moduleNumber} · Lesson: ${firstFlaggedLesson.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+            lessonId: firstFlaggedLesson.id,
+          },
+          f
+        );
+      } else {
+        upsertTask(
+          {
+            itemId: `mod_overview:${mod.moduleNumber}`,
+            targetType: 'module_overview',
+            label: `Module ${mod.moduleNumber} · Introduction & Summary`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority,
+          },
+          f
+        );
+      }
+    }
+  }
+
+  let tasks = Array.from(taskMap.values());
+
+  // 3. When selectively retrying ONLY failed item IDs, filter strictly to those IDs
+  if (targetSet) {
+    tasks = tasks.filter(t => targetSet.has(t.itemId));
+    // If a requested targetItemId exists in the project even without a synthesized finding match, allow targeted retry
+    for (const reqId of targetSet) {
+      if (tasks.some(t => t.itemId === reqId)) continue;
+      if (reqId.startsWith('ass:')) {
+        const assId = reqId.slice(4);
+        const item = assessItems.find(it => it.id === assId);
+        if (item) {
+          tasks.push({
+            itemId: reqId,
+            targetType: 'assessment_item',
+            label: `Stage 4 Assessment: ${String(item.promptOrQuestion || item.title || item.id).slice(0, 72)}`,
+            stage: 4,
+            priority: 0,
+            assessmentItemId: item.id,
+            findings: [
+              {
+                id: `retry-${reqId}`,
+                severity: 'blocking',
+                rule: 'Targeted Assessment Item Retry',
+                description: item.repairReason || 'Retry targeted Stage 4 assessment item repair.',
+                stage: 4,
+                affectedSection: `Stage 4 — ${item.id}`,
+                recommendedFix: 'Repair this single assessment item while preserving all other course content.',
+              },
+            ],
+          });
+        }
+      } else if (reqId.startsWith('lesson:')) {
+        const [, modStr, lessonId] = reqId.split(':');
+        const mod = modList.find(m => m.moduleNumber === Number(modStr));
+        const lesson = mod?.lessons.find(l => l.id === lessonId);
+        if (mod && lesson) {
+          tasks.push({
+            itemId: reqId,
+            targetType: 'lesson',
+            label: `Module ${mod.moduleNumber} · Lesson: ${lesson.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority: 0,
+            lessonId: lesson.id,
+            findings: [
+              {
+                id: `retry-${reqId}`,
+                severity: 'blocking',
+                rule: 'Targeted Lesson Remediation Retry',
+                description: 'Retry targeted remediation for this single lesson.',
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                lessonId: lesson.id,
+                affectedSection: `Module ${mod.moduleNumber} — ${lesson.title}`,
+                recommendedFix: 'Apply surgical quality, clarity, and compliance fixes to this lesson only.',
+              },
+            ],
+          });
+        }
+      } else if (reqId.startsWith('cs:')) {
+        const [, modStr, csId] = reqId.split(':');
+        const mod = modList.find(m => m.moduleNumber === Number(modStr));
+        const cs = (mod?.workplaceCaseStudies || []).find(c => c.id === csId);
+        if (mod && cs) {
+          tasks.push({
+            itemId: reqId,
+            targetType: 'case_study',
+            label: `Module ${mod.moduleNumber} · Case Study: ${cs.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority: 0,
+            caseStudyId: cs.id,
+            findings: [
+              {
+                id: `retry-${reqId}`,
+                severity: 'warning',
+                rule: 'Targeted Case Study Remediation Retry',
+                description: 'Retry targeted remediation for this case study.',
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                affectedSection: `Module ${mod.moduleNumber} — Case Study: ${cs.title}`,
+                recommendedFix: 'Ensure illustrative disclaimer and facilitator guidance are complete.',
+              },
+            ],
+          });
+        }
+      } else if (reqId.startsWith('sc:')) {
+        const [, modStr, scId] = reqId.split(':');
+        const mod = modList.find(m => m.moduleNumber === Number(modStr));
+        const sc = (mod?.scenarios || []).find(s => s.id === scId);
+        if (mod && sc) {
+          tasks.push({
+            itemId: reqId,
+            targetType: 'scenario',
+            label: `Module ${mod.moduleNumber} · Scenario: ${sc.title}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority: 0,
+            scenarioId: sc.id,
+            findings: [
+              {
+                id: `retry-${reqId}`,
+                severity: 'warning',
+                rule: 'Targeted Scenario Remediation Retry',
+                description: 'Retry targeted remediation for this scenario.',
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                affectedSection: `Module ${mod.moduleNumber} — Scenario: ${sc.title}`,
+                recommendedFix: 'Ensure realistic decision prompt and complete model debrief.',
+              },
+            ],
+          });
+        }
+      } else if (reqId.startsWith('kc:')) {
+        const [, modStr, kcId] = reqId.split(':');
+        const mod = modList.find(m => m.moduleNumber === Number(modStr));
+        const kc = (mod?.knowledgeChecks || []).find(k => k.id === kcId);
+        if (mod && kc) {
+          tasks.push({
+            itemId: reqId,
+            targetType: 'knowledge_check',
+            label: `Module ${mod.moduleNumber} · Knowledge Check: ${String(kc.question || kc.id).slice(0, 60)}`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority: 0,
+            knowledgeCheckId: kc.id,
+            findings: [
+              {
+                id: `retry-${reqId}`,
+                severity: 'warning',
+                rule: 'Targeted Knowledge Check Remediation Retry',
+                description: 'Retry targeted remediation for this knowledge check.',
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                affectedSection: `Module ${mod.moduleNumber} — Knowledge Check`,
+                recommendedFix: 'Provide 4 authentic workplace options with a verified correctIndex and rationale.',
+              },
+            ],
+          });
+        }
+      } else if (reqId.startsWith('mod_overview:')) {
+        const modNum = Number(reqId.split(':')[1]);
+        const mod = modList.find(m => m.moduleNumber === modNum);
+        if (mod) {
+          tasks.push({
+            itemId: reqId,
+            targetType: 'module_overview',
+            label: `Module ${mod.moduleNumber} · Introduction & Summary`,
+            stage: 5,
+            moduleNumber: mod.moduleNumber,
+            priority: 0,
+            findings: [
+              {
+                id: `retry-${reqId}`,
+                severity: 'warning',
+                rule: 'Targeted Module Overview Retry',
+                description: 'Retry targeted remediation for this module introduction and summary.',
+                stage: 5,
+                moduleNumber: mod.moduleNumber,
+                affectedSection: `Module ${mod.moduleNumber} — Introduction & Summary`,
+                recommendedFix: 'Apply concise compliance and clarity corrections to module introduction and summary.',
+              },
+            ],
+          });
+        }
+      }
+    }
+  }
+
+  return tasks.sort((a, b) => a.priority - b.priority);
+}
+
 /**
- * Guided, structure-preserving QA remediation:
- * Repairs assessment weightings, reconciles duration budgets without regenerating modules
- * from scratch, and applies surgical AI improvements to flagged modules for SA regulatory
- * precision, unverified case-study disclaimers, ML technical accuracy, executive audience
- * alignment, inline citations, and educational legal disclaimers.
+ * Deterministic-first, granular QA remediation:
+ * 1. Runs all zero-token deterministic repairs first and re-audits before invoking AI.
+ * 2. Queues ONLY individual failing items (single assessment item, lesson, case study,
+ *    scenario, knowledge check, or module overview) — never whole modules or passing items.
+ * 3. Preserves all deterministic and earlier AI repairs if a later item fails, short-circuits
+ *    remaining AI calls when both providers are unavailable, and returns a structured
+ *    QARemediationReport enabling selective retry of failed items only.
  */
 export async function remediateCourseQualityWithAI(params: {
   project: CourseProject;
   provider?: AIProvider;
   model?: string;
+  targetItemIds?: string[];
+  deadlineMs?: number;
 }): Promise<{
   updatedProject: CourseProject;
   changesSummary: string[];
+  remediationReport: QARemediationReport;
 }> {
-  const audit = runStructuralAndConsistencyAudit(params.project);
-  const allFindings = [...audit.blockingErrors, ...audit.warnings];
-  const changesSummary: string[] = [];
+  const startTime = Date.now();
+  const usageCtx = aiUsageContextStorage.getStore();
+  const externalSignal = usageCtx?.abortSignal;
+  const deadlineMs = Math.min(Math.max(params.deadlineMs || 44_000, 8_000), 48_000);
+  const deadline = startTime + deadlineMs;
 
-  // Deep clone project safely
+  const isTargetedRetry = Array.isArray(params.targetItemIds) && params.targetItemIds.length > 0;
+  const initialAudit = runStructuralAndConsistencyAudit(params.project);
+  const totalActionableBefore = initialAudit.blockingErrors.length + initialAudit.warnings.length;
+
+  const deterministicChanges: string[] = [];
+  const aiChanges: string[] = [];
+  const repairedItems: RemediationItemResult[] = [];
+  const failedItems: RemediationItemResult[] = [];
+
+  // Deep clone project safely so failed AI steps never corrupt original data
   const nextProject: CourseProject = JSON.parse(JSON.stringify(params.project));
 
-  // 0. Deterministically upgrade vague outcome verbs and auto-link unmapped outcomes/lessons
-  const vaguePhrases: Array<[RegExp, string]> = [
-    [/\bbe familiar with\b/gi, 'demonstrate'],
-    [/\bgain familiarity with\b/gi, 'apply'],
-    [/\bbecome familiar with\b/gi, 'apply'],
-    [/\bhave knowledge of\b/gi, 'identify'],
-    [/\bfamiliari[sz]e with\b/gi, 'apply'],
-    [/\bbe aware of\b/gi, 'identify'],
-    [/\bknow about\b/gi, 'identify'],
-    [/\blearn about\b/gi, 'apply'],
-    [/\bunderstand\b/gi, 'explain'],
-    [/\bappreciate\b/gi, 'evaluate'],
-    [/\bcomprehend\b/gi, 'interpret'],
-    [/\bgrasp\b/gi, 'analyse'],
-  ];
-  const allOutcomesList = [
-    ...(nextProject.outcomes?.courseOutcomes || []),
-    ...(nextProject.outcomes?.moduleOutcomes || []),
-  ];
-  let fixedOutcomeCount = 0;
-  for (const out of allOutcomesList) {
-    let stmt = String(out.statement || '');
-    let replacedVerb: string | null = null;
-    for (const [pattern, verb] of vaguePhrases) {
-      if (pattern.test(stmt)) {
-        stmt = stmt.replace(pattern, (matched, offset) => {
-          const isStart = offset === 0 || (matched[0] >= 'A' && matched[0] <= 'Z');
-          return isStart ? verb.charAt(0).toUpperCase() + verb.slice(1) : verb;
-        });
-        replacedVerb = verb.charAt(0).toUpperCase() + verb.slice(1);
-      }
-    }
-    if (replacedVerb) {
-      out.statement = stmt;
-      out.actionVerb = replacedVerb;
-      out.vagueWarning = undefined;
-      fixedOutcomeCount++;
-    }
-  }
-  if (fixedOutcomeCount > 0) {
-    changesSummary.push(
-      `Upgraded ${fixedOutcomeCount} vague learning outcome verb(s) to measurable Bloom action verbs.`
-    );
-  }
-
-  // Auto-link unmapped outcomes to lessons and assessments if any critical alignment gaps exist
-  const preAlign = computeFullAlignmentReport(nextProject);
-  if (preAlign.flags.some(f => f.severity === 'critical')) {
-    const cloIds = (nextProject.outcomes?.courseOutcomes || []).map(c => c.id);
-    const modOutMap = new Map<string, string[]>();
-    for (const mo of nextProject.outcomes?.moduleOutcomes || []) {
-      if (!mo.moduleId) continue;
-      modOutMap.set(mo.moduleId, [...(modOutMap.get(mo.moduleId) || []), mo.id]);
-    }
-    for (const pm of nextProject.curriculum?.modules || []) {
-      const ids = Array.from(new Set([...(modOutMap.get(pm.id) || []), ...cloIds]));
-      for (const pl of pm.lessons || []) {
-        pl.outcomeIds = Array.from(new Set([...(pl.outcomeIds || []), ...ids]));
-      }
-    }
-    for (const cm of nextProject.content?.modules || []) {
-      const ids = Array.from(new Set([...(modOutMap.get(cm.moduleId) || []), ...cloIds]));
-      for (const gl of cm.lessons || []) {
-        gl.outcomeIds = Array.from(new Set([...(gl.outcomeIds || []), ...ids]));
-      }
-    }
-    if ((nextProject.assessments?.items || []).length > 0) {
-      const assessItems = nextProject.assessments.items;
-      for (const out of allOutcomesList) {
-        const covered = assessItems.some(
-          it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id)
-        );
-        if (!covered) {
-          const targetIdx = out.moduleId
-            ? assessItems.findIndex(it => it.moduleId === out.moduleId)
-            : 0;
-          const idx = targetIdx >= 0 ? targetIdx : 0;
-          assessItems[idx].outcomeIds = Array.from(
-            new Set([...(assessItems[idx].outcomeIds || []), out.id])
-          );
+  // ======================== PHASE 1: DETERMINISTIC REMEDIATION (0 AI TOKENS) ========================
+  if (!isTargetedRetry) {
+    // 1a. Deterministically upgrade vague outcome verbs
+    const vaguePhrases: Array<[RegExp, string]> = [
+      [/\bbe familiar with\b/gi, 'demonstrate'],
+      [/\bgain familiarity with\b/gi, 'apply'],
+      [/\bbecome familiar with\b/gi, 'apply'],
+      [/\bhave knowledge of\b/gi, 'identify'],
+      [/\bfamiliari[sz]e with\b/gi, 'apply'],
+      [/\bbe aware of\b/gi, 'identify'],
+      [/\bknow about\b/gi, 'identify'],
+      [/\blearn about\b/gi, 'apply'],
+      [/\bunderstand\b/gi, 'explain'],
+      [/\bappreciate\b/gi, 'evaluate'],
+      [/\bcomprehend\b/gi, 'interpret'],
+      [/\bgrasp\b/gi, 'analyse'],
+    ];
+    const allOutcomesList = [
+      ...(nextProject.outcomes?.courseOutcomes || []),
+      ...(nextProject.outcomes?.moduleOutcomes || []),
+    ];
+    let fixedOutcomeCount = 0;
+    for (const out of allOutcomesList) {
+      let stmt = String(out.statement || '');
+      let replacedVerb: string | null = null;
+      for (const [pattern, verb] of vaguePhrases) {
+        if (pattern.test(stmt)) {
+          stmt = stmt.replace(pattern, (matched, offset) => {
+            const isStart = offset === 0 || (matched[0] >= 'A' && matched[0] <= 'Z');
+            return isStart ? verb.charAt(0).toUpperCase() + verb.slice(1) : verb;
+          });
+          replacedVerb = verb.charAt(0).toUpperCase() + verb.slice(1);
         }
       }
-    }
-    const postAlign = computeFullAlignmentReport(nextProject);
-    nextProject.assessments.alignmentFlags = postAlign.flags;
-    nextProject.assessments.alignmentScorePercent = postAlign.scorePercent;
-    changesSummary.push('Linked unmapped learning outcomes across Stage 2 lessons, Stage 5 content, and Stage 4 assessments.');
-  }
-
-  // 1. Deterministically reconcile Assessment Weightings (strict 100% total + domain split)
-  const items = nextProject.assessments?.items || [];
-  if (items.length > 0 && audit.assessmentValidation.issues.length > 0) {
-    const targetKnowledge = Number(nextProject.assessments.knowledgeWeightPercent) || 40;
-    const targetPractical = 100 - targetKnowledge;
-    nextProject.assessments.knowledgeWeightPercent = targetKnowledge;
-    nextProject.assessments.practicalWeightPercent = targetPractical;
-
-    const kItems = items.filter(it => it.assessmentDomain === 'knowledge');
-    const pItems = items.filter(it => it.assessmentDomain === 'practical');
-
-    const rebalanceDomain = (domainItems: typeof items, domainTarget: number) => {
-      if (domainItems.length === 0 || domainTarget <= 0) return;
-      const base = Math.floor(domainTarget / domainItems.length);
-      let remainder = domainTarget - base * domainItems.length;
-      for (const it of domainItems) {
-        it.weightingPercent = base + (remainder > 0 ? 1 : 0);
-        if (remainder > 0) remainder--;
-      }
-    };
-
-    if (kItems.length > 0 && pItems.length > 0) {
-      rebalanceDomain(kItems, targetKnowledge);
-      rebalanceDomain(pItems, targetPractical);
-    } else {
-      rebalanceDomain(items, 100);
-      nextProject.assessments.knowledgeWeightPercent = kItems.length > 0 ? 100 : 0;
-      nextProject.assessments.practicalWeightPercent = pItems.length > 0 ? 100 : 0;
-    }
-
-    // Ensure assessment durationMinutes are populated
-    for (const it of items) {
-      if (!it.durationMinutes || it.durationMinutes <= 0) {
-        it.durationMinutes = it.assessmentDomain === 'practical' ? 35 : 20;
+      if (replacedVerb) {
+        out.statement = stmt;
+        out.actionVerb = replacedVerb;
+        out.vagueWarning = undefined;
+        fixedOutcomeCount++;
       }
     }
-
-    const passMark = Number(nextProject.assessments.passRequirementPercent) || 70;
-    nextProject.assessments.strategySummary = `Balanced assessment strategy combining ${nextProject.assessments.knowledgeWeightPercent}% knowledge evaluation and ${nextProject.assessments.practicalWeightPercent}% practical application (total 100%), with a minimum pass threshold of ${passMark}%.`;
-    changesSummary.push(
-      `Reconciled Stage 4 assessment weights (${nextProject.assessments.knowledgeWeightPercent}% knowledge / ${nextProject.assessments.practicalWeightPercent}% practical = 100%) and aligned strategy summary with ${passMark}% pass mark.`
-    );
-  }
-
-  // 2. Deterministically reconcile duration budget if declaredHours exists and variance > 10%
-  if (audit.durationValidation.declaredMinutes && audit.durationValidation.status !== 'aligned') {
-    const targetMin = audit.durationValidation.declaredMinutes;
-    const assessMin = (nextProject.assessments?.items || []).reduce(
-      (s, it) => s + (Number(it.durationMinutes) || 0),
-      0
-    );
-    const targetLessonMin = Math.max(60, targetMin - assessMin);
-    const currLessons = (nextProject.curriculum?.modules || []).flatMap(m => m.lessons || []);
-    const genLessons = (nextProject.content?.modules || []).flatMap(m => m.lessons || []);
-    const activeCount = genLessons.length || currLessons.length;
-    if (activeCount > 0) {
-      const perLesson = Math.max(15, Math.floor(targetLessonMin / activeCount));
-      let rem = targetLessonMin - perLesson * activeCount;
-      const lessonDurationMap = new Map<string, number>();
-
-      const sourceLessons = currLessons.length > 0 ? currLessons : genLessons;
-      sourceLessons.forEach(l => {
-        const mins = perLesson + (rem > 0 ? 1 : 0);
-        if (rem > 0) rem--;
-        lessonDurationMap.set(l.id, mins);
-        l.durationMinutes = mins;
+    if (fixedOutcomeCount > 0) {
+      const msg = `Upgraded ${fixedOutcomeCount} vague learning outcome verb(s) to measurable Bloom action verbs.`;
+      deterministicChanges.push(msg);
+      repairedItems.push({
+        itemId: 'det:outcomes-verbs',
+        targetType: 'deterministic',
+        label: `Stage 3 Learning Outcomes (${fixedOutcomeCount} verbs upgraded)`,
+        stage: 3,
+        rule: 'Measurable Bloom Action Verbs',
+        status: 'repaired',
+        repairedBy: 'deterministic',
       });
-      for (const gl of genLessons) {
-        const mapped = (gl.lessonPlanId && lessonDurationMap.get(gl.lessonPlanId)) || lessonDurationMap.get(gl.id);
-        if (mapped) {
-          gl.durationMinutes = mapped;
-        } else if (currLessons.length > 0) {
-          gl.durationMinutes = perLesson;
+    }
+
+    // 1b. Deterministically auto-link unmapped outcomes across Stage 2, 4, and 5
+    const preAlign = computeFullAlignmentReport(nextProject);
+    if (
+      preAlign.flags.some(
+        f =>
+          f.severity === 'critical' ||
+          f.category === 'untaught_outcome' ||
+          f.category === 'unassessed_outcome' ||
+          f.category === 'orphan_lesson'
+      )
+    ) {
+      const cloIds = (nextProject.outcomes?.courseOutcomes || []).map(c => c.id);
+      const modOutMap = new Map<string, string[]>();
+      for (const mo of nextProject.outcomes?.moduleOutcomes || []) {
+        if (!mo.moduleId) continue;
+        modOutMap.set(mo.moduleId, [...(modOutMap.get(mo.moduleId) || []), mo.id]);
+      }
+      let linkedAny = false;
+      for (const pm of nextProject.curriculum?.modules || []) {
+        const ids = Array.from(new Set([...(modOutMap.get(pm.id) || []), ...cloIds]));
+        for (const pl of pm.lessons || []) {
+          const prevLen = (pl.outcomeIds || []).length;
+          pl.outcomeIds = Array.from(new Set([...(pl.outcomeIds || []), ...ids]));
+          if (pl.outcomeIds.length > prevLen) linkedAny = true;
         }
       }
-      changesSummary.push(
-        `Reconciled lesson + assessment timings to match declared ${nextProject.brief.estimatedDuration} (${targetMin} min total: ${targetLessonMin} min lessons + ${assessMin} min assessments).`
+      for (const cm of nextProject.content?.modules || []) {
+        const ids = Array.from(new Set([...(modOutMap.get(cm.moduleId) || []), ...cloIds]));
+        for (const gl of cm.lessons || []) {
+          const prevLen = (gl.outcomeIds || []).length;
+          gl.outcomeIds = Array.from(new Set([...(gl.outcomeIds || []), ...ids]));
+          if (gl.outcomeIds.length > prevLen) linkedAny = true;
+        }
+      }
+      if ((nextProject.assessments?.items || []).length > 0) {
+        const assessItems = nextProject.assessments.items;
+        for (const out of allOutcomesList) {
+          const covered = assessItems.some(
+            it => Array.isArray(it.outcomeIds) && it.outcomeIds.includes(out.id)
+          );
+          if (!covered) {
+            const targetIdx = out.moduleId
+              ? assessItems.findIndex(it => it.moduleId === out.moduleId)
+              : 0;
+            const idx = targetIdx >= 0 ? targetIdx : 0;
+            assessItems[idx].outcomeIds = Array.from(
+              new Set([...(assessItems[idx].outcomeIds || []), out.id])
+            );
+            linkedAny = true;
+          }
+        }
+      }
+      if (linkedAny) {
+        const postAlign = computeFullAlignmentReport(nextProject);
+        nextProject.assessments.alignmentFlags = postAlign.flags;
+        nextProject.assessments.alignmentScorePercent = postAlign.scorePercent;
+        const msg =
+          'Linked unmapped learning outcomes across Stage 2 lessons, Stage 5 content, and Stage 4 assessments.';
+        deterministicChanges.push(msg);
+        repairedItems.push({
+          itemId: 'det:alignment-links',
+          targetType: 'deterministic',
+          label: 'Outcome Alignment Mapping (Stages 2, 4, 5)',
+          stage: 4,
+          rule: 'Constructive Outcome Alignment',
+          status: 'repaired',
+          repairedBy: 'deterministic',
+        });
+      }
+    }
+
+    // 1c. Deterministically repair individual Stage 4 assessment items (giveaway options, duplicate options, rubric weights, duration)
+    const items = nextProject.assessments?.items || [];
+    if (items.length > 0) {
+      let detItemFixCount = 0;
+      nextProject.assessments.items = items.map(it => {
+        const beforeSnap = JSON.stringify(it);
+        const repaired = repairSingleAssessmentItemDeterministic(it, allOutcomesList);
+        if (JSON.stringify(repaired) !== beforeSnap) {
+          detItemFixCount++;
+          return repaired;
+        }
+        return it;
+      });
+      if (detItemFixCount > 0) {
+        deterministicChanges.push(
+          `Applied deterministic integrity repairs (options, answer keys, outcome links, rubrics) to ${detItemFixCount} Stage 4 assessment item(s).`
+        );
+        repairedItems.push({
+          itemId: 'det:assessment-items',
+          targetType: 'deterministic',
+          label: `Stage 4 Assessment Integrity (${detItemFixCount} items)`,
+          stage: 4,
+          rule: 'Assessment Item Structure & Rubrics',
+          status: 'repaired',
+          repairedBy: 'deterministic',
+        });
+      }
+    }
+
+    // 1d. Deterministically reconcile Assessment Weightings (strict 100% total + domain split)
+    const updatedItems = nextProject.assessments?.items || [];
+    if (updatedItems.length > 0 && initialAudit.assessmentValidation.issues.length > 0) {
+      const targetKnowledge = Number(nextProject.assessments.knowledgeWeightPercent) || 40;
+      const targetPractical = 100 - targetKnowledge;
+      nextProject.assessments.knowledgeWeightPercent = targetKnowledge;
+      nextProject.assessments.practicalWeightPercent = targetPractical;
+
+      const kItems = updatedItems.filter(it => it.assessmentDomain === 'knowledge');
+      const pItems = updatedItems.filter(it => it.assessmentDomain === 'practical');
+
+      const rebalanceDomain = (domainItems: AssessmentItem[], domainTarget: number) => {
+        if (domainItems.length === 0 || domainTarget <= 0) return;
+        const base = Math.floor(domainTarget / domainItems.length);
+        let remainder = domainTarget - base * domainItems.length;
+        for (const it of domainItems) {
+          it.weightingPercent = base + (remainder > 0 ? 1 : 0);
+          if (remainder > 0) remainder--;
+        }
+      };
+
+      if (kItems.length > 0 && pItems.length > 0) {
+        rebalanceDomain(kItems, targetKnowledge);
+        rebalanceDomain(pItems, targetPractical);
+      } else {
+        rebalanceDomain(updatedItems, 100);
+        nextProject.assessments.knowledgeWeightPercent = kItems.length > 0 ? 100 : 0;
+        nextProject.assessments.practicalWeightPercent = pItems.length > 0 ? 100 : 0;
+      }
+
+      for (const it of updatedItems) {
+        if (!it.durationMinutes || it.durationMinutes <= 0) {
+          it.durationMinutes = it.assessmentDomain === 'practical' ? 35 : 20;
+        }
+      }
+
+      const passMark = Number(nextProject.assessments.passRequirementPercent) || 70;
+      nextProject.assessments.strategySummary = `Balanced assessment strategy combining ${nextProject.assessments.knowledgeWeightPercent}% knowledge evaluation and ${nextProject.assessments.practicalWeightPercent}% practical application (total 100%), with a minimum pass threshold of ${passMark}%.`;
+      deterministicChanges.push(
+        `Reconciled Stage 4 assessment weights (${nextProject.assessments.knowledgeWeightPercent}% knowledge / ${nextProject.assessments.practicalWeightPercent}% practical = 100%) and aligned strategy summary with ${passMark}% pass mark.`
       );
+      repairedItems.push({
+        itemId: 'det:assessment-weights',
+        targetType: 'deterministic',
+        label: 'Stage 4 Assessment Weighting & Strategy (100%)',
+        stage: 4,
+        rule: 'Assessment Weighting Reconciliation',
+        status: 'repaired',
+        repairedBy: 'deterministic',
+      });
+    }
+
+    // 1e. Deterministically reconcile duration budget if declaredHours exists and variance > 10%
+    if (
+      initialAudit.durationValidation.declaredMinutes &&
+      initialAudit.durationValidation.status !== 'aligned'
+    ) {
+      const targetMin = initialAudit.durationValidation.declaredMinutes;
+      const assessMin = (nextProject.assessments?.items || []).reduce(
+        (s, it) => s + (Number(it.durationMinutes) || 0),
+        0
+      );
+      const targetLessonMin = Math.max(60, targetMin - assessMin);
+      const currLessons = (nextProject.curriculum?.modules || []).flatMap(m => m.lessons || []);
+      const genLessons = (nextProject.content?.modules || []).flatMap(m => m.lessons || []);
+      const activeCount = genLessons.length || currLessons.length;
+      if (activeCount > 0) {
+        const perLesson = Math.max(15, Math.floor(targetLessonMin / activeCount));
+        let rem = targetLessonMin - perLesson * activeCount;
+        const lessonDurationMap = new Map<string, number>();
+
+        const sourceLessons = currLessons.length > 0 ? currLessons : genLessons;
+        sourceLessons.forEach(l => {
+          const mins = perLesson + (rem > 0 ? 1 : 0);
+          if (rem > 0) rem--;
+          lessonDurationMap.set(l.id, mins);
+          l.durationMinutes = mins;
+        });
+        for (const gl of genLessons) {
+          const mapped =
+            (gl.lessonPlanId && lessonDurationMap.get(gl.lessonPlanId)) ||
+            lessonDurationMap.get(gl.id);
+          if (mapped) {
+            gl.durationMinutes = mapped;
+          } else if (currLessons.length > 0) {
+            gl.durationMinutes = perLesson;
+          }
+        }
+        deterministicChanges.push(
+          `Reconciled lesson + assessment timings to match declared ${nextProject.brief.estimatedDuration} (${targetMin} min total: ${targetLessonMin} min lessons + ${assessMin} min assessments).`
+        );
+        repairedItems.push({
+          itemId: 'det:duration-budget',
+          targetType: 'deterministic',
+          label: `Course Duration Reconciliation (${targetMin} min)`,
+          stage: 5,
+          rule: 'Duration Budget Consistency',
+          status: 'repaired',
+          repairedBy: 'deterministic',
+        });
+      }
+    }
+
+    // 1f. Deterministically fix statutory Act naming (PEPUDA) & educational legal disclaimer BEFORE AI checks
+    const modListDet = nextProject.content?.modules || [];
+    let statutoryFixed = false;
+    const pepudaIncorrectRe = /\bPromotion of Equality and Prevention of Unfair Discrimination Act\s*(?!4 of 2000\b)(?:\d+\s+of\s+\d{4})?/gi;
+    const statuteMentionRe = /\b(POPIA|PEPUDA|Cybercrimes Act|FAIS|FICA|BCEA|LRA|OHSA|Act\s+\d+\s+of\s+\d{4})\b/i;
+    const disclaimerRe = /\b(does not constitute (?:formal )?legal advice|educational purposes only,?\s*not legal advice)\b/i;
+    const disclaimerText =
+      '*Educational Guidance Disclaimer: Regulatory and legislative discussions in this programme are provided for educational purposes only, not legal advice; organisations should consult qualified legal counsel for formal compliance sign-off.*';
+
+    for (const mod of modListDet) {
+      if (pepudaIncorrectRe.test(mod.introduction || '')) {
+        mod.introduction = mod.introduction.replace(
+          pepudaIncorrectRe,
+          'Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000'
+        );
+        statutoryFixed = true;
+      }
+      for (const l of mod.lessons || []) {
+        if (pepudaIncorrectRe.test(l.explanation || '')) {
+          l.explanation = l.explanation.replace(
+            pepudaIncorrectRe,
+            'Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000'
+          );
+          statutoryFixed = true;
+        }
+        if (statuteMentionRe.test(l.explanation || '') && !disclaimerRe.test(l.explanation || '')) {
+          l.explanation = `${String(l.explanation || '').trim()}\n\n${disclaimerText}`;
+          statutoryFixed = true;
+        }
+      }
+    }
+    const firstModDet = modListDet[0] as GeneratedModuleContent | undefined;
+    const fullCorpusDet = modListDet
+      .map(m => `${m.introduction} ${m.lessons.map(l => l.explanation).join(' ')}`)
+      .join(' ');
+    if (
+      firstModDet &&
+      statuteMentionRe.test(fullCorpusDet) &&
+      !disclaimerRe.test(firstModDet.introduction || '')
+    ) {
+      firstModDet.introduction = `${String(firstModDet.introduction || '').trim()}\n\n${disclaimerText}`;
+      statutoryFixed = true;
+    }
+    if (statutoryFixed) {
+      deterministicChanges.push(
+        'Standardised statutory Act naming and added explicit educational non-legal-advice disclaimer to affected modules/lessons.'
+      );
+      repairedItems.push({
+        itemId: 'det:statutory-disclaimers',
+        targetType: 'deterministic',
+        label: 'Statutory Naming & Educational Legal Disclaimers',
+        stage: 5,
+        rule: 'Statutory & Legal Disclaimer Compliance',
+        status: 'repaired',
+        repairedBy: 'deterministic',
+      });
+    }
+
+    // 1g. Deterministically clean giveaway options / bounds on Stage 5 Knowledge Checks (without wiping valid items)
+    let kcDetFixed = 0;
+    for (const mod of modListDet) {
+      for (const kc of mod.knowledgeChecks || []) {
+        if (!Array.isArray(kc.options) || kc.options.length === 0) continue;
+        const origCorrect = kc.options[kc.correctIndex];
+        const filtered = kc.options.filter(o => !KC_GIVEAWAY_OPTION_RE.test(String(o || '')));
+        if (filtered.length !== kc.options.length && filtered.length >= 2) {
+          const newIdx = origCorrect ? filtered.indexOf(origCorrect) : 0;
+          if (newIdx >= 0) {
+            kc.options = filtered;
+            kc.correctIndex = newIdx;
+            kcDetFixed++;
+          }
+        } else if (
+          !Number.isInteger(kc.correctIndex) ||
+          kc.correctIndex < 0 ||
+          kc.correctIndex >= kc.options.length
+        ) {
+          kc.correctIndex = 0;
+          kcDetFixed++;
+        }
+      }
+    }
+    if (kcDetFixed > 0) {
+      deterministicChanges.push(
+        `Cleaned giveaway options / verified answer index on ${kcDetFixed} Stage 5 knowledge check(s).`
+      );
+      repairedItems.push({
+        itemId: 'det:knowledge-checks',
+        targetType: 'deterministic',
+        label: `Stage 5 Knowledge Checks (${kcDetFixed} cleaned)`,
+        stage: 5,
+        rule: 'Knowledge Check Option Integrity',
+        status: 'repaired',
+        repairedBy: 'deterministic',
+      });
     }
   }
 
-  // 3. Targeted AI remediation on affected content modules (preserving existing modules/lessons/structure)
-  const modList = nextProject.content?.modules || [];
+  // Re-audit AFTER deterministic repairs so we NEVER call AI for issues already resolved!
+  const postDetAudit = runStructuralAndConsistencyAudit(nextProject);
+  const remainingFindings = [...postDetAudit.blockingErrors, ...postDetAudit.warnings];
+
+  // ======================== PHASE 2: GRANULAR SINGLE-ITEM AI QUEUE ========================
+  const taskQueue = buildGranularAiQueue(nextProject, remainingFindings, params.targetItemIds);
+
   const isExecutive = /\b(executive|ceo|cfo|coo|cto|c-suite|board|director|senior decision[- ]maker)\b/i.test(
     `${nextProject.brief?.title || ''} ${nextProject.brief?.targetAudience || ''} ${nextProject.brief?.targetJobRoles || ''}`
   );
+  const compactSources = (nextProject.sources || [])
+    .slice(0, 8)
+    .map((s, idx) => ({
+      ref: `Source ${idx + 1}`,
+      title: s.title,
+      org: s.authorOrOrganisation,
+      status: s.verificationStatus,
+    }));
+  const allOutcomes = [
+    ...(nextProject.outcomes?.courseOutcomes || []),
+    ...(nextProject.outcomes?.moduleOutcomes || []),
+  ];
 
-  const modulesNeedingPolish = modList.filter((cm, idx) =>
-    allFindings.some(
-      f =>
-        f.moduleNumber === cm.moduleNumber ||
-        (new RegExp(`\\bmodule\\s*${cm.moduleNumber}\\b`, 'i').test(String(f.affectedSection || ''))) ||
-        (!f.moduleNumber && !/module\s*\d+/i.test(String(f.affectedSection || '')) && f.stage === 5 && idx === 0)
-    )
-  );
+  // ======================== PHASE 3: RESILIENT PER-ITEM EXECUTION ========================
+  let aiRepairsAttempted = 0;
+  let aiRepairsCompleted = 0;
+  let aiRepairsFailed = 0;
+  let lastProviderUsed: AIProvider | undefined;
+  let lastModelUsed: string | undefined;
+  let providerFailure: RemediationProviderFailure | undefined;
+  let shortCircuitFailure: RemediationProviderFailure | null = null;
+  let shortCircuitCategory: RemediationItemResult['errorCategory'];
+  let shortCircuitCode: string | undefined;
+  let shortCircuitRetryAfter: number | undefined;
 
-  for (const mod of modulesNeedingPolish) {
-    const modFindings = allFindings.filter(
-      f =>
-        f.moduleNumber === mod.moduleNumber ||
-        new RegExp(`\\bmodule\\s*${mod.moduleNumber}\\b`, 'i').test(String(f.affectedSection || '')) ||
-        (!f.moduleNumber && !/module\s*\d+/i.test(String(f.affectedSection || '')) && f.stage === 5 && mod.moduleNumber === (modList[0]?.moduleNumber ?? 1))
-    );
-    if (modFindings.length === 0) continue;
+  for (const task of taskQueue) {
+    const remainingBudgetMs = deadline - Date.now();
+    if (externalSignal?.aborted || remainingBudgetMs < 4_500) {
+      aiRepairsFailed++;
+      failedItems.push({
+        itemId: task.itemId,
+        targetType: task.targetType,
+        label: task.label,
+        stage: task.stage,
+        moduleNumber: task.moduleNumber,
+        rule: task.findings[0]?.rule,
+        status: 'failed',
+        errorCategory: 'timeout',
+        errorCode: 'AI_SERVER_TIMEOUT',
+        reason: externalSignal?.aborted
+          ? 'Remediation was cancelled before this item started. Existing repairs were preserved.'
+          : 'Request time budget reached before this item could be repaired. Retry failed items only to finish.',
+        retryable: true,
+      });
+      if (!providerFailure) {
+        providerFailure = {
+          primaryProvider: params.provider || 'gemini',
+          primaryCategory: 'timeout',
+          primaryCode: 'AI_SERVER_TIMEOUT',
+          primaryMessage: 'Request time budget reached before all items completed.',
+          failoverAttempts: 0,
+          bothProvidersUnavailable: false,
+          summary:
+            'Request time budget reached after preserving completed repairs. Retry failed items only to continue.',
+        };
+      }
+      continue;
+    }
 
-    const res = await aiRouter.execute({
-      operation: 'qa.remediate',
-      provider: params.provider,
-      model: params.model,
-      responseFormat: 'json',
-      temperature: 0.15,
-      maxTokens: 2000,
-      timeoutMs: 32000,
-      systemInstruction: `You are performing a surgical Quality & Compliance Remediation on Module ${mod.moduleNumber} of "${nextProject.brief.title}".
-PRESERVATION RULES:
-- DO NOT remove, rename, or replace lessons, case studies, or scenarios. Retain all valid content.
-- ONLY apply targeted corrections for the flagged defects:
-  1. ${buildCompliancePackPromptBlock(nextProject.brief)}
-  2. PEPUDA exact title: "Promotion of Equality and Prevention of Unfair Discrimination Act 4 of 2000". Include "educational purposes only, not legal advice" disclaimer in Module 1 AND every lesson citing legislation.
-  3. Unverified claims/ZAR figures/percentages/time savings/ROI multipliers: NEVER invent real citations; explicitly label them "Invented for illustration — not real data" or "Illustrative hypothetical scenario (not empirical data)".
-  4. ${buildDomainTechnicalAccuracyBlock(nextProject.brief)}
-  5. ${isExecutive ? 'Executive Audience: Convert any mandatory Python/Pandas/Fairlearn/coding tasks into executive governance interpretation, risk evaluation, and vendor interrogation exercises.' : 'Keep activities aligned to learner role.'}
-  6. Add plain-text alt descriptions ("This diagram illustrates...") for any referenced visual/diagram, label any bespoke heuristic "Course Working Model (not an industry standard)", and cite registered sources inline where applicable.
-Return ONLY valid JSON matching the exact module lessons/caseStudies/scenarios structure supplied.`,
-      prompt: `FLAGGED QA ISSUES FOR MODULE ${mod.moduleNumber}:
-${JSON.stringify(modFindings.map(f => ({ rule: f.rule, section: f.affectedSection, fix: f.recommendedFix, excerpt: f.exampleExcerpt })))}
+    if (shortCircuitFailure) {
+      aiRepairsFailed++;
+      failedItems.push({
+        itemId: task.itemId,
+        targetType: task.targetType,
+        label: task.label,
+        stage: task.stage,
+        moduleNumber: task.moduleNumber,
+        rule: task.findings[0]?.rule,
+        status: 'failed',
+        errorCategory: shortCircuitCategory,
+        errorCode: shortCircuitCode,
+        reason: `Skipped because AI providers are currently unavailable (${shortCircuitFailure.summary}). Existing content preserved.`,
+        retryable: shortCircuitCategory !== 'auth_failed' && shortCircuitCategory !== 'model_unavailable',
+        retryAfterSeconds: shortCircuitRetryAfter,
+      });
+      continue;
+    }
 
-REGISTERED SOURCES:
-${JSON.stringify((nextProject.sources || []).map((s, idx) => ({ ref: `Source ${idx + 1}`, title: s.title, org: s.authorOrOrganisation, status: s.verificationStatus })))}
-
-CURRENT MODULE DATA (preserve IDs, titles, counts):
-${JSON.stringify({
-  introduction: mod.introduction,
-  summary: mod.summary,
-  lessons: (mod.lessons || []).map(l => ({
-    id: l.id,
-    title: l.title,
-    explanation: String(l.explanation || '').slice(0, 1600),
-    practicalApplication: String(l.practicalApplication || '').slice(0, 450),
-    guidedActivity: String(l.guidedActivity || '').slice(0, 450),
-    workedExamples: (l.workedExamples || []).slice(0, 2).map(w => String(w || '').slice(0, 400)),
-  })),
-  workplaceCaseStudies: (mod.workplaceCaseStudies || []).map(c => ({
-    id: c.id,
-    title: c.title,
-    background: c.background,
-    facilitatorNotes: c.facilitatorNotes,
-  })),
-  scenarios: (mod.scenarios || []).map(s => ({
-    id: s.id,
-    title: s.title,
-    situation: s.situation,
-    challenge: s.challenge,
-    decisionPrompt: s.decisionPrompt,
-    modelDebrief: s.modelDebrief,
-  })),
-})}
-
-Return JSON:
-{
-  "introduction": "...",
-  "summary": "...",
-  "lessons": [{ "id": "...", "explanation": "...", "practicalApplication": "...", "guidedActivity": "...", "workedExamples": ["..."] }],
-  "workplaceCaseStudies": [{ "id": "...", "background": "...", "facilitatorNotes": "..." }],
-  "scenarios": [{ "id": "...", "situation": "...", "challenge": "...", "decisionPrompt": "...", "modelDebrief": "..." }],
-  "appliedFixes": ["Short summary of what changed"]
-}`,
-    });
+    const itemStart = Date.now();
+    const itemTimeoutMs = Math.min(18_000, Math.max(6_000, remainingBudgetMs - 1_500));
+    aiRepairsAttempted++;
 
     try {
-      const patched = extractAndParseJSON<any>(res.text);
-      if (typeof patched.introduction === 'string' && patched.introduction.trim()) {
-        mod.introduction = patched.introduction;
-      }
-      if (typeof patched.summary === 'string' && patched.summary.trim()) {
-        mod.summary = patched.summary;
-      }
-      if (Array.isArray(patched.lessons)) {
-        for (const pl of patched.lessons) {
-          const orig = mod.lessons.find(l => l.id === pl.id);
-          if (orig) {
-            if (typeof pl.explanation === 'string' && pl.explanation.trim()) orig.explanation = pl.explanation;
-            if (typeof pl.practicalApplication === 'string' && pl.practicalApplication.trim()) orig.practicalApplication = pl.practicalApplication;
-            if (typeof pl.guidedActivity === 'string' && pl.guidedActivity.trim()) orig.guidedActivity = pl.guidedActivity;
-            if (Array.isArray(pl.workedExamples) && pl.workedExamples.length > 0) orig.workedExamples = pl.workedExamples;
-          }
+      if (task.targetType === 'assessment_item' && task.assessmentItemId) {
+        const idx = (nextProject.assessments?.items || []).findIndex(
+          it => it.id === task.assessmentItemId
+        );
+        if (idx === -1) continue;
+        const origItem = nextProject.assessments.items[idx];
+        const mappedOutcomes = allOutcomes
+          .filter(o => (origItem.outcomeIds || []).includes(o.id))
+          .map(o => ({
+            id: o.id,
+            code: o.code,
+            statement: o.statement,
+            bloomLevel: o.bloomLevel,
+          }));
+        const res = await repairAssessmentItemWithAI({
+          item: origItem,
+          mappedOutcomes:
+            mappedOutcomes.length > 0
+              ? mappedOutcomes
+              : allOutcomes.slice(0, 3).map(o => ({
+                  id: o.id,
+                  code: o.code,
+                  statement: o.statement,
+                  bloomLevel: o.bloomLevel,
+                })),
+          briefSummary: {
+            title: nextProject.brief.title,
+            industryDomain: nextProject.brief.industryDomain,
+            targetAudience: nextProject.brief.targetAudience,
+            targetJobRoles: nextProject.brief.targetJobRoles,
+            experienceLevel: nextProject.brief.experienceLevel,
+            aiIntegrationMode: nextProject.brief.aiIntegrationMode,
+          },
+          reason: task.findings.map(f => `${f.rule}: ${f.recommendedFix}`).join(' | '),
+          otherQuestionStems: (nextProject.assessments.items || [])
+            .filter(it => it.id !== origItem.id)
+            .map(it => it.promptOrQuestion || it.title),
+          provider: params.provider,
+          model: params.model,
+          timeoutMs: itemTimeoutMs,
+        });
+
+        const candidate = res.repairedItem;
+        if (
+          candidate &&
+          candidate.id === origItem.id &&
+          isSafeReplacementText(candidate.promptOrQuestion, origItem.promptOrQuestion, 0.2)
+        ) {
+          nextProject.assessments.items[idx] = {
+            ...origItem,
+            ...candidate,
+            id: origItem.id,
+            weightingPercent: origItem.weightingPercent,
+          };
+          lastProviderUsed = res.providerUsed;
+          lastModelUsed = res.modelUsed;
+          aiRepairsCompleted++;
+          const note = `Stage 4: Repaired assessment item "${String(origItem.promptOrQuestion || origItem.title || origItem.id).slice(0, 56)}".`;
+          aiChanges.push(note);
+          repairedItems.push({
+            itemId: task.itemId,
+            targetType: 'assessment_item',
+            label: task.label,
+            stage: 4,
+            rule: task.findings[0]?.rule,
+            status: 'repaired',
+            repairedBy: 'ai',
+            provider: res.providerUsed,
+            model: res.modelUsed,
+            durationMs: Date.now() - itemStart,
+          });
+        } else {
+          throw new Error('AI returned an invalid or placeholder assessment patch; original item preserved.');
         }
+        continue;
       }
-      if (Array.isArray(patched.workplaceCaseStudies)) {
-        for (const pc of patched.workplaceCaseStudies) {
-          const orig = (mod.workplaceCaseStudies || []).find(c => c.id === pc.id);
-          if (orig) {
-            if (typeof pc.background === 'string' && pc.background.trim()) orig.background = pc.background;
-            if (typeof pc.facilitatorNotes === 'string' && pc.facilitatorNotes.trim()) orig.facilitatorNotes = pc.facilitatorNotes;
-          }
+
+      const mod = (nextProject.content?.modules || []).find(
+        m => m.moduleNumber === task.moduleNumber
+      );
+      if (!mod) continue;
+
+      const commonSystemRules = `You are performing a SURGICAL single-item QA repair for "${nextProject.brief.title}".
+PRESERVATION RULES:
+- Repair ONLY the single supplied item. NEVER output placeholders ({{...}}, [INSERT...], TODO, TBD, lorem ipsum).
+- Preserve existing structure, ID, title, and valid technical depth.
+- ${buildCompliancePackPromptBlock(nextProject.brief)}
+- ${buildDomainTechnicalAccuracyBlock(nextProject.brief)}
+- Unverified claims/ZAR figures/ROI percentages: NEVER invent real citations; explicitly label as "Illustrative hypothetical scenario (not empirical data)".
+- ${isExecutive ? 'Executive Audience: Replace mandatory coding tasks with executive governance interpretation and risk evaluation exercises.' : 'Keep exercises aligned to learner role.'}
+Return ONLY valid JSON.`;
+
+      const findingsPayload = task.findings.map(f => ({
+        rule: f.rule,
+        section: f.affectedSection,
+        fix: f.recommendedFix,
+        excerpt: f.exampleExcerpt,
+      }));
+
+      if (task.targetType === 'lesson' && task.lessonId) {
+        const lesson = (mod.lessons || []).find(l => l.id === task.lessonId);
+        if (!lesson) continue;
+        const res = await aiRouter.execute({
+          operation: 'qa.remediate',
+          provider: params.provider,
+          model: params.model,
+          thinkingLevel: 'LOW',
+          responseFormat: 'json',
+          temperature: 0.15,
+          maxTokens: 1800,
+          timeoutMs: itemTimeoutMs,
+          systemInstruction: commonSystemRules,
+          prompt: `REPAIR THIS SINGLE LESSON ONLY (Module ${mod.moduleNumber}):
+FLAGGED ISSUES: ${JSON.stringify(findingsPayload)}
+REGISTERED SOURCES: ${JSON.stringify(compactSources)}
+CURRENT LESSON:
+${JSON.stringify({
+  id: lesson.id,
+  title: lesson.title,
+  explanation: String(lesson.explanation || '').slice(0, 2200),
+  practicalApplication: String(lesson.practicalApplication || '').slice(0, 600),
+  guidedActivity: String(lesson.guidedActivity || '').slice(0, 600),
+  workedExamples: (lesson.workedExamples || []).slice(0, 2).map(w => String(w || '').slice(0, 450)),
+})}
+Return JSON:
+{
+  "explanation": "...",
+  "practicalApplication": "...",
+  "guidedActivity": "...",
+  "workedExamples": ["..."],
+  "appliedFix": "Short 1-sentence summary of fix"
+}`,
+        });
+
+        const patched = extractAndParseJSON<any>(res.text);
+        let appliedAnyField = false;
+        if (isSafeReplacementText(patched?.explanation, lesson.explanation || '')) {
+          lesson.explanation = patched.explanation.trim();
+          appliedAnyField = true;
         }
-      }
-      if (Array.isArray(patched.scenarios)) {
-        for (const ps of patched.scenarios) {
-          const orig = (mod.scenarios || []).find(s => s.id === ps.id);
-          if (orig) {
-            if (typeof ps.situation === 'string' && ps.situation.trim()) orig.situation = ps.situation;
-            if (typeof ps.challenge === 'string' && ps.challenge.trim()) orig.challenge = ps.challenge;
-            if (typeof ps.decisionPrompt === 'string' && ps.decisionPrompt.trim()) orig.decisionPrompt = ps.decisionPrompt;
-            if (typeof ps.modelDebrief === 'string' && ps.modelDebrief.trim()) orig.modelDebrief = ps.modelDebrief;
-          }
+        if (isSafeReplacementText(patched?.practicalApplication, lesson.practicalApplication || '')) {
+          lesson.practicalApplication = patched.practicalApplication.trim();
+          appliedAnyField = true;
         }
-      }
-      if (Array.isArray(patched.appliedFixes)) {
-        for (const note of patched.appliedFixes) {
-          changesSummary.push(`Module ${mod.moduleNumber}: ${note}`);
+        if (isSafeReplacementText(patched?.guidedActivity, lesson.guidedActivity || '')) {
+          lesson.guidedActivity = patched.guidedActivity.trim();
+          appliedAnyField = true;
         }
-      } else {
-        changesSummary.push(`Module ${mod.moduleNumber}: Applied targeted compliance, factual, technical, and audience remediation.`);
+        if (
+          Array.isArray(patched?.workedExamples) &&
+          patched.workedExamples.length > 0 &&
+          patched.workedExamples.every((w: any) => typeof w === 'string' && w.trim() && !BANNED_REMEDIATION_PLACEHOLDER_RE.test(w))
+        ) {
+          lesson.workedExamples = patched.workedExamples.map((w: string) => w.trim());
+          appliedAnyField = true;
+        }
+        if (!appliedAnyField) {
+          throw new Error('AI lesson patch did not pass safety validation; original lesson preserved.');
+        }
+
+        lastProviderUsed = res.provider;
+        lastModelUsed = res.model;
+        aiRepairsCompleted++;
+        const fixNote =
+          typeof patched?.appliedFix === 'string' && patched.appliedFix.trim()
+            ? `Module ${mod.moduleNumber} (${lesson.title}): ${patched.appliedFix.trim()}`
+            : `Module ${mod.moduleNumber}: Applied targeted QA repair to lesson "${lesson.title}".`;
+        aiChanges.push(fixNote);
+        repairedItems.push({
+          itemId: task.itemId,
+          targetType: 'lesson',
+          label: task.label,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          rule: task.findings[0]?.rule,
+          status: 'repaired',
+          repairedBy: 'ai',
+          provider: res.provider,
+          model: res.model,
+          durationMs: Date.now() - itemStart,
+        });
+      } else if (task.targetType === 'case_study' && task.caseStudyId) {
+        const cs = (mod.workplaceCaseStudies || []).find(c => c.id === task.caseStudyId);
+        if (!cs) continue;
+        const res = await aiRouter.execute({
+          operation: 'qa.remediate',
+          provider: params.provider,
+          model: params.model,
+          thinkingLevel: 'LOW',
+          responseFormat: 'json',
+          temperature: 0.15,
+          maxTokens: 1100,
+          timeoutMs: itemTimeoutMs,
+          systemInstruction: commonSystemRules,
+          prompt: `REPAIR THIS SINGLE WORKPLACE CASE STUDY ONLY (Module ${mod.moduleNumber}):
+FLAGGED ISSUES: ${JSON.stringify(findingsPayload)}
+REGISTERED SOURCES: ${JSON.stringify(compactSources)}
+CURRENT CASE STUDY:
+${JSON.stringify({ id: cs.id, title: cs.title, background: cs.background, facilitatorNotes: cs.facilitatorNotes })}
+Return JSON:
+{ "background": "...", "facilitatorNotes": "...", "appliedFix": "Short 1-sentence summary" }`,
+        });
+
+        const patched = extractAndParseJSON<any>(res.text);
+        let applied = false;
+        if (isSafeReplacementText(patched?.background, cs.background || '')) {
+          cs.background = patched.background.trim();
+          applied = true;
+        }
+        if (isSafeReplacementText(patched?.facilitatorNotes, cs.facilitatorNotes || '')) {
+          cs.facilitatorNotes = patched.facilitatorNotes.trim();
+          applied = true;
+        }
+        if (!applied) {
+          throw new Error('AI case study patch did not pass safety validation; original content preserved.');
+        }
+
+        lastProviderUsed = res.provider;
+        lastModelUsed = res.model;
+        aiRepairsCompleted++;
+        aiChanges.push(
+          `Module ${mod.moduleNumber}: ${patched?.appliedFix || `Repaired case study "${cs.title}".`}`
+        );
+        repairedItems.push({
+          itemId: task.itemId,
+          targetType: 'case_study',
+          label: task.label,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          rule: task.findings[0]?.rule,
+          status: 'repaired',
+          repairedBy: 'ai',
+          provider: res.provider,
+          model: res.model,
+          durationMs: Date.now() - itemStart,
+        });
+      } else if (task.targetType === 'scenario' && task.scenarioId) {
+        const sc = (mod.scenarios || []).find(s => s.id === task.scenarioId);
+        if (!sc) continue;
+        const res = await aiRouter.execute({
+          operation: 'qa.remediate',
+          provider: params.provider,
+          model: params.model,
+          thinkingLevel: 'LOW',
+          responseFormat: 'json',
+          temperature: 0.15,
+          maxTokens: 1100,
+          timeoutMs: itemTimeoutMs,
+          systemInstruction: commonSystemRules,
+          prompt: `REPAIR THIS SINGLE SCENARIO ONLY (Module ${mod.moduleNumber}):
+FLAGGED ISSUES: ${JSON.stringify(findingsPayload)}
+CURRENT SCENARIO:
+${JSON.stringify({
+  id: sc.id,
+  title: sc.title,
+  situation: sc.situation,
+  challenge: sc.challenge,
+  decisionPrompt: sc.decisionPrompt,
+  modelDebrief: sc.modelDebrief,
+})}
+Return JSON:
+{ "situation": "...", "challenge": "...", "decisionPrompt": "...", "modelDebrief": "...", "appliedFix": "Short 1-sentence summary" }`,
+        });
+
+        const patched = extractAndParseJSON<any>(res.text);
+        let applied = false;
+        if (isSafeReplacementText(patched?.situation, sc.situation || '')) {
+          sc.situation = patched.situation.trim();
+          applied = true;
+        }
+        if (isSafeReplacementText(patched?.challenge, sc.challenge || '')) {
+          sc.challenge = patched.challenge.trim();
+          applied = true;
+        }
+        if (isSafeReplacementText(patched?.decisionPrompt, sc.decisionPrompt || '')) {
+          sc.decisionPrompt = patched.decisionPrompt.trim();
+          applied = true;
+        }
+        if (isSafeReplacementText(patched?.modelDebrief, sc.modelDebrief || '')) {
+          sc.modelDebrief = patched.modelDebrief.trim();
+          applied = true;
+        }
+        if (!applied) {
+          throw new Error('AI scenario patch did not pass safety validation; original content preserved.');
+        }
+
+        lastProviderUsed = res.provider;
+        lastModelUsed = res.model;
+        aiRepairsCompleted++;
+        aiChanges.push(
+          `Module ${mod.moduleNumber}: ${patched?.appliedFix || `Repaired scenario "${sc.title}".`}`
+        );
+        repairedItems.push({
+          itemId: task.itemId,
+          targetType: 'scenario',
+          label: task.label,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          rule: task.findings[0]?.rule,
+          status: 'repaired',
+          repairedBy: 'ai',
+          provider: res.provider,
+          model: res.model,
+          durationMs: Date.now() - itemStart,
+        });
+      } else if (task.targetType === 'knowledge_check' && task.knowledgeCheckId) {
+        const kc = (mod.knowledgeChecks || []).find(k => k.id === task.knowledgeCheckId);
+        if (!kc) continue;
+        const res = await aiRouter.execute({
+          operation: 'qa.remediate',
+          provider: params.provider,
+          model: params.model,
+          thinkingLevel: 'LOW',
+          responseFormat: 'json',
+          temperature: 0.15,
+          maxTokens: 900,
+          timeoutMs: itemTimeoutMs,
+          systemInstruction: commonSystemRules,
+          prompt: `REPAIR THIS SINGLE KNOWLEDGE CHECK ONLY (Module ${mod.moduleNumber}):
+FLAGGED ISSUES: ${JSON.stringify(findingsPayload)}
+CURRENT KNOWLEDGE CHECK:
+${JSON.stringify({ id: kc.id, question: kc.question, options: kc.options, correctIndex: kc.correctIndex, explanation: kc.explanation })}
+Return JSON with 4 authentic options (no "All of the above"/"None of the above"):
+{ "question": "...", "options": ["...", "...", "...", "..."], "correctIndex": 0, "explanation": "...", "appliedFix": "Short 1-sentence summary" }`,
+        });
+
+        const patched = extractAndParseJSON<any>(res.text);
+        const validOptions =
+          Array.isArray(patched?.options) &&
+          patched.options.length >= 2 &&
+          patched.options.every(
+            (o: any) =>
+              typeof o === 'string' &&
+              o.trim().length > 0 &&
+              !KC_GIVEAWAY_OPTION_RE.test(o) &&
+              !BANNED_REMEDIATION_PLACEHOLDER_RE.test(o)
+          );
+        const validIdx =
+          Number.isInteger(patched?.correctIndex) &&
+          validOptions &&
+          patched.correctIndex >= 0 &&
+          patched.correctIndex < patched.options.length;
+        if (!validOptions || !validIdx) {
+          throw new Error('AI knowledge check patch did not produce valid options/key; original preserved.');
+        }
+
+        if (isSafeReplacementText(patched?.question, kc.question || '', 0.2)) {
+          kc.question = patched.question.trim();
+        }
+        kc.options = patched.options.map((o: string) => o.trim());
+        kc.correctIndex = patched.correctIndex;
+        const patchedExplanation = patched?.explanation || patched?.rationale;
+        if (isSafeReplacementText(patchedExplanation, kc.explanation || '', 0.2)) {
+          kc.explanation = patchedExplanation.trim();
+        }
+
+        lastProviderUsed = res.provider;
+        lastModelUsed = res.model;
+        aiRepairsCompleted++;
+        aiChanges.push(
+          `Module ${mod.moduleNumber}: ${patched?.appliedFix || 'Repaired Stage 5 knowledge check.'}`
+        );
+        repairedItems.push({
+          itemId: task.itemId,
+          targetType: 'knowledge_check',
+          label: task.label,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          rule: task.findings[0]?.rule,
+          status: 'repaired',
+          repairedBy: 'ai',
+          provider: res.provider,
+          model: res.model,
+          durationMs: Date.now() - itemStart,
+        });
+      } else if (task.targetType === 'module_overview') {
+        const res = await aiRouter.execute({
+          operation: 'qa.remediate',
+          provider: params.provider,
+          model: params.model,
+          thinkingLevel: 'LOW',
+          responseFormat: 'json',
+          temperature: 0.15,
+          maxTokens: 1000,
+          timeoutMs: itemTimeoutMs,
+          systemInstruction: commonSystemRules,
+          prompt: `REPAIR ONLY THE INTRODUCTION AND SUMMARY OF MODULE ${mod.moduleNumber}:
+FLAGGED ISSUES: ${JSON.stringify(findingsPayload)}
+CURRENT OVERVIEW:
+${JSON.stringify({ introduction: mod.introduction, summary: mod.summary })}
+Return JSON:
+{ "introduction": "...", "summary": "...", "appliedFix": "Short 1-sentence summary" }`,
+        });
+
+        const patched = extractAndParseJSON<any>(res.text);
+        let applied = false;
+        if (isSafeReplacementText(patched?.introduction, mod.introduction || '')) {
+          mod.introduction = patched.introduction.trim();
+          applied = true;
+        }
+        if (isSafeReplacementText(patched?.summary, mod.summary || '')) {
+          mod.summary = patched.summary.trim();
+          applied = true;
+        }
+        if (!applied) {
+          throw new Error('AI module overview patch did not pass safety validation; original preserved.');
+        }
+
+        lastProviderUsed = res.provider;
+        lastModelUsed = res.model;
+        aiRepairsCompleted++;
+        aiChanges.push(
+          `Module ${mod.moduleNumber}: ${patched?.appliedFix || 'Repaired module overview.'}`
+        );
+        repairedItems.push({
+          itemId: task.itemId,
+          targetType: 'module_overview',
+          label: task.label,
+          stage: 5,
+          moduleNumber: mod.moduleNumber,
+          rule: task.findings[0]?.rule,
+          status: 'repaired',
+          repairedBy: 'ai',
+          provider: res.provider,
+          model: res.model,
+          durationMs: Date.now() - itemStart,
+        });
       }
-    } catch {
-      changesSummary.push(`Module ${mod.moduleNumber}: Skipped AI patch due to response parsing fallback; deterministic fixes still applied.`);
+    } catch (err: any) {
+      aiRepairsFailed++;
+      const errInfo = classifyProviderError(err);
+      const failure = buildProviderFailureFromError(err, params.provider || 'gemini');
+      providerFailure = failure;
+
+      failedItems.push({
+        itemId: task.itemId,
+        targetType: task.targetType,
+        label: task.label,
+        stage: task.stage,
+        moduleNumber: task.moduleNumber,
+        rule: task.findings[0]?.rule,
+        status: 'failed',
+        durationMs: Date.now() - itemStart,
+        errorCategory: errInfo.category,
+        errorCode: errInfo.code,
+        reason: errInfo.message,
+        retryable: errInfo.retryable,
+        retryAfterSeconds: failure.retryAfterSeconds ?? errInfo.retryAfterSeconds,
+      });
+
+      // Short-circuit remaining AI items when both providers are unavailable or quota/auth failed
+      if (shouldShortCircuitRemainingItems(err, failure)) {
+        shortCircuitFailure = failure;
+        shortCircuitCategory = errInfo.category;
+        shortCircuitCode = errInfo.code;
+        shortCircuitRetryAfter = failure.retryAfterSeconds ?? errInfo.retryAfterSeconds;
+      }
     }
   }
 
-  // Ensure educational non-legal-advice disclaimer exists in Module 1 intro if legal statutes appear
-  const firstMod = modList[0] as GeneratedModuleContent | undefined;
-  const fullCorpus = modList.map(m => `${m.introduction} ${m.lessons.map(l => l.explanation).join(' ')}`).join(' ');
-  if (
-    firstMod &&
-    /\b(POPIA|PEPUDA|Cybercrimes Act|FAIS|FICA|Act\s+\d+\s+of\s+\d{4})\b/i.test(fullCorpus) &&
-    !/\bdoes not constitute (?:formal )?legal advice\b/i.test(fullCorpus)
-  ) {
-    firstMod.introduction = `${firstMod.introduction.trim()}\n\n*Educational Guidance Disclaimer: Regulatory and legislative discussions in this programme are provided for executive education only and do not constitute formal legal advice; organisations should consult qualified South African legal counsel for compliance sign-off.*`;
-    changesSummary.push('Added explicit educational non-legal-advice disclaimer to Module 1 overview.');
+  // ======================== PHASE 4: FINAL AUDIT, PRESERVATION & TELEMETRY ========================
+  const deterministicRepairsCompleted = deterministicChanges.length;
+  const totalRepairsCompleted = deterministicRepairsCompleted + aiRepairsCompleted;
+
+  if (totalRepairsCompleted > 0) {
+    const finalAlign = computeFullAlignmentReport(nextProject);
+    if (nextProject.assessments) {
+      nextProject.assessments.alignmentFlags = finalAlign.flags;
+      nextProject.assessments.alignmentScorePercent = finalAlign.scorePercent;
+    }
+    nextProject.updatedAt = new Date().toISOString();
   }
 
-  nextProject.updatedAt = new Date().toISOString();
+  const finalAudit = runStructuralAndConsistencyAudit(nextProject);
+  const remainingActionableAfter = finalAudit.blockingErrors.length + finalAudit.warnings.length;
+  const durationMs = Date.now() - startTime;
+
+  const status: QARemediationReport['status'] =
+    aiRepairsFailed > 0 && totalRepairsCompleted > 0
+      ? 'partial'
+      : aiRepairsFailed > 0 && totalRepairsCompleted === 0
+      ? 'provider_unavailable'
+      : totalRepairsCompleted === 0
+      ? 'no_changes_needed'
+      : 'completed';
+
+  const partial = status === 'partial';
+  const deterministicOnly = aiRepairsAttempted === 0;
+
+  const remediationReport: QARemediationReport = {
+    status,
+    partial,
+    deterministicOnly,
+    preservedExistingContent: true,
+    targetedRetry: isTargetedRetry,
+    totalActionableBefore,
+    remainingActionableAfter,
+    deterministicRepairsCompleted,
+    aiRepairsAttempted,
+    aiRepairsCompleted,
+    aiRepairsFailed,
+    durationMs,
+    deterministicChanges,
+    aiChanges,
+    repairedItems,
+    failedItems,
+    ...(providerFailure ? { providerFailure } : {}),
+  };
+
+  recordRemediationSummary({
+    requestId: usageCtx?.requestId,
+    companyId: usageCtx?.companyId,
+    userId: usageCtx?.userId,
+    deterministicRepairsCompleted,
+    aiRepairsCompleted,
+    aiRepairsFailed,
+    partial: partial || status === 'provider_unavailable',
+    durationMs,
+    provider: lastProviderUsed || providerFailure?.primaryProvider,
+    model: lastModelUsed,
+    errorCategory: providerFailure?.backupCategory || providerFailure?.primaryCategory,
+    retryAfterSeconds: providerFailure?.retryAfterSeconds,
+    failoverAttempts: providerFailure?.failoverAttempts,
+  });
+
+  const changesSummary = [...deterministicChanges, ...aiChanges];
+  if (changesSummary.length === 0) {
+    if (status === 'provider_unavailable') {
+      changesSummary.push(
+        'No AI changes were applied because both AI providers were temporarily unavailable. All existing course content was preserved.'
+      );
+    } else {
+      changesSummary.push(
+        'Course checked; deterministic weights, alignment, disclaimers, and content metadata are already reconciled.'
+      );
+    }
+  } else if (partial) {
+    changesSummary.push(
+      `${aiRepairsFailed} remaining item(s) could not be repaired due to AI provider limits. Completed repairs were preserved; retry failed items only when ready.`
+    );
+  }
+
   return {
     updatedProject: nextProject,
-    changesSummary:
-      changesSummary.length > 0
-        ? changesSummary
-        : ['Course checked; deterministic weights and metadata are already reconciled.'],
+    changesSummary,
+    remediationReport,
   };
 }
+

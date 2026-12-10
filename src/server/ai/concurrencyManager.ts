@@ -23,6 +23,8 @@ interface ActiveQaLockLease {
   companyId: string;
   userId: string;
   courseId: string;
+  endpoint: string;
+  operation: string;
   acquiredAt: number;
   expiresAt: number;
 }
@@ -131,8 +133,8 @@ export class AiConcurrencyManager {
           companyId: lock.companyId,
           userId: lock.userId,
           event: 'lock_lease_expired',
-          endpoint: '/v2/qa/evaluate',
-          operation: 'qa.evaluate',
+          endpoint: lock.endpoint,
+          operation: lock.operation,
           startedAt: new Date(lock.acquiredAt).toISOString(),
           completedAt: new Date(current).toISOString(),
           durationMs: Math.max(0, current - lock.acquiredAt),
@@ -171,8 +173,12 @@ export class AiConcurrencyManager {
     companyId: string;
     userId: string;
     courseId: string;
+    endpoint?: string;
+    operation?: string;
     leaseMs?: number;
   }): AcquireQaLockResult {
+    const endpoint = params.endpoint || '/v2/qa/evaluate';
+    const operation = params.operation || 'qa.evaluate';
     const staleLocksRecovered = this.pruneExpiredLeases();
     const existing = this.qaLocks.get(params.qaKey);
     if (existing) {
@@ -181,11 +187,11 @@ export class AiConcurrencyManager {
         companyId: params.companyId,
         userId: params.userId,
         event: 'duplicate_detected',
-        endpoint: '/v2/qa/evaluate',
-        operation: 'qa.evaluate',
+        endpoint,
+        operation,
         userActiveCount: this.countForUser(`${params.companyId}:${params.userId}`),
         companyActiveCount: this.countForCompany(params.companyId),
-        reason: `Duplicate QA request rejected while ${existing.requestId} is active`,
+        reason: `Duplicate ${operation} request rejected while ${existing.requestId} is active`,
       });
       return {
         allowed: false,
@@ -202,6 +208,8 @@ export class AiConcurrencyManager {
       companyId: params.companyId,
       userId: params.userId,
       courseId: params.courseId,
+      endpoint,
+      operation,
       acquiredAt,
       expiresAt: acquiredAt + ttl,
     });

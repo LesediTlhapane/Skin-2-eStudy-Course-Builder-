@@ -232,9 +232,16 @@ export function formatAiErrorMessage(
     );
   }
   if (category === 'both_providers_unavailable') {
+    const waitSec = Number(data?.providerRetryAfterSeconds);
+    const waitNote =
+      Number.isFinite(waitSec) && waitSec > 0
+        ? waitSec >= 60
+          ? ` Retry available in ~${Math.ceil(waitSec / 60)}m.`
+          : ` Retry available in ~${Math.ceil(waitSec)}s.`
+        : ' You can retry failed items once a provider is available.';
     return rawError
-      ? `Primary and backup AI providers are currently unavailable: ${rawError} Retry is available shortly.${partialSuffix}`
-      : `Both primary and backup AI providers are currently unavailable. Please retry shortly.${partialSuffix}`;
+      ? `Primary and backup AI providers are currently unavailable: ${rawError}${waitNote}${partialSuffix}`
+      : `Both primary and backup AI providers are currently unavailable.${waitNote}${partialSuffix}`;
   }
   if (category === 'concurrency_limit') {
     return (
@@ -261,7 +268,9 @@ export function formatAiErrorMessage(
     const waitNote = alreadyHasTiming
       ? ''
       : Number.isFinite(waitSec) && waitSec > 0
-      ? ` Retry available in ~${waitSec}s.`
+      ? waitSec >= 60
+        ? ` Retry available in ~${Math.ceil(waitSec / 60)}m.`
+        : ` Retry available in ~${Math.ceil(waitSec)}s.`
       : ' Please retry briefly.';
     return cleanRawError
       ? `Provider rate limit or capacity reached: ${cleanRawError}${waitNote}${partialSuffix}`
@@ -405,11 +414,12 @@ export async function apiFetchWithAiBackup<T = any>(
       .toUpperCase();
     const serverAlreadyExhaustedBackup =
       Boolean(firstData?.backupAlreadyAttempted) ||
+      Boolean(firstData?.remediationReport) ||
       responseCode === 'AI_BOTH_PROVIDERS_UNAVAILABLE';
     const retryWaitTooLong =
       firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
     const isDailyQuotaExhausted =
-      firstRes?.status === 429 &&
+      (firstRes?.status === 429 || firstRes?.status === 503) &&
       (responseCode === 'AI_DAILY_QUOTA_EXHAUSTED' ||
         /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota)\b/i.test(
           String(firstData?.error || '')

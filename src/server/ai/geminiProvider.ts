@@ -1,11 +1,12 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import type { ProviderCooldownStatus } from '../../types.js';
+import type { AiProviderErrorCategory, ProviderCooldownStatus } from '../../types.js';
 import type { AIProviderAdapter, AIRequest, AIResponse } from './types.js';
 import { BackupProviderError, getGeminiBackupApiKey } from './backupProvider.js';
 import { GEMINI_DEFAULT_MODEL, validateModelSelection } from './modelRegistry.js';
 import { aiUsageContextStorage } from '../supabaseAdmin.js';
 import {
   recordAiCallRetryOrRateLimit,
+  recordAiDiagnosticEvent,
   registerProviderStatusReader,
 } from './usageTelemetry.js';
 
@@ -84,7 +85,31 @@ export function clearGeminiCooldownsForTest(): void {
   unavailableGeminiModels.clear();
 }
 
-export function parseGeminiErrorDetails(rawMsg: string): {
+function parseRetryAfterHeaderSeconds(headers?: any): number | undefined {
+  if (!headers) return undefined;
+  const raw =
+    typeof headers.get === 'function'
+      ? headers.get('retry-after')
+      : headers['retry-after'] ?? headers['Retry-After'];
+  if (raw == null) return undefined;
+  const asNum = Number(raw);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return Math.min(Math.ceil(asNum), 3600);
+  }
+  if (typeof raw === 'string') {
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) {
+      const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+      if (diffSec > 0) return Math.min(diffSec, 3600);
+    }
+  }
+  return undefined;
+}
+
+export function parseGeminiErrorDetails(
+  rawMsg: string,
+  headers?: any
+): {
   cleanMessage: string;
   retryAfterSeconds?: number;
   isQuotaBillingExhausted: boolean;
@@ -120,21 +145,29 @@ export function parseGeminiErrorDetails(rawMsg: string): {
     }
   }
 
-  let retryAfterSeconds: number | undefined;
+  let retryAfterSeconds: number | undefined = parseRetryAfterHeaderSeconds(headers);
   const retryTextMatch =
-    working.match(/retry in\s+([\d.]+)\s*(ms|s)\b/i) ||
+    working.match(/retry in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:([\d.]+)\s*(ms|s))?\b/i) ||
     rawMsg.match(/"retryDelay"\s*:\s*"([\d.]+)\s*s"/i);
   if (retryTextMatch) {
-    const val = Number(retryTextMatch[1]);
-    if (Number.isFinite(val) && val > 0) {
-      const unit = (retryTextMatch[2] || 's').toLowerCase();
-      const secs = unit === 'ms' ? Math.ceil(val / 1000) : Math.ceil(val);
-      retryAfterSeconds = Math.min(Math.max(secs, 3), 60);
+    let secs: number;
+    if (retryTextMatch.length >= 5) {
+      const h = Number(retryTextMatch[1] || 0);
+      const m = Number(retryTextMatch[2] || 0);
+      const val = Number(retryTextMatch[3] || 0);
+      const unit = (retryTextMatch[4] || 's').toLowerCase();
+      secs = h * 3600 + m * 60 + (unit === 'ms' ? Math.ceil(val / 1000) : Math.ceil(val));
+    } else {
+      secs = Math.ceil(Number(retryTextMatch[1] || 0));
+    }
+    if (Number.isFinite(secs) && secs > 0) {
+      const clamped = Math.min(Math.max(secs, 3), 3600);
+      retryAfterSeconds = retryAfterSeconds ? Math.max(retryAfterSeconds, clamped) : clamped;
     }
   }
 
   const isQuotaBillingExhausted =
-    /exceeded your current quota|plan and billing|billing details|limit:\s*0\b|per[_\s-]?day|daily\s+(?:limit|quota)|tokens\s+per\s+day|\bTPD\b/i.test(
+    /exceeded your current quota|plan and billing|billing details|limit:\s*0\b|per[_\s-]?day|daily\s+(?:limit|quota)|tokens\s+per\s+day|\bTPD\b|\bRPD\b|requests\s+per\s+day/i.test(
       `${rawMsg} ${working}`
     );
 
@@ -153,7 +186,9 @@ export function parseGeminiErrorDetails(rawMsg: string): {
   return {
     cleanMessage: cleanMessage.slice(0, 220),
     retryAfterSeconds: isQuotaBillingExhausted
-      ? Math.max(retryAfterSeconds || 0, 20)
+      ? retryAfterSeconds
+        ? Math.max(retryAfterSeconds, 20)
+        : Math.round(DAILY_QUOTA_COOLDOWN_MS / 1000)
       : retryAfterSeconds,
     isQuotaBillingExhausted,
   };
@@ -206,6 +241,7 @@ export class GeminiProvider implements AIProviderAdapter {
           provider: 'gemini',
           status: 502,
           code: 'AI_MODEL_UNAVAILABLE',
+          errorCategory: 'model_unavailable',
           retryable: false,
           message: `Gemini model "${model}" is temporarily marked unavailable after upstream 404.`,
         });
@@ -220,12 +256,19 @@ export class GeminiProvider implements AIProviderAdapter {
           : geminiCooldownReason === 'auth_failed'
           ? 'AI_PROVIDER_AUTH_FAILED'
           : 'AI_PROVIDER_RATE_LIMIT';
+      const errorCategory: AiProviderErrorCategory =
+        geminiCooldownReason === 'daily_quota_exhausted'
+          ? 'daily_quota_exhausted'
+          : geminiCooldownReason === 'auth_failed'
+          ? 'auth_failed'
+          : 'rate_limited';
       throw new BackupProviderError({
         provider: 'gemini',
         status: geminiCooldownReason === 'auth_failed' ? 401 : 429,
         code,
+        errorCategory,
         retryable: geminiCooldownReason === 'rate_limited',
-        retryAfterSeconds: Math.min(remSec, 120),
+        retryAfterSeconds: Math.min(remSec, 3600),
         message: geminiCooldownMessage,
       });
     }
@@ -380,15 +423,18 @@ export class GeminiProvider implements AIProviderAdapter {
             ));
 
         if (isRate) {
-          const parsed = parseGeminiErrorDetails(msg);
+          const parsed = parseGeminiErrorDetails(msg, err?.headers || err?.response?.headers);
           const cooldownMs = parsed.isQuotaBillingExhausted
-            ? DAILY_QUOTA_COOLDOWN_MS
-            : Math.min(Math.max((parsed.retryAfterSeconds || 8) * 1000, 4000), 60_000);
+            ? Math.max(DAILY_QUOTA_COOLDOWN_MS, (parsed.retryAfterSeconds || 0) * 1000)
+            : Math.min(Math.max((parsed.retryAfterSeconds || 8) * 1000, 4000), 120_000);
           geminiCooldownUntil = Date.now() + cooldownMs;
           geminiCooldownReason = parsed.isQuotaBillingExhausted
             ? 'daily_quota_exhausted'
             : 'rate_limited';
-          geminiCooldownRetryAfterSeconds = parsed.retryAfterSeconds || 8;
+          geminiCooldownRetryAfterSeconds = Math.max(
+            3,
+            Math.min(3600, parsed.retryAfterSeconds || Math.ceil(cooldownMs / 1000))
+          );
           geminiCooldownMessage = parsed.cleanMessage;
 
           recordAiCallRetryOrRateLimit({
@@ -398,6 +444,27 @@ export class GeminiProvider implements AIProviderAdapter {
             operation: request.operation || usageCtx?.operation,
             is429: true,
           });
+          if (usageCtx?.requestId) {
+            recordAiDiagnosticEvent({
+              requestId: usageCtx.requestId,
+              companyId: usageCtx.companyId,
+              userId: usageCtx.userId,
+              event: 'provider_error',
+              endpoint: usageCtx.endpoint,
+              operation: request.operation || usageCtx.operation,
+              provider: 'gemini',
+              model,
+              durationMs: Date.now() - startTime,
+              code: parsed.isQuotaBillingExhausted
+                ? 'AI_DAILY_QUOTA_EXHAUSTED'
+                : 'AI_PROVIDER_RATE_LIMIT',
+              errorCategory: parsed.isQuotaBillingExhausted
+                ? 'daily_quota_exhausted'
+                : 'rate_limited',
+              retryAfterSeconds: geminiCooldownRetryAfterSeconds,
+              reason: parsed.cleanMessage,
+            });
+          }
 
           throw new BackupProviderError({
             provider: 'gemini',
@@ -405,8 +472,11 @@ export class GeminiProvider implements AIProviderAdapter {
             code: parsed.isQuotaBillingExhausted
               ? 'AI_DAILY_QUOTA_EXHAUSTED'
               : 'AI_PROVIDER_RATE_LIMIT',
+            errorCategory: parsed.isQuotaBillingExhausted
+              ? 'daily_quota_exhausted'
+              : 'rate_limited',
             retryable: !parsed.isQuotaBillingExhausted,
-            retryAfterSeconds: parsed.retryAfterSeconds || 8,
+            retryAfterSeconds: geminiCooldownRetryAfterSeconds,
             message: parsed.cleanMessage,
           });
         }
@@ -418,10 +488,28 @@ export class GeminiProvider implements AIProviderAdapter {
           geminiCooldownMessage =
             'Google Gemini API credentials were rejected. Verify GEMINI_API_KEY configuration.';
 
+          if (usageCtx?.requestId) {
+            recordAiDiagnosticEvent({
+              requestId: usageCtx.requestId,
+              companyId: usageCtx.companyId,
+              userId: usageCtx.userId,
+              event: 'provider_error',
+              endpoint: usageCtx.endpoint,
+              operation: request.operation || usageCtx.operation,
+              provider: 'gemini',
+              model,
+              durationMs: Date.now() - startTime,
+              code: 'AI_PROVIDER_AUTH_FAILED',
+              errorCategory: 'auth_failed',
+              reason: geminiCooldownMessage,
+            });
+          }
+
           throw new BackupProviderError({
             provider: 'gemini',
             status: 401,
             code: 'AI_PROVIDER_AUTH_FAILED',
+            errorCategory: 'auth_failed',
             retryable: false,
             message: geminiCooldownMessage,
           });
@@ -429,16 +517,34 @@ export class GeminiProvider implements AIProviderAdapter {
 
         if (isModelNotFound) {
           unavailableGeminiModels.set(model, Date.now() + MODEL_UNAVAILABLE_COOLDOWN_MS);
+          const unavailMsg = `Google Gemini model "${model}" is unavailable (HTTP 404). Verify GEMINI_MODEL is set to "${GEMINI_DEFAULT_MODEL}".`;
+          if (usageCtx?.requestId) {
+            recordAiDiagnosticEvent({
+              requestId: usageCtx.requestId,
+              companyId: usageCtx.companyId,
+              userId: usageCtx.userId,
+              event: 'provider_error',
+              endpoint: usageCtx.endpoint,
+              operation: request.operation || usageCtx.operation,
+              provider: 'gemini',
+              model,
+              durationMs: Date.now() - startTime,
+              code: 'AI_MODEL_UNAVAILABLE',
+              errorCategory: 'model_unavailable',
+              reason: unavailMsg,
+            });
+          }
           throw new BackupProviderError({
             provider: 'gemini',
             status: 502,
             code: 'AI_MODEL_UNAVAILABLE',
+            errorCategory: 'model_unavailable',
             retryable: false,
-            message: `Google Gemini model "${model}" is unavailable (HTTP 404). Verify GEMINI_MODEL is set to "${GEMINI_DEFAULT_MODEL}".`,
+            message: unavailMsg,
           });
         }
 
-        if (isTransientOutage && attempt + 1 < maxTransientAttempts) {
+        if (isTransientOutage && attempt + 1 < maxTransientAttempts && !externalSignal?.aborted) {
           const jitterMs = 500 + Math.floor(Math.random() * 600);
           if (deadline - Date.now() > jitterMs + 5000) {
             recordAiCallRetryOrRateLimit({
@@ -448,15 +554,47 @@ export class GeminiProvider implements AIProviderAdapter {
               operation: request.operation || usageCtx?.operation,
               isRetry: true,
             });
-            await new Promise(resolve => setTimeout(resolve, jitterMs));
+            await new Promise<void>(resolve => {
+              const t = setTimeout(() => {
+                if (externalSignal) externalSignal.removeEventListener('abort', onAbortSleep);
+                resolve();
+              }, jitterMs);
+              const onAbortSleep = () => {
+                clearTimeout(t);
+                resolve();
+              };
+              if (externalSignal) {
+                externalSignal.addEventListener('abort', onAbortSleep, { once: true });
+              }
+            });
             continue;
           }
+        }
+
+        if (usageCtx?.requestId) {
+          recordAiDiagnosticEvent({
+            requestId: usageCtx.requestId,
+            companyId: usageCtx.companyId,
+            userId: usageCtx.userId,
+            event: isAbort ? 'timeout' : 'provider_error',
+            endpoint: usageCtx.endpoint,
+            operation: request.operation || usageCtx.operation,
+            provider: 'gemini',
+            model,
+            durationMs: Date.now() - startTime,
+            code: isAbort ? 'AI_SERVER_TIMEOUT' : 'BACKUP_PROVIDER_FAILED',
+            errorCategory: isAbort ? 'timeout' : 'network_or_transient',
+            reason: isAbort
+              ? `Gemini request timed out after ${Math.round(timeoutMs / 1000)}s.`
+              : msg,
+          });
         }
 
         throw new BackupProviderError({
           provider: 'gemini',
           status: isAbort ? 504 : 502,
           code: isAbort ? 'AI_SERVER_TIMEOUT' : 'BACKUP_PROVIDER_FAILED',
+          errorCategory: isAbort ? 'timeout' : 'network_or_transient',
           retryable: true,
           message: isAbort
             ? `Gemini request timed out after ${Math.round(timeoutMs / 1000)}s.`

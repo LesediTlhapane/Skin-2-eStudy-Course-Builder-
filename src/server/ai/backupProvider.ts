@@ -1,4 +1,4 @@
-import type { AIProvider } from '../../types.js';
+import type { AIProvider, AiProviderErrorCategory } from '../../types.js';
 import type { AIProviderAdapter, AIRequest, AIResponse } from './types.js';
 
 const PLACEHOLDER_KEYS = new Set([
@@ -44,6 +44,7 @@ export class BackupProviderError extends Error {
   retryable: boolean;
   provider: AIProvider;
   retryAfterSeconds?: number;
+  errorCategory: AiProviderErrorCategory;
 
   constructor(params: {
     message: string;
@@ -52,6 +53,7 @@ export class BackupProviderError extends Error {
     retryable?: boolean;
     provider: AIProvider;
     retryAfterSeconds?: number;
+    errorCategory?: AiProviderErrorCategory;
   }) {
     super(params.message);
     this.name = 'BackupProviderError';
@@ -60,6 +62,19 @@ export class BackupProviderError extends Error {
     this.retryable = params.retryable ?? true;
     this.provider = params.provider;
     this.retryAfterSeconds = params.retryAfterSeconds;
+    this.errorCategory =
+      params.errorCategory ??
+      (this.code === 'AI_SERVER_TIMEOUT' || this.status === 504
+        ? 'timeout'
+        : this.code === 'AI_DAILY_QUOTA_EXHAUSTED'
+        ? 'daily_quota_exhausted'
+        : this.code === 'AI_PROVIDER_RATE_LIMIT' || this.code === 'BACKUP_PROVIDER_RATE_LIMIT' || this.status === 429
+        ? 'rate_limited'
+        : this.code === 'AI_PROVIDER_AUTH_FAILED' || this.code === 'BACKUP_PROVIDER_AUTH_FAILED' || this.status === 401 || this.status === 403
+        ? 'auth_failed'
+        : this.code === 'AI_MODEL_UNAVAILABLE'
+        ? 'model_unavailable'
+        : 'network_or_transient');
   }
 }
 
