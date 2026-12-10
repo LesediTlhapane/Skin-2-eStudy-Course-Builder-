@@ -55,6 +55,7 @@ function parseRetryAfterWaitMs(res: Response | null, data?: any): number {
 }
 
 export type AiFailureCategory =
+  | 'cancelled'
   | 'rate_limit_store_unavailable'
   | 'auth_service_unavailable'
   | 'concurrency_limit'
@@ -69,11 +70,97 @@ export type AiFailureCategory =
   | 'validation_or_conflict'
   | 'unknown';
 
+interface ActiveFrontendAiOperation {
+  key: string;
+  controller: AbortController;
+  startedAt: number;
+}
+
+const activeFrontendAiOps = new Map<string, ActiveFrontendAiOperation>();
+const activeAiOpListeners = new Set<() => void>();
+
+function notifyActiveAiOpListeners(): void {
+  for (const listener of activeAiOpListeners) {
+    try {
+      listener();
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
+export function isActiveAiOperation(key: string): boolean {
+  return activeFrontendAiOps.has(key);
+}
+
+export function getActiveAiOperationKeys(): string[] {
+  return Array.from(activeFrontendAiOps.keys());
+}
+
+export function cancelActiveAiOperation(key: string): boolean {
+  const existing = activeFrontendAiOps.get(key);
+  if (!existing) return false;
+  activeFrontendAiOps.delete(key);
+  try {
+    existing.controller.abort(new DOMException('AI request cancelled by user.', 'AbortError'));
+  } catch {
+    existing.controller.abort();
+  }
+  notifyActiveAiOpListeners();
+  return true;
+}
+
+export function subscribeActiveAiOperations(listener: () => void): () => void {
+  activeAiOpListeners.add(listener);
+  return () => {
+    activeAiOpListeners.delete(listener);
+  };
+}
+
+export function clearActiveAiOperationsForTest(): void {
+  for (const op of activeFrontendAiOps.values()) {
+    try {
+      op.controller.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  activeFrontendAiOps.clear();
+  notifyActiveAiOpListeners();
+}
+
+function isAbortError(err: any, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!err) return false;
+  return (
+    err.name === 'AbortError' ||
+    err.code === 'ABORT_ERR' ||
+    /aborted|cancelled|canceled/i.test(String(err.message || ''))
+  );
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function classifyAiFailure(
   res: Response | null,
   data: any
 ): AiFailureCategory {
   const code = String(data?.code || '').trim().toUpperCase();
+  if (code === 'AI_REQUEST_CANCELLED') return 'cancelled';
   if (code === 'RATE_LIMIT_UNAVAILABLE') return 'rate_limit_store_unavailable';
   if (code === 'AUTH_SERVICE_UNAVAILABLE') return 'auth_service_unavailable';
   if (code === 'AI_CONCURRENCY_LIMIT') return 'concurrency_limit';
@@ -87,6 +174,7 @@ export function classifyAiFailure(
     return 'provider_capacity';
   }
   if (!res) return 'provider_capacity';
+  if (res.status === 499) return 'cancelled';
   if (res.status === 401 || res.status === 403) return 'auth_or_permission';
   if (res.status === 400 || res.status === 404 || res.status === 409 || res.status === 413) {
     return 'validation_or_conflict';
@@ -112,6 +200,9 @@ export function formatAiErrorMessage(
     ? ' Deterministic checks still ran and existing saved QA/content were preserved.'
     : ' Existing course content was preserved.';
 
+  if (category === 'cancelled') {
+    return 'AI request cancelled. Existing course content was preserved — you can retry whenever ready.';
+  }
   if (category === 'rate_limit_store_unavailable') {
     return (
       rawError ||
@@ -197,6 +288,8 @@ export async function apiFetchWithAiBackup<T = any>(
     fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
     retryDelayMs?: number;
     idempotencyKey?: string;
+    signal?: AbortSignal;
+    operationKey?: string;
   }
 ): Promise<{
   res: Response;
@@ -209,149 +302,233 @@ export async function apiFetchWithAiBackup<T = any>(
     options?.idempotencyKey ||
     `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
 
-  let firstRes: Response | null = null;
-  let firstData: any = null;
-  let firstNetworkErr: any = null;
-
-  const effectivePayload: Record<string, any> = {
-    ...payload,
-    routingMode: payload?.routingMode || 'smart',
-  };
-
-  try {
-    firstRes = await fetcher(input, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': idempotencyKey,
-      },
-      body: JSON.stringify(effectivePayload),
-    });
-    firstData = await parseApiJson<T>(firstRes);
-    if (firstRes.ok && firstData?.success) {
-      return { res: firstRes, data: firstData as T, usedBackupModel: false };
-    }
-  } catch (err) {
-    firstNetworkErr = err;
-  }
-
-  const isHtmlFallbackErr =
-    Boolean(firstNetworkErr?.isHtmlFallback) && firstRes?.status === 200;
-  const isGatewayOpaque504 =
-    firstRes?.status === 504 && (!firstData || !firstData?.code);
-
-  const failureCategory = firstNetworkErr
-    ? firstRes?.status === 504
-      ? 'timeout'
-      : isHtmlFallbackErr
-      ? 'unknown'
-      : 'provider_capacity'
-    : classifyAiFailure(firstRes, firstData);
-
-  const responseCode = String(firstData?.code || firstData?.errorCode || '')
-    .trim()
-    .toUpperCase();
-  const serverAlreadyExhaustedBackup =
-    Boolean(firstData?.backupAlreadyAttempted) ||
-    responseCode === 'AI_BOTH_PROVIDERS_UNAVAILABLE';
-  const retryWaitTooLong =
-    firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
-  const isDailyQuotaExhausted =
-    firstRes?.status === 429 &&
-    (responseCode === 'AI_DAILY_QUOTA_EXHAUSTED' ||
-      /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota)\b/i.test(
-        String(firstData?.error || '')
-      ));
-
-  // If a transient non-JSON HTML response was received (e.g., dev server mid-restart),
-  // perform one brief same-model retry before surfacing a clear non-JSON error.
-  if (isHtmlFallbackErr) {
-    const retryWait = typeof options?.retryDelayMs === 'number' ? Math.max(0, options.retryDelayMs) : 1200;
-    if (retryWait > 0) {
-      await new Promise(resolve => setTimeout(resolve, retryWait));
-    }
-    const retryRes = await fetcher(input, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': idempotencyKey,
-      },
-      body: JSON.stringify(effectivePayload),
-    });
-    const retryData = await parseApiJson<T>(retryRes);
+  const opKey = options?.operationKey?.trim() || '';
+  if (opKey && activeFrontendAiOps.has(opKey)) {
     return {
-      res: retryRes,
-      data: retryData,
-      usedBackupModel: false,
-      failureCategory: retryRes.ok ? undefined : classifyAiFailure(retryRes, retryData),
-    };
-  }
-
-  // Never trigger backup model failover when:
-  // - Infra gates (rate limiter, auth outage, concurrency gate, bad API key, invalid/unavailable model config, validation/409) rejected the call
-  // - The server already exhausted both primary and backup models/providers within this request
-  // - The reverse proxy already killed the request at its 60s gateway ceiling (opaque 504 without JSON code)
-  // - Daily organization token quota (TPD) is exhausted or provider Retry-After exceeds immediate retry budget (>15s)
-  const shouldFailoverToBackupModel =
-    !serverAlreadyExhaustedBackup &&
-    !isGatewayOpaque504 &&
-    !retryWaitTooLong &&
-    !isDailyQuotaExhausted &&
-    (Boolean(firstNetworkErr) ||
-      failureCategory === 'provider_capacity' ||
-      failureCategory === 'timeout');
-
-  if (!firstNetworkErr && !shouldFailoverToBackupModel) {
-    return {
-      res: firstRes!,
-      data: firstData as T,
-      usedBackupModel: false,
-      failureCategory,
-    };
-  }
-
-  if (isGatewayOpaque504 && firstRes) {
-    return {
-      res: firstRes,
+      res: new Response(null, { status: 429, statusText: 'Too Many Requests' }),
       data: {
         success: false,
-        code: 'AI_SERVER_TIMEOUT',
-        error:
-          'Request timed out at the server gateway (HTTP 504). Try running with a smaller batch or switching to Gemini 3.8 Flash in the AI model selector.',
+        code: 'AI_CONCURRENCY_LIMIT',
+        scope: 'client_duplicate',
+        error: 'This AI operation is already in progress. Please wait for it to finish or cancel it before retrying.',
       } as T,
       usedBackupModel: false,
-      failureCategory: 'timeout',
+      failureCategory: 'concurrency_limit',
     };
   }
 
-  const waitMs =
-    typeof options?.retryDelayMs === 'number'
-      ? Math.max(0, options.retryDelayMs)
-      : parseRetryAfterWaitMs(firstRes, firstData);
-  if (waitMs > 0) {
-    await new Promise(resolve => setTimeout(resolve, waitMs));
+  const internalController = new AbortController();
+  const externalSignal = options?.signal;
+  const onExternalAbort = () => internalController.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      internalController.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
   }
 
-  options?.onBackupFailover?.();
+  if (opKey) {
+    activeFrontendAiOps.set(opKey, {
+      key: opKey,
+      controller: internalController,
+      startedAt: Date.now(),
+    });
+    notifyActiveAiOpListeners();
+  }
 
-  const backupRes = await fetcher(input, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Idempotency-Key': `${idempotencyKey}:backup`,
-    },
-    body: JSON.stringify({
-      ...effectivePayload,
-      useBackupModel: true,
-    }),
+  const makeCancelledResult = () => ({
+    res: new Response(null, { status: 499, statusText: 'Client Cancelled' }),
+    data: {
+      success: false,
+      code: 'AI_REQUEST_CANCELLED',
+      error: 'AI request cancelled. Existing course content was preserved — you can retry whenever ready.',
+    } as T,
+    usedBackupModel: false,
+    failureCategory: 'cancelled' as AiFailureCategory,
   });
-  const backupData = await parseApiJson<T>(backupRes);
-  return {
-    res: backupRes,
-    data: backupData,
-    usedBackupModel: true,
-    failureCategory: backupRes.ok ? undefined : classifyAiFailure(backupRes, backupData),
-  };
+
+  try {
+    if (internalController.signal.aborted) {
+      return makeCancelledResult();
+    }
+
+    let firstRes: Response | null = null;
+    let firstData: any = null;
+    let firstNetworkErr: any = null;
+
+    const effectivePayload: Record<string, any> = {
+      ...payload,
+      routingMode: payload?.routingMode || 'smart',
+    };
+
+    try {
+      firstRes = await fetcher(input, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify(effectivePayload),
+        signal: internalController.signal,
+      });
+      firstData = await parseApiJson<T>(firstRes);
+      if (firstRes.ok && firstData?.success) {
+        return { res: firstRes, data: firstData as T, usedBackupModel: false };
+      }
+    } catch (err) {
+      if (isAbortError(err, internalController.signal)) {
+        return makeCancelledResult();
+      }
+      firstNetworkErr = err;
+    }
+
+    if (internalController.signal.aborted) {
+      return makeCancelledResult();
+    }
+
+    const isHtmlFallbackErr =
+      Boolean(firstNetworkErr?.isHtmlFallback) && firstRes?.status === 200;
+    const isGatewayOpaque504 =
+      firstRes?.status === 504 && (!firstData || !firstData?.code);
+
+    const failureCategory = firstNetworkErr
+      ? firstRes?.status === 504
+        ? 'timeout'
+        : isHtmlFallbackErr
+        ? 'unknown'
+        : 'provider_capacity'
+      : classifyAiFailure(firstRes, firstData);
+
+    const responseCode = String(firstData?.code || firstData?.errorCode || '')
+      .trim()
+      .toUpperCase();
+    const serverAlreadyExhaustedBackup =
+      Boolean(firstData?.backupAlreadyAttempted) ||
+      responseCode === 'AI_BOTH_PROVIDERS_UNAVAILABLE';
+    const retryWaitTooLong =
+      firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
+    const isDailyQuotaExhausted =
+      firstRes?.status === 429 &&
+      (responseCode === 'AI_DAILY_QUOTA_EXHAUSTED' ||
+        /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota)\b/i.test(
+          String(firstData?.error || '')
+        ));
+
+    // If a transient non-JSON HTML response was received (e.g., dev server mid-restart),
+    // perform one brief same-model retry before surfacing a clear non-JSON error.
+    if (isHtmlFallbackErr) {
+      const retryWait =
+        typeof options?.retryDelayMs === 'number' ? Math.max(0, options.retryDelayMs) : 1200;
+      const proceeded = await abortableSleep(retryWait, internalController.signal);
+      if (!proceeded) return makeCancelledResult();
+      try {
+        const retryRes = await fetcher(input, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify(effectivePayload),
+          signal: internalController.signal,
+        });
+        const retryData = await parseApiJson<T>(retryRes);
+        return {
+          res: retryRes,
+          data: retryData,
+          usedBackupModel: false,
+          failureCategory: retryRes.ok ? undefined : classifyAiFailure(retryRes, retryData),
+        };
+      } catch (err) {
+        if (isAbortError(err, internalController.signal)) return makeCancelledResult();
+        throw err;
+      }
+    }
+
+    // Never trigger backup model failover when:
+    // - Infra gates (rate limiter, auth outage, concurrency gate, bad API key, invalid/unavailable model config, validation/409) rejected the call
+    // - The server already exhausted both primary and backup models/providers within this request
+    // - The reverse proxy already killed the request at its 60s gateway ceiling (opaque 504 without JSON code)
+    // - Daily organization token quota (TPD) is exhausted or provider Retry-After exceeds immediate retry budget (>15s)
+    const shouldFailoverToBackupModel =
+      !serverAlreadyExhaustedBackup &&
+      !isGatewayOpaque504 &&
+      !retryWaitTooLong &&
+      !isDailyQuotaExhausted &&
+      (Boolean(firstNetworkErr) ||
+        failureCategory === 'provider_capacity' ||
+        failureCategory === 'timeout');
+
+    if (!firstNetworkErr && !shouldFailoverToBackupModel) {
+      return {
+        res: firstRes!,
+        data: firstData as T,
+        usedBackupModel: false,
+        failureCategory,
+      };
+    }
+
+    if (isGatewayOpaque504 && firstRes) {
+      return {
+        res: firstRes,
+        data: {
+          success: false,
+          code: 'AI_SERVER_TIMEOUT',
+          retryable: true,
+          backupAlreadyAttempted: true,
+          error:
+            'Request timed out at the server gateway (HTTP 504). Existing course content was preserved — please wait a few seconds and retry.',
+        } as T,
+        usedBackupModel: false,
+        failureCategory: 'timeout',
+      };
+    }
+
+    const waitMs =
+      typeof options?.retryDelayMs === 'number'
+        ? Math.max(0, options.retryDelayMs)
+        : parseRetryAfterWaitMs(firstRes, firstData);
+    const proceeded = await abortableSleep(waitMs, internalController.signal);
+    if (!proceeded) return makeCancelledResult();
+
+    options?.onBackupFailover?.();
+
+    try {
+      const backupRes = await fetcher(input, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': `${idempotencyKey}:backup`,
+        },
+        body: JSON.stringify({
+          ...effectivePayload,
+          useBackupModel: true,
+        }),
+        signal: internalController.signal,
+      });
+      const backupData = await parseApiJson<T>(backupRes);
+      return {
+        res: backupRes,
+        data: backupData,
+        usedBackupModel: true,
+        failureCategory: backupRes.ok ? undefined : classifyAiFailure(backupRes, backupData),
+      };
+    } catch (err) {
+      if (isAbortError(err, internalController.signal)) return makeCancelledResult();
+      throw err;
+    }
+  } finally {
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+    if (opKey) {
+      const current = activeFrontendAiOps.get(opKey);
+      if (current && current.controller === internalController) {
+        activeFrontendAiOps.delete(opKey);
+        notifyActiveAiOpListeners();
+      }
+    }
+  }
 }
 
 export function compactSourcesForApi(sources: SourceDocument[] = []): SourceDocument[] {

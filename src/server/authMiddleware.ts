@@ -175,13 +175,24 @@ class SupabaseTenantVerifier implements TenantAuthVerifier {
       };
     }
 
-    // Ensure profile row exists
-    const { data: profileRow, error: profileErr } = await admin
-      .from('user_profiles')
-      .select('id, full_name, email, created_at, updated_at')
-      .eq('id', authUser.id)
-      .maybeSingle();
+    // Load profile and active/invited memberships in parallel to halve Supabase auth latency on AI routes
+    const [profileLookup, membershipLookupInitial] = await Promise.all([
+      admin
+        .from('user_profiles')
+        .select('id, full_name, email, created_at, updated_at')
+        .eq('id', authUser.id)
+        .maybeSingle(),
+      admin
+        .from('company_memberships')
+        .select(
+          'id, company_id, user_id, role, governance_roles, membership_status, created_at, companies ( id, company_name, company_slug, logo_url, primary_colour, secondary_colour, subscription_status, created_at, updated_at )'
+        )
+        .eq('user_id', authUser.id)
+        .in('membership_status', ['active', 'invited'])
+        .order('created_at', { ascending: true }),
+    ]);
 
+    const { data: profileRow, error: profileErr } = profileLookup;
     if (profileErr) {
       throw new AuthServiceUnavailableError(
         `Unable to load user profile from database: ${profileErr.message}`
@@ -215,23 +226,7 @@ class SupabaseTenantVerifier implements TenantAuthVerifier {
       };
     }
 
-    // Activate any invited memberships waiting for this verified email
-    if (email) {
-      await admin
-        .from('company_memberships')
-        .update({ membership_status: 'active' })
-        .eq('user_id', authUser.id)
-        .eq('membership_status', 'invited');
-    }
-
-    let { data: membershipRows, error: memError } = await admin
-      .from('company_memberships')
-      .select(
-        'id, company_id, user_id, role, governance_roles, membership_status, created_at, companies ( id, company_name, company_slug, logo_url, primary_colour, secondary_colour, subscription_status, created_at, updated_at )'
-      )
-      .eq('user_id', authUser.id)
-      .eq('membership_status', 'active')
-      .order('created_at', { ascending: true });
+    let { data: membershipRows, error: memError } = membershipLookupInitial;
 
     if (memError && isMissingSchemaColumnError(memError, 'governance_roles')) {
       if (!warnedMissingGovernanceRolesCol) {
@@ -246,10 +241,22 @@ class SupabaseTenantVerifier implements TenantAuthVerifier {
           'id, company_id, user_id, role, membership_status, created_at, companies ( id, company_name, company_slug, logo_url, primary_colour, secondary_colour, subscription_status, created_at, updated_at )'
         )
         .eq('user_id', authUser.id)
-        .eq('membership_status', 'active')
+        .in('membership_status', ['active', 'invited'])
         .order('created_at', { ascending: true });
       membershipRows = fallbackRes.data as typeof membershipRows;
       memError = fallbackRes.error;
+    }
+
+    // Only write to activate invited memberships when an invited row is actually present
+    if (!memError && email && Array.isArray(membershipRows) && membershipRows.some((r: any) => r.membership_status === 'invited')) {
+      await admin
+        .from('company_memberships')
+        .update({ membership_status: 'active' })
+        .eq('user_id', authUser.id)
+        .eq('membership_status', 'invited');
+      membershipRows = membershipRows.map((r: any) =>
+        r.membership_status === 'invited' ? { ...r, membership_status: 'active' } : r
+      ) as typeof membershipRows;
     }
 
     if (memError) {

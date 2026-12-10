@@ -1,5 +1,8 @@
 import type {
   AIProvider,
+  AiConcurrencySnapshot,
+  AiDiagnosticEvent,
+  AiDiagnosticEventType,
   AiTaskComplexity,
   AiUsageRecord,
   AiUsageStatsReport,
@@ -23,6 +26,7 @@ interface DailyCompanyLedger {
   disconnectRecoveries499Today: number;
   idempotencyCacheHitsToday: number;
   responseCacheHitsToday: number;
+  staleLocksRecoveredToday: number;
   providerReportedCallsToday: number;
   estimatedTokenCallsToday: number;
   byProvider: Record<string, ProviderUsageBucket>;
@@ -30,6 +34,7 @@ interface DailyCompanyLedger {
   byStage: AiUsageStatsReport['byStage'];
   byOperation: AiUsageStatsReport['byOperation'];
   recentRecords: AiUsageRecord[];
+  recentDiagnostics: AiDiagnosticEvent[];
 }
 
 const DEFAULT_TPD_ASSUMPTIONS: Record<string, number> = {
@@ -116,6 +121,7 @@ function getOrCreateLedger(companyId: string): DailyCompanyLedger {
     disconnectRecoveries499Today: 0,
     idempotencyCacheHitsToday: 0,
     responseCacheHitsToday: 0,
+    staleLocksRecoveredToday: 0,
     providerReportedCallsToday: 0,
     estimatedTokenCallsToday: 0,
     byProvider: {},
@@ -123,6 +129,7 @@ function getOrCreateLedger(companyId: string): DailyCompanyLedger {
     byStage: {},
     byOperation: {},
     recentRecords: [],
+    recentDiagnostics: [],
   };
   companyLedgers.set(key, fresh);
   return fresh;
@@ -304,6 +311,87 @@ export function recordDisconnectRecovery499(companyId?: string): void {
   ledger.disconnectRecoveries499Today += 1;
 }
 
+export function recordStaleLockRecovery(companyId?: string): void {
+  const ledger = getOrCreateLedger(companyId || 'local');
+  ledger.staleLocksRecoveredToday += 1;
+}
+
+function sanitizeDiagnosticText(text?: string): string | undefined {
+  if (!text) return undefined;
+  return String(text)
+    .replace(/gsk_[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/AQ\.[A-Za-z0-9_-]{12,}/g, '[redacted-key]')
+    .replace(/sb_[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+}
+
+export function recordAiDiagnosticEvent(params: {
+  requestId: string;
+  companyId?: string;
+  userId?: string | null;
+  event: AiDiagnosticEventType;
+  endpoint?: string;
+  operation?: string;
+  provider?: string;
+  model?: string;
+  userActiveCount?: number;
+  companyActiveCount?: number;
+  startedAt?: string;
+  completedAt?: string;
+  durationMs?: number;
+  code?: string;
+  reason?: string;
+}): void {
+  const ledger = getOrCreateLedger(params.companyId || 'local');
+  const safeReason = sanitizeDiagnosticText(params.reason);
+  const entry: AiDiagnosticEvent = {
+    requestId: params.requestId,
+    timestamp: new Date().toISOString(),
+    event: params.event,
+    ...(params.endpoint ? { endpoint: params.endpoint } : {}),
+    ...(params.operation ? { operation: params.operation } : {}),
+    ...(params.provider ? { provider: params.provider } : {}),
+    ...(params.model ? { model: params.model } : {}),
+    ...(typeof params.userActiveCount === 'number' ? { userActiveCount: params.userActiveCount } : {}),
+    ...(typeof params.companyActiveCount === 'number'
+      ? { companyActiveCount: params.companyActiveCount }
+      : {}),
+    ...(params.startedAt ? { startedAt: params.startedAt } : {}),
+    ...(params.completedAt ? { completedAt: params.completedAt } : {}),
+    ...(typeof params.durationMs === 'number' ? { durationMs: Math.round(params.durationMs) } : {}),
+    ...(params.code ? { code: params.code } : {}),
+    ...(safeReason ? { reason: safeReason } : {}),
+  };
+
+  ledger.recentDiagnostics.unshift(entry);
+  if (ledger.recentDiagnostics.length > 80) {
+    ledger.recentDiagnostics.length = 80;
+  }
+
+  // Emit structured non-sensitive operational logs for critical lifecycle events in non-test runtimes
+  if (
+    process.env.NODE_ENV !== 'test' &&
+    !process.env.VITEST &&
+    (params.event === 'lock_rejected' ||
+      params.event === 'lock_lease_expired' ||
+      params.event === 'duplicate_detected' ||
+      params.event === 'provider_failover' ||
+      params.event === 'timeout' ||
+      params.event === 'client_cancelled')
+  ) {
+    console.warn(
+      JSON.stringify({
+        component: 'ai_lifecycle',
+        ...entry,
+      })
+    );
+  }
+}
+
 export function recordAiCallSuccess(params: {
   companyId?: string;
   userId?: string | null;
@@ -411,7 +499,12 @@ export function getProviderCooldownSnapshots(): ProviderCooldownStatus[] {
 
 export function getAiUsageStats(
   companyId?: string,
-  thresholds?: { warningPercent?: number; elevatedPercent?: number; criticalPercent?: number }
+  thresholds?: {
+    warningPercent?: number;
+    elevatedPercent?: number;
+    criticalPercent?: number;
+    activeConcurrency?: AiConcurrencySnapshot;
+  }
 ): AiUsageStatsReport {
   const cid = companyId || 'local';
   const ledger = getOrCreateLedger(cid);
@@ -534,6 +627,9 @@ export function getAiUsageStats(
       tpdPercent: utilizationBasis,
     },
     recentRecords: ledger.recentRecords,
+    staleLocksRecoveredToday: ledger.staleLocksRecoveredToday,
+    ...(thresholds?.activeConcurrency ? { activeConcurrency: thresholds.activeConcurrency } : {}),
+    recentDiagnostics: ledger.recentDiagnostics,
   };
 }
 

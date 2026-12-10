@@ -42,9 +42,12 @@ import {
 import {
   apiFetch,
   apiFetchWithAiBackup,
+  cancelActiveAiOperation,
   compactProjectForApi,
   formatAiErrorMessage,
+  isActiveAiOperation,
   parseApiJson,
+  subscribeActiveAiOperations,
 } from '../../utils/apiClient';
 import {
   canApproveGovernanceRole,
@@ -138,8 +141,10 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
       ? saved
       : DEFAULT_QA_WEIGHTS;
   });
-  const [isRunning, setIsRunning] = useState(false);
-  const [isRemediating, setIsRemediating] = useState(false);
+  const qaOpKey = `qa.evaluate:${project.id}`;
+  const remediateOpKey = `qa.remediate:${project.id}`;
+  const [isRunning, setIsRunning] = useState(() => isActiveAiOperation(qaOpKey));
+  const [isRemediating, setIsRemediating] = useState(() => isActiveAiOperation(remediateOpKey));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [partialResult, setPartialResult] = useState<PartialQAEvaluationResult | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
@@ -148,8 +153,8 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const [releaseFeedback, setReleaseFeedback] = useState<string | null>(null);
   const [govBusyRole, setGovBusyRole] = useState<GovernanceRole | 'all' | null>(null);
   const [isCompleting, setIsCompleting] = useState(false);
-  const qaInFlightRef = useRef(false);
-  const remediateInFlightRef = useRef(false);
+  const qaInFlightRef = useRef(isActiveAiOperation(qaOpKey));
+  const remediateInFlightRef = useRef(isActiveAiOperation(remediateOpKey));
   const governanceSectionRef = useRef<HTMLElement | null>(null);
   const [eligibleReviewers, setEligibleReviewers] = useState<EligibleReviewerSummary[]>([]);
   const [serverHumanSignOff, setServerHumanSignOff] = useState<
@@ -190,6 +195,20 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     setServerApprovals([]);
     void refreshGovernanceState();
   }, [refreshGovernanceState, project.latestQA?.id, project.lifecycleStatus]);
+
+  // Keep in-flight QA/remediation button states synced even across stage navigation/remounts
+  useEffect(() => {
+    const syncActiveOps = () => {
+      const qaActive = isActiveAiOperation(qaOpKey);
+      const remActive = isActiveAiOperation(remediateOpKey);
+      qaInFlightRef.current = qaActive;
+      remediateInFlightRef.current = remActive;
+      setIsRunning(qaActive);
+      setIsRemediating(remActive);
+    };
+    syncActiveOps();
+    return subscribeActiveAiOperations(syncActiveOps);
+  }, [qaOpKey, remediateOpKey]);
 
   const totalWeight = weights.reduce((sum, w) => sum + w.weight, 0);
   const qa = project.latestQA;
@@ -348,7 +367,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     report: NonNullable<CourseProject['latestQA']>;
     synced: boolean;
   } | null> => {
-    if (qaInFlightRef.current) return null;
+    if (qaInFlightRef.current || isActiveAiOperation(qaOpKey)) return null;
     if (totalWeight !== 100) {
       setErrorMsg(`Dimension weights must sum to 100% (currently ${totalWeight}%).`);
       return null;
@@ -359,15 +378,20 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     setPartialResult(null);
     setBackupNotice(null);
     try {
-      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+      const { res, data, usedBackupModel, failureCategory } = await apiFetchWithAiBackup<any>(
         '/api/v2/qa/evaluate',
         {
           project: compactProjectForApi(project),
           weights,
           provider: selectedProvider,
           model: selectedModel,
-        }
+        },
+        { operationKey: qaOpKey }
       );
+      if (failureCategory === 'cancelled') {
+        setErrorMsg(formatAiErrorMessage(res, data, false));
+        return null;
+      }
       if (!res.ok || !data.success) {
         if (data?.partialResult?.isPartialDeterministicOnly) {
           setPartialResult(data.partialResult as PartialQAEvaluationResult);
@@ -431,21 +455,26 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   };
 
   const handleGuidedRemediation = async () => {
-    if (remediateInFlightRef.current) return;
+    if (remediateInFlightRef.current || isActiveAiOperation(remediateOpKey)) return;
     remediateInFlightRef.current = true;
     setIsRemediating(true);
     setErrorMsg(null);
     setBackupNotice(null);
     setRemediationNotes(null);
     try {
-      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+      const { res, data, usedBackupModel, failureCategory } = await apiFetchWithAiBackup<any>(
         '/api/v2/qa/remediate',
         {
           project: compactProjectForApi(project),
           provider: selectedProvider,
           model: selectedModel,
-        }
+        },
+        { operationKey: remediateOpKey }
       );
+      if (failureCategory === 'cancelled') {
+        setErrorMsg(formatAiErrorMessage(res, data, false));
+        return;
+      }
       if (!res.ok || !data.success || !data.updatedProject) {
         throw new Error(
           formatAiErrorMessage(res, data, usedBackupModel, 'Guided QA remediation failed.')
@@ -822,7 +851,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 )}
                 <button
                   type="button"
-                  disabled={isCompleting || isRunning || govBusyRole !== null}
+                  disabled={isCompleting || isRunning || isRemediating || govBusyRole !== null}
                   onClick={() => void handleReleaseCourse()}
                   className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
                     isReleaseBlocked
@@ -991,16 +1020,34 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
       )}
 
       {isRunning && (
-        <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center gap-2">
-          <Loader2 className="w-4 h-4 animate-spin text-accent" />
-          <span>Running 12-dimension AI Quality Assurance, regulatory, technical & alignment verification...</span>
+        <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" />
+            <span>Running 12-dimension AI Quality Assurance, regulatory, technical & alignment verification...</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => cancelActiveAiOperation(qaOpKey)}
+            className="px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-primary-contrast text-[11px] font-bold shrink-0 cursor-pointer"
+          >
+            Cancel
+          </button>
         </div>
       )}
 
       {isRemediating && (
-        <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center gap-2">
-          <Loader2 className="w-4 h-4 animate-spin text-accent" />
-          <span>Applying structure-preserving QA remediation (weights, duration, legal citations, hypothetical labels, ML accuracy & audience tone)...</span>
+        <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" />
+            <span>Applying structure-preserving QA remediation (weights, duration, legal citations, hypothetical labels, ML accuracy & audience tone)...</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => cancelActiveAiOperation(remediateOpKey)}
+            className="px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-primary-contrast text-[11px] font-bold shrink-0 cursor-pointer"
+          >
+            Cancel
+          </button>
         </div>
       )}
 

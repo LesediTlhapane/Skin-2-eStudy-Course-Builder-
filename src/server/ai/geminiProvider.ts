@@ -233,8 +233,9 @@ export class GeminiProvider implements AIProviderAdapter {
     const startTime = Date.now();
     const isLongForm =
       request.taskCategory === 'long_form_content' || request.taskCategory === 'qa';
-    const defaultTimeout = isLongForm ? 34000 : 24000;
-    const timeoutMs = Math.min(Math.max(request.timeoutMs || defaultTimeout, 5000), 42000);
+    // Bound Gemini to <=30s so Groq failover still has 18-20s inside Vercel's 60s maxDuration
+    const defaultTimeout = isLongForm ? 26000 : 20000;
+    const timeoutMs = Math.min(Math.max(request.timeoutMs || defaultTimeout, 5000), 30000);
     const deadline = startTime + timeoutMs;
     const defaultMaxTokens = isLongForm ? 16384 : 8192;
     const maxOutputTokens = Math.min(
@@ -242,11 +243,21 @@ export class GeminiProvider implements AIProviderAdapter {
       32768
     );
     const thinkingLevelEnum = mapThinkingLevel(request.thinkingLevel);
+    const externalSignal = usageCtx?.abortSignal;
 
     const maxTransientAttempts = 2; // 1 initial + at most 1 bounded jittered retry on 500/502/503 only
     let lastError: any = null;
 
     for (let attempt = 0; attempt < maxTransientAttempts; attempt++) {
+      if (externalSignal?.aborted) {
+        throw new BackupProviderError({
+          provider: 'gemini',
+          status: 504,
+          code: 'AI_SERVER_TIMEOUT',
+          retryable: true,
+          message: 'Gemini request cancelled because the request deadline expired or client disconnected.',
+        });
+      }
       const remaining = deadline - Date.now();
       if (remaining < 3000) {
         throw new BackupProviderError({
@@ -259,6 +270,10 @@ export class GeminiProvider implements AIProviderAdapter {
       }
 
       const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
       const timer = setTimeout(() => controller.abort(), remaining);
 
       try {
@@ -449,6 +464,9 @@ export class GeminiProvider implements AIProviderAdapter {
         });
       } finally {
         clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
       }
     }
 

@@ -5,6 +5,9 @@ export interface AiUsageContext {
   companyId: string;
   userId?: string | null;
   operation: string;
+  requestId?: string;
+  endpoint?: string;
+  abortSignal?: AbortSignal;
   preferBackupModel?: boolean;
   routingMode?: 'smart' | 'manual';
 }

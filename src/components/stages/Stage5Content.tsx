@@ -97,6 +97,12 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const bulkInFlightRef = useRef(false);
   const introInFlightRef = useRef(false);
   const selectiveInFlightRef = useRef<Set<string>>(new Set());
+  const stage5AbortRef = useRef<AbortController | null>(null);
+
+  const handleCancelStage5Generation = () => {
+    stage5AbortRef.current?.abort(new Error('Stage 5 generation cancelled by user.'));
+    stage5AbortRef.current = null;
+  };
 
   const plannedModules = useMemo(
     () => (Array.isArray(project.curriculum?.modules) ? project.curriculum.modules : []),
@@ -392,19 +398,32 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           `M${m.moduleNumber}: "${m.title}" — Lessons: [${(m.lessons || []).map(l => l.title).join(', ')}]; Case Studies: [${(m.workplaceCaseStudies || []).map(c => c.title).join(', ')}]`
       );
 
+    if (!stage5AbortRef.current || stage5AbortRef.current.signal.aborted) {
+      stage5AbortRef.current = new AbortController();
+    }
+    const activeSignal = stage5AbortRef.current.signal;
+
     const callStage5WithShortRateLimitRetry = async (
       endpoint: string,
       payload: Record<string, any>,
       onBackupFailover: () => void,
       busyLabel: string
     ) => {
+      if (activeSignal.aborted) {
+        throw new Error('Generation cancelled by user.');
+      }
       let attempt = await apiFetchWithAiBackup<any>(endpoint, payload, {
         onBackupFailover,
+        signal: activeSignal,
       });
+      if (attempt.failureCategory === 'cancelled') {
+        throw new Error('Generation cancelled by user.');
+      }
       if (
         attempt.res.status === 429 &&
         attempt.data?.retryable !== false &&
-        attempt.data?.code !== 'AI_DAILY_QUOTA_EXHAUSTED'
+        attempt.data?.code !== 'AI_DAILY_QUOTA_EXHAUSTED' &&
+        attempt.data?.code !== 'AI_CONCURRENCY_LIMIT'
       ) {
         const waitSec = Number(attempt.data?.providerRetryAfterSeconds || 0);
         if (Number.isFinite(waitSec) && waitSec > 0 && waitSec <= 10) {
@@ -412,9 +431,16 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
             `${busyLabel} (waiting ~${Math.ceil(waitSec)}s for AI rate-limit window...)`
           );
           await sleep(Math.min(waitSec * 1000 + 700, 11000));
+          if (activeSignal.aborted) {
+            throw new Error('Generation cancelled by user.');
+          }
           attempt = await apiFetchWithAiBackup<any>(endpoint, payload, {
             onBackupFailover,
+            signal: activeSignal,
           });
+          if (attempt.failureCategory === 'cancelled') {
+            throw new Error('Generation cancelled by user.');
+          }
         }
       }
       return attempt;
@@ -617,6 +643,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       );
     } finally {
       bulkInFlightRef.current = false;
+      stage5AbortRef.current = null;
       setGeneratingStatus(null);
     }
   };
@@ -1011,9 +1038,18 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       </div>
 
       {generatingStatus && (
-        <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center gap-2">
-          <Loader2 className="w-4 h-4 animate-spin text-accent" />
-          <span>{generatingStatus}</span>
+        <div className="p-3 bg-primary text-primary-contrast border-b-2 border-accent rounded-lg text-xs font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" />
+            <span>{generatingStatus}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelStage5Generation}
+            className="px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-primary-contrast text-[11px] font-bold shrink-0 cursor-pointer"
+          >
+            Cancel
+          </button>
         </div>
       )}
 

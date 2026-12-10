@@ -24,6 +24,7 @@ import {
 import {
   recordAiCallFailure,
   recordAiCallSuccess,
+  recordAiDiagnosticEvent,
   recordAiFailover,
 } from './usageTelemetry.js';
 
@@ -260,8 +261,19 @@ class AIRouter {
 
     const overallDeadlineMs =
       provider === 'gemini'
-        ? Math.min(Math.max(request.timeoutMs ? request.timeoutMs + 16000 : 52000, 20000), 54000)
-        : Math.min(Math.max(request.timeoutMs ? request.timeoutMs + 16000 : 48000, 15000), 52000);
+        ? Math.min(Math.max(request.timeoutMs ? request.timeoutMs + 14000 : 48000, 18000), 48000)
+        : Math.min(Math.max(request.timeoutMs ? request.timeoutMs + 14000 : 46000, 15000), 48000);
+
+    const hasIndependentBackups =
+      this.getConfiguredIndependentBackupAdapters(provider).length > 0;
+    // When an independent secondary provider is configured, reserve >=16s of the 48s budget
+    // so Gemini timing out cannot starve Groq failover and trigger a 60s Vercel 504.
+    const primaryTimeoutMs = hasIndependentBackups
+      ? Math.min(
+          request.timeoutMs || (provider === 'gemini' ? 28000 : 24000),
+          Math.max(12000, overallDeadlineMs - 16000)
+        )
+      : Math.min(request.timeoutMs || 30000, overallDeadlineMs - 2000);
 
     const adapter = this.getAdapter(provider);
 
@@ -293,6 +305,7 @@ class AIRouter {
       maxTokens: routed.maxTokens,
       reasoningEffort: routed.reasoningEffort,
       thinkingLevel: routed.thinkingLevel,
+      timeoutMs: primaryTimeoutMs,
       preferBackupModel,
       failedPrimaryModel: preferBackupModel ? validatedPrimaryModel : request.failedPrimaryModel,
       provider,
@@ -341,6 +354,20 @@ class AIRouter {
           toProvider: response.provider,
           operation,
         });
+        if (usageCtx?.requestId) {
+          recordAiDiagnosticEvent({
+            requestId: usageCtx.requestId,
+            companyId: usageCtx.companyId,
+            userId: usageCtx.userId,
+            event: 'provider_failover',
+            endpoint: usageCtx.endpoint,
+            operation,
+            provider: response.provider,
+            model: response.model,
+            durationMs: Date.now() - startMs,
+            reason: `Preemptive failover from ${preemptiveFailoverFrom} (in cooldown) to ${response.provider}`,
+          });
+        }
         response = {
           ...response,
           failoverUsed: true,
@@ -374,6 +401,9 @@ class AIRouter {
       });
 
       // Automatic failover to configured independent secondary provider (Gemini <-> Groq <-> OpenAI)
+      if (usageCtx?.abortSignal?.aborted) {
+        throw primaryErr;
+      }
       const independentBackups = this.getConfiguredIndependentBackupAdapters(provider);
       const remainingBackupMs = overallDeadlineMs - (Date.now() - startMs);
       if (independentBackups.length === 0 || remainingBackupMs < 4000) {
@@ -382,6 +412,7 @@ class AIRouter {
 
       let lastBackupErr: any = null;
       for (const backupAdapter of independentBackups) {
+        if (usageCtx?.abortSignal?.aborted) break;
         const budgetNow = overallDeadlineMs - (Date.now() - startMs);
         if (budgetNow < 3500) break;
         try {
@@ -413,8 +444,8 @@ class AIRouter {
             thinkingLevel: backupRouted.thinkingLevel,
             timeoutMs:
               backupAdapter.provider === 'gemini'
-                ? Math.min(Math.max(request.timeoutMs || 30000, 12000), Math.max(8000, budgetNow))
-                : Math.min(request.timeoutMs || 22000, Math.max(6000, budgetNow)),
+                ? Math.min(Math.max(request.timeoutMs || 26000, 10000), Math.max(6000, budgetNow))
+                : Math.min(request.timeoutMs || 20000, Math.max(6000, budgetNow)),
           });
 
           recordAiFailover({
@@ -423,6 +454,20 @@ class AIRouter {
             toProvider: backupAdapter.provider,
             operation,
           });
+          if (usageCtx?.requestId) {
+            recordAiDiagnosticEvent({
+              requestId: usageCtx.requestId,
+              companyId: usageCtx.companyId,
+              userId: usageCtx.userId,
+              event: 'provider_failover',
+              endpoint: usageCtx.endpoint,
+              operation,
+              provider: backupResponse.provider,
+              model: backupResponse.model,
+              durationMs: Date.now() - startMs,
+              reason: `Reactive failover from ${provider} to ${backupAdapter.provider}`,
+            });
+          }
 
           const enriched: AIResponse = {
             ...backupResponse,

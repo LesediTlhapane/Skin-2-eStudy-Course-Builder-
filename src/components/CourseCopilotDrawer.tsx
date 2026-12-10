@@ -22,6 +22,7 @@ import type {
 } from '../types';
 import {
   apiFetchWithAiBackup,
+  cancelActiveAiOperation,
   compactProjectForApi,
   compactProjectForStage5Targeted,
   formatAiErrorMessage,
@@ -325,7 +326,8 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
         activeSelectionCtx?.moduleId ||
         blockerFocusModId ||
         workingProject.content.modules[0]?.moduleId;
-      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+      const copilotOpKey = `copilot.chat:${workingProject.id}`;
+      const { res, data, usedBackupModel, failureCategory } = await apiFetchWithAiBackup<any>(
         '/api/v2/copilot/chat',
         {
           project: compactProjectForApi(workingProject, {
@@ -339,8 +341,21 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           auditFindings: clientAuditFindings,
           provider: selectedProvider,
           model: selectedModel,
-        }
+        },
+        { operationKey: copilotOpKey }
       );
+      if (failureCategory === 'cancelled') {
+        setMessages(prev => [
+          ...prev,
+          {
+            id: `cancel-${Date.now()}`,
+            role: 'assistant',
+            content: 'Request cancelled. You can send a new prompt or retry whenever ready.',
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
       if (!res.ok || !data?.success) {
         throw new Error(
           formatAiErrorMessage(res, data, usedBackupModel, 'Copilot request failed.')
@@ -874,9 +889,18 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           );
         })}
         {isSending && (
-          <div className="flex items-center gap-2 text-xs text-slate-500">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" />
-            <span>Thinking...</span>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+            <div className="flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" />
+              <span>Thinking...</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => cancelActiveAiOperation(`copilot.chat:${project.id}`)}
+              className="px-2 py-0.5 rounded border border-slate-300 hover:border-red-300 text-slate-600 hover:text-red-700 text-[11px] font-semibold cursor-pointer"
+            >
+              Cancel
+            </button>
           </div>
         )}
       </div>

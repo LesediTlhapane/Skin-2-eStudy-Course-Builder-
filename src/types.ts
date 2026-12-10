@@ -1054,7 +1054,57 @@ export interface AiUsageStatsReport {
     tpdPercent: 'header_reported' | 'estimated' | 'unavailable';
   };
   recentRecords: AiUsageRecord[];
+  staleLocksRecoveredToday?: number;
+  activeConcurrency?: AiConcurrencySnapshot;
+  recentDiagnostics?: AiDiagnosticEvent[];
 }
+
+export interface AiConcurrencySnapshot {
+  maxPerUser: number;
+  maxPerCompany: number;
+  leaseMs: number;
+  userActive: number;
+  companyActive: number;
+  qaLocksActive: number;
+  staleLocksRecoveredTotal: number;
+  activeRequests: Array<{
+    requestId: string;
+    endpoint: string;
+    operation: string;
+    startedAt: string;
+    ageMs: number;
+  }>;
+}
+
+export type AiDiagnosticEventType =
+  | 'lock_acquired'
+  | 'lock_released'
+  | 'lock_rejected'
+  | 'lock_lease_expired'
+  | 'duplicate_detected'
+  | 'provider_failover'
+  | 'timeout'
+  | 'request_completed'
+  | 'request_failed'
+  | 'client_cancelled';
+
+export interface AiDiagnosticEvent {
+  requestId: string;
+  timestamp: string;
+  event: AiDiagnosticEventType;
+  endpoint?: string;
+  operation?: string;
+  provider?: string;
+  model?: string;
+  userActiveCount?: number;
+  companyActiveCount?: number;
+  startedAt?: string;
+  completedAt?: string;
+  durationMs?: number;
+  code?: string;
+  reason?: string;
+}
+
 
 
 

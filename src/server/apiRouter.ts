@@ -49,11 +49,34 @@ import {
 } from './supabaseAdmin.js';
 import { attachTenantRoutes, type TenantRouterDependencies } from './tenantRoutes.js';
 import { runIdempotentAiOperation } from './ai/idempotencyCache.js';
-import { getAiUsageStats } from './ai/usageTelemetry.js';
+import {
+  getAiUsageStats,
+  recordAiDiagnosticEvent,
+} from './ai/usageTelemetry.js';
+import {
+  AiConcurrencyManager,
+  generateAiRequestId,
+} from './ai/concurrencyManager.js';
 import { resolveGeminiModel } from './ai/modelRegistry.js';
 import { repairSingleAssessmentItemDeterministic } from '../utils/stage4Helpers.js';
 import { computeStemSimilarity, detectAnswerKeyContradiction } from '../utils/alignmentHelpers.js';
 import { runStructuralAndConsistencyAudit } from '../utils/courseValidation.js';
+
+interface AiAuthenticatedRequest extends AuthenticatedRequest {
+  aiRequestId?: string;
+  aiRequestStartedAt?: number;
+  aiRouteDeadlineMs?: number;
+  aiAbortController?: AbortController;
+  aiReleaseLock?: (
+    reason:
+      | 'handler_finally'
+      | 'response_finish'
+      | 'client_close'
+      | 'route_error'
+      | 'qa_duplicate_reject'
+      | 'timeout'
+  ) => void;
+}
 
 const ALLOWED_UPLOAD_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.csv', '.json'];
 
@@ -98,7 +121,13 @@ function sendAiError(
 ) {
   const status = resolveErrorStatus(err);
   const code = String(err?.code || '').trim().toUpperCase();
-  const extra = extraPayload || {};
+  const headerReqId = res.getHeader('X-AI-Request-Id');
+  const requestId =
+    typeof headerReqId === 'string' && headerReqId.trim() ? headerReqId.trim() : undefined;
+  const extra = {
+    ...(requestId ? { requestId } : {}),
+    ...(extraPayload || {}),
+  };
 
   if (err?.name === 'InvalidModelConfigError' || code === 'AI_INVALID_MODEL_CONFIG') {
     return res.status(400).json({
@@ -631,105 +660,242 @@ export function createPostAuthRateLimiter(options?: {
 export function createAiConcurrencyLimiter(options?: {
   maxPerUser?: number;
   maxPerCompany?: number;
+  leaseMs?: number;
+  manager?: AiConcurrencyManager;
+  now?: () => number;
+  routeDeadlineMs?: number;
 }) {
-  const envUser = Number(process.env.MAX_CONCURRENT_AI_PER_USER);
-  const envCompany = Number(process.env.MAX_CONCURRENT_AI_PER_COMPANY);
-  const maxPerUser =
-    options?.maxPerUser ||
-    Math.min(10, Math.max(1, Number.isFinite(envUser) && envUser > 0 ? Math.round(envUser) : 2));
-  const maxPerCompany =
-    options?.maxPerCompany ||
-    Math.min(
-      25,
-      Math.max(maxPerUser, Number.isFinite(envCompany) && envCompany > 0 ? Math.round(envCompany) : 5)
-    );
+  const manager =
+    options?.manager ||
+    new AiConcurrencyManager({
+      maxPerUser: options?.maxPerUser,
+      maxPerCompany: options?.maxPerCompany,
+      leaseMs: options?.leaseMs,
+      now: options?.now,
+    });
 
-  const userActive = new Map<string, number>();
-  const companyActive = new Map<string, number>();
+  return (req: AiAuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
+    const requestId = generateAiRequestId();
+    const startedAt = Date.now();
+    req.aiRequestId = requestId;
+    req.aiRequestStartedAt = startedAt;
+    if (typeof options?.routeDeadlineMs === 'number' && options.routeDeadlineMs > 0) {
+      req.aiRouteDeadlineMs = options.routeDeadlineMs;
+    }
+    req.aiAbortController = new AbortController();
+    res.setHeader('X-AI-Request-Id', requestId);
 
-  return (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
     const auth = req.tenantAuth;
     if (!auth) {
       return next();
     }
 
-    const userKey = `${auth.companyId}:${auth.userId}`;
-    const companyKey = auth.companyId;
-    const currentUser = userActive.get(userKey) || 0;
-    const currentCompany = companyActive.get(companyKey) || 0;
+    const endpoint = String(req.path || req.originalUrl || '/v2/ai');
+    const operation = endpoint.replace(/^\/v2\//, '').replace(/\//g, '.');
 
-    if (currentUser >= maxPerUser) {
-      res.setHeader('Retry-After', '5');
-      return res.status(429).json({
-        success: false,
-        code: 'AI_CONCURRENCY_LIMIT',
-        scope: 'user',
-        retryAfterSeconds: 5,
-        error: `Too many concurrent AI requests for your user account (limit: ${maxPerUser}). Please wait for an active generation to finish and retry.`,
-      });
+    // For Stage 6 QA, detect duplicate in-flight evaluation for the same course BEFORE consuming a second user slot
+    if (endpoint === '/v2/qa/evaluate' && req.body?.project && typeof req.body.project === 'object') {
+      const qaKey = `${auth.companyId}:${auth.userId}:${String(req.body.project.id || 'default')}`;
+      if (manager.hasActiveQaLock(qaKey)) {
+        res.setHeader('Retry-After', '5');
+        return res.status(429).json({
+          success: false,
+          code: 'AI_CONCURRENCY_LIMIT',
+          scope: 'qa_duplicate',
+          requestId,
+          retryAfterSeconds: 5,
+          error:
+            'A Quality Assurance evaluation is already in progress for this course. Please wait for it to finish.',
+        });
+      }
     }
 
-    if (currentCompany >= maxPerCompany) {
+    const acquired = manager.acquireSlot({
+      requestId,
+      companyId: auth.companyId,
+      userId: auth.userId,
+      endpoint,
+      operation,
+    });
+
+    if (!acquired.allowed) {
       res.setHeader('Retry-After', '5');
+      if (acquired.scope === 'user') {
+        return res.status(429).json({
+          success: false,
+          code: 'AI_CONCURRENCY_LIMIT',
+          scope: 'user',
+          requestId,
+          activeCount: acquired.userActiveCount,
+          limit: acquired.limit,
+          retryAfterSeconds: 5,
+          error: `Too many concurrent AI requests for your user account (limit: ${acquired.limit}). Please wait for an active generation to finish and retry.`,
+        });
+      }
       return res.status(429).json({
         success: false,
         code: 'AI_CONCURRENCY_LIMIT',
         scope: 'company',
+        requestId,
+        activeCount: acquired.companyActiveCount,
+        limit: acquired.limit,
         retryAfterSeconds: 5,
-        error: `Your workspace has reached the concurrent AI generation limit (${maxPerCompany} active jobs). Please retry in a few seconds.`,
+        error: `Your workspace has reached the concurrent AI generation limit (${acquired.limit} active jobs). Please retry in a few seconds.`,
       });
     }
 
-    userActive.set(userKey, currentUser + 1);
-    companyActive.set(companyKey, currentCompany + 1);
+    const release = acquired.release!;
+    req.aiReleaseLock = release;
 
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      const u = (userActive.get(userKey) || 1) - 1;
-      if (u <= 0) userActive.delete(userKey);
-      else userActive.set(userKey, u);
+    res.once('finish', () => {
+      release('response_finish');
+    });
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        recordAiDiagnosticEvent({
+          requestId,
+          companyId: auth.companyId,
+          userId: auth.userId,
+          event: 'client_cancelled',
+          endpoint,
+          operation,
+          startedAt: new Date(startedAt).toISOString(),
+          completedAt: new Date().toISOString(),
+          durationMs: Math.max(0, Date.now() - startedAt),
+          reason: 'Client closed connection before response completed',
+        });
+        req.aiAbortController?.abort(new Error('Client disconnected or cancelled request.'));
+      }
+      release('client_close');
+    });
 
-      const c = (companyActive.get(companyKey) || 1) - 1;
-      if (c <= 0) companyActive.delete(companyKey);
-      else companyActive.set(companyKey, c);
-    };
-
-    res.once('finish', release);
-    res.once('close', release);
     return next();
   };
 }
 
-function runWithAiTelemetry<T>(
-  req: AuthenticatedRequest,
+const DEFAULT_AI_ROUTE_DEADLINE_MS = 50_000;
+
+async function runWithAiTelemetry<T>(
+  req: AiAuthenticatedRequest,
   operation: string,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  options?: { deadlineMs?: number }
 ): Promise<T> {
   const auth = req.tenantAuth;
   const preferBackupModel = Boolean(req.body?.useBackupModel);
   const rawRoutingMode = req.body?.routingMode;
   const routingMode =
     rawRoutingMode === 'manual' || rawRoutingMode === 'smart' ? rawRoutingMode : undefined;
-  if (!auth?.companyId && !preferBackupModel && !routingMode) return fn();
-  return aiUsageContextStorage.run(
-    {
-      companyId: auth?.companyId || '',
-      userId: auth?.userId,
-      operation,
-      preferBackupModel,
-      ...(routingMode ? { routingMode } : {}),
-    },
-    fn
-  );
+  const requestId = req.aiRequestId || generateAiRequestId();
+  const endpoint = String(req.path || req.originalUrl || '');
+  const startedAt = req.aiRequestStartedAt || Date.now();
+  const controller = req.aiAbortController || new AbortController();
+  const deadlineMs =
+    typeof options?.deadlineMs === 'number' && options.deadlineMs > 0
+      ? options.deadlineMs
+      : typeof req.aiRouteDeadlineMs === 'number' && req.aiRouteDeadlineMs > 0
+      ? req.aiRouteDeadlineMs
+      : DEFAULT_AI_ROUTE_DEADLINE_MS;
+
+  let deadlineHandle: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const executeBody = () =>
+    aiUsageContextStorage.run(
+      {
+        companyId: auth?.companyId || '',
+        userId: auth?.userId,
+        operation,
+        requestId,
+        endpoint,
+        abortSignal: controller.signal,
+        preferBackupModel,
+        ...(routingMode ? { routingMode } : {}),
+      },
+      async () => {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          deadlineHandle = setTimeout(() => {
+            timedOut = true;
+            const elapsedMs = Date.now() - startedAt;
+            recordAiDiagnosticEvent({
+              requestId,
+              companyId: auth?.companyId || 'local',
+              userId: auth?.userId,
+              event: 'timeout',
+              endpoint,
+              operation,
+              startedAt: new Date(startedAt).toISOString(),
+              completedAt: new Date().toISOString(),
+              durationMs: elapsedMs,
+              code: 'AI_SERVER_TIMEOUT',
+              reason: `Route execution budget (${Math.round(deadlineMs / 1000)}s) reached before Vercel gateway limit`,
+            });
+            const err: any = new Error(
+              `AI request reached the server execution budget (${Math.round(deadlineMs / 1000)}s). Existing course content was preserved — you can safely retry.`
+            );
+            err.status = 504;
+            err.code = 'AI_SERVER_TIMEOUT';
+            err.retryable = true;
+            err.backupAlreadyAttempted = true;
+            controller.abort(err);
+            reject(err);
+          }, deadlineMs);
+        });
+
+        try {
+          const result = await Promise.race([fn(), timeoutPromise]);
+          recordAiDiagnosticEvent({
+            requestId,
+            companyId: auth?.companyId || 'local',
+            userId: auth?.userId,
+            event: 'request_completed',
+            endpoint,
+            operation,
+            startedAt: new Date(startedAt).toISOString(),
+            completedAt: new Date().toISOString(),
+            durationMs: Math.max(0, Date.now() - startedAt),
+          });
+          return result;
+        } catch (err: any) {
+          if (!timedOut) {
+            recordAiDiagnosticEvent({
+              requestId,
+              companyId: auth?.companyId || 'local',
+              userId: auth?.userId,
+              event: 'request_failed',
+              endpoint,
+              operation,
+              startedAt: new Date(startedAt).toISOString(),
+              completedAt: new Date().toISOString(),
+              durationMs: Math.max(0, Date.now() - startedAt),
+              code: String(err?.code || resolveErrorStatus(err)),
+              reason: sanitizeErrorMessage(err, 'AI request failed.'),
+            });
+          }
+          throw err;
+        } finally {
+          if (deadlineHandle) clearTimeout(deadlineHandle);
+          req.aiReleaseLock?.(timedOut ? 'timeout' : 'handler_finally');
+        }
+      }
+    );
+
+  return executeBody();
 }
 
 export function createApiRouter(options?: {
   rateLimitMaxPerMin?: number;
   rateLimitStore?: RateLimitStore;
   tenantDeps?: TenantRouterDependencies;
-  aiConcurrency?: { maxPerUser?: number; maxPerCompany?: number };
+  aiConcurrency?: {
+    maxPerUser?: number;
+    maxPerCompany?: number;
+    leaseMs?: number;
+    manager?: AiConcurrencyManager;
+    now?: () => number;
+  };
+  qaRouteDeadlineMs?: number;
+  aiRouteDeadlineMs?: number;
 }): express.Router {
   const router = express.Router();
 
@@ -835,8 +1001,18 @@ export function createApiRouter(options?: {
   };
   const requireEditorRole = requireCompanyRole(['company_admin', 'author', 'reviewer']);
   const requireAuthorOrAdminRole = requireCompanyRole(['company_admin', 'author']);
-  const requireAiConcurrencySlot = createAiConcurrencyLimiter(options?.aiConcurrency);
-  const qaInFlightKeys = new Set<string>();
+  const concurrencyManager =
+    options?.aiConcurrency?.manager ||
+    new AiConcurrencyManager({
+      maxPerUser: options?.aiConcurrency?.maxPerUser,
+      maxPerCompany: options?.aiConcurrency?.maxPerCompany,
+      leaseMs: options?.aiConcurrency?.leaseMs,
+      now: options?.aiConcurrency?.now,
+    });
+  const requireAiConcurrencySlot = createAiConcurrencyLimiter({
+    manager: concurrencyManager,
+    routeDeadlineMs: options?.aiRouteDeadlineMs,
+  });
 
   router.get('/v2/ai/usage-stats', requireTenantAuth, (req: AuthenticatedRequest, res) => {
     const warnPct = Number(req.query?.warningPercent);
@@ -846,6 +1022,10 @@ export function createApiRouter(options?: {
       ...(Number.isFinite(warnPct) && warnPct > 0 ? { warningPercent: warnPct } : {}),
       ...(Number.isFinite(elevPct) && elevPct > 0 ? { elevatedPercent: elevPct } : {}),
       ...(Number.isFinite(critPct) && critPct > 0 ? { criticalPercent: critPct } : {}),
+      activeConcurrency: concurrencyManager.getSnapshot(
+        req.tenantAuth?.companyId,
+        req.tenantAuth?.userId
+      ),
     });
     return res.json({ success: true, ...report });
   });
@@ -1881,41 +2061,47 @@ export function createApiRouter(options?: {
     requireTenantAuth,
     requireEditorRole,
     requireAiConcurrencySlot,
-    async (req: AuthenticatedRequest, res) => {
+    async (req: AiAuthenticatedRequest, res) => {
       const { project, weights, provider, model, forceRegenerate, bypassCache } = req.body || {};
       if (!project || typeof project !== 'object' || !Array.isArray(weights) || weights.length === 0) {
+        req.aiReleaseLock?.('route_error');
         return res.status(400).json({ success: false, error: 'Missing project or weights array.' });
       }
       const qaKey = req.tenantAuth
         ? `${req.tenantAuth.companyId}:${req.tenantAuth.userId}:${String(project.id || 'default')}`
         : null;
-      if (qaKey && qaInFlightKeys.has(qaKey)) {
-        res.setHeader('Retry-After', '5');
-        return res.status(429).json({
-          success: false,
-          code: 'AI_CONCURRENCY_LIMIT',
-          scope: 'qa_duplicate',
-          retryAfterSeconds: 5,
-          error: 'A Quality Assurance evaluation is already in progress for this course. Please wait for it to finish.',
-        });
-      }
-      if (qaKey) {
-        qaInFlightKeys.add(qaKey);
-      }
-      let released = false;
-      const releaseQa = () => {
-        if (released || !qaKey) return;
-        released = true;
-        qaInFlightKeys.delete(qaKey);
-      };
-      res.once('close', releaseQa);
 
-      let routeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      let releaseQaLock:
+        | ((reason: 'handler_finally' | 'response_finish' | 'client_close' | 'timeout') => void)
+        | undefined;
+      if (qaKey && req.tenantAuth) {
+        const qaLock = concurrencyManager.acquireQaLock({
+          qaKey,
+          requestId: req.aiRequestId || generateAiRequestId(),
+          companyId: req.tenantAuth.companyId,
+          userId: req.tenantAuth.userId,
+          courseId: String(project.id || 'default'),
+        });
+        if (!qaLock.allowed) {
+          req.aiReleaseLock?.('qa_duplicate_reject');
+          res.setHeader('Retry-After', '5');
+          return res.status(429).json({
+            success: false,
+            code: 'AI_CONCURRENCY_LIMIT',
+            scope: 'qa_duplicate',
+            requestId: req.aiRequestId,
+            retryAfterSeconds: 5,
+            error:
+              'A Quality Assurance evaluation is already in progress for this course. Please wait for it to finish.',
+          });
+        }
+        releaseQaLock = qaLock.release;
+        res.once('close', () => releaseQaLock?.('client_close'));
+      }
+
       try {
-        const useExtendedGeminiDeadline =
-          Boolean(checkKeysConfigured().gemini) &&
-          !(req.body?.routingMode === 'manual' && provider === 'groq');
-        const QA_ROUTE_DEADLINE_MS = useExtendedGeminiDeadline ? 85_000 : 53_000;
+        // Strictly below Vercel's 60s maxDuration so structured JSON + partial deterministic QA ALWAYS returns instead of raw HTML 504
+        const QA_ROUTE_DEADLINE_MS = options?.qaRouteDeadlineMs || 50_000;
         const preAudit = runStructuralAndConsistencyAudit(project);
         const idemp = await runIdempotentAiOperation({
           companyId: req.tenantAuth?.companyId,
@@ -1933,37 +2119,40 @@ export function createApiRouter(options?: {
           },
           req,
           handler: () =>
-            runWithAiTelemetry(req, 'qa.evaluate', () =>
-              Promise.race([
-                evaluateCourseQAWithAI({ project, weights, provider, model }),
-                new Promise<never>((_, reject) => {
-                  routeTimeoutHandle = setTimeout(() => {
-                    const err: any = new Error(
-                      `Stage 6 QA evaluation reached the server execution budget (${Math.round(QA_ROUTE_DEADLINE_MS / 1000)}s). Partial deterministic checks completed; existing course and QA history preserved.`
-                    );
-                    err.status = 504;
-                    err.code = 'AI_SERVER_TIMEOUT';
-                    err.backupAlreadyAttempted = true;
-                    reject(err);
-                  }, QA_ROUTE_DEADLINE_MS);
-                }),
-              ])
+            runWithAiTelemetry(
+              req,
+              'qa.evaluate',
+              () => evaluateCourseQAWithAI({ project, weights, provider, model }),
+              { deadlineMs: QA_ROUTE_DEADLINE_MS }
             ),
         });
         if (idemp.fromCache || idemp.recoveredFromDisconnect) {
           res.setHeader('X-Idempotency-Recovered', 'true');
         }
-        return res.json({ success: true, report: idemp.result, fromCache: idemp.fromCache });
+        return res.json({
+          success: true,
+          report: idemp.result,
+          fromCache: idemp.fromCache,
+          ...(req.aiRequestId ? { requestId: req.aiRequestId } : {}),
+        });
       } catch (err: any) {
         let partialResult: ReturnType<typeof buildDeterministicPartialQAResult> | undefined;
         try {
           partialResult = buildDeterministicPartialQAResult({
             project,
             weights,
-            failureCode: String(err?.code || (resolveErrorStatus(err) === 504 ? 'AI_SERVER_TIMEOUT' : 'AI_UNAVAILABLE')),
+            failureCode: String(
+              err?.code || (resolveErrorStatus(err) === 504 ? 'AI_SERVER_TIMEOUT' : 'AI_UNAVAILABLE')
+            ),
             failureMessage: sanitizeErrorMessage(err, 'QA evaluation failed.'),
-            retryable: Boolean(err?.retryable ?? (resolveErrorStatus(err) === 429 || resolveErrorStatus(err) === 504 || resolveErrorStatus(err) >= 500)),
-            retryAfterSeconds: typeof err?.retryAfterSeconds === 'number' ? err.retryAfterSeconds : undefined,
+            retryable: Boolean(
+              err?.retryable ??
+                (resolveErrorStatus(err) === 429 ||
+                  resolveErrorStatus(err) === 504 ||
+                  resolveErrorStatus(err) >= 500)
+            ),
+            retryAfterSeconds:
+              typeof err?.retryAfterSeconds === 'number' ? err.retryAfterSeconds : undefined,
           });
         } catch {
           partialResult = undefined;
@@ -1973,8 +2162,8 @@ export function createApiRouter(options?: {
           preservedExistingQA: Boolean(project?.latestQA),
         });
       } finally {
-        if (routeTimeoutHandle) clearTimeout(routeTimeoutHandle);
-        releaseQa();
+        releaseQaLock?.('handler_finally');
+        req.aiReleaseLock?.('handler_finally');
       }
     }
   );

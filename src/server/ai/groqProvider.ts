@@ -500,7 +500,7 @@ export class GroqProvider implements AIProviderAdapter {
 
     const startTime = Date.now();
     // Bounded invocation budget so serverless handlers return structured JSON well before 60s proxy timeouts
-    const totalBudgetMs = Math.min(Math.max(request.timeoutMs || 28000, 8000), 45000);
+    const totalBudgetMs = Math.min(Math.max(request.timeoutMs || 24000, 6000), 38000);
     const deadline = startTime + totalBudgetMs;
 
     const primaryModel = validatedRequested || resolvePrimaryGroqModel() || PRIMARY_GROQ_MODEL;
@@ -579,6 +579,16 @@ export class GroqProvider implements AIProviderAdapter {
           ? request.reasoningEffort
           : 'low';
       const usageCtx = aiUsageContextStorage.getStore();
+      const externalSignal = usageCtx?.abortSignal;
+      if (externalSignal?.aborted) {
+        const err: any = new Error('Groq request cancelled because request deadline expired or client disconnected.');
+        err.status = 504;
+        throw err;
+      }
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
       const rawCall: any = groq.chat.completions.create(
         {
           model,
@@ -647,6 +657,9 @@ export class GroqProvider implements AIProviderAdapter {
         };
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
       }
     };
 

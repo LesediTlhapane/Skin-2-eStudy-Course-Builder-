@@ -545,7 +545,7 @@ Keep per-dimension arrays concise (1-2 specific, actionable items per array) and
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: resolvedQaProvider === 'gemini' ? 4096 : 2000,
-      timeoutMs: resolvedQaProvider === 'gemini' ? 65000 : 36000,
+      timeoutMs: resolvedQaProvider === 'gemini' ? 28000 : 26000,
       reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ALL ${params.weights.length} QA dimensions rigorously, fairly, and independently against the supplied weights.`,
       prompt: `Audit this course against ALL ${params.weights.length} QA dimensions and weights:
@@ -637,7 +637,7 @@ Return JSON with ALL ${params.weights.length} dimension IDs from WEIGHTS:
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: 1650,
-      timeoutMs: 26000,
+      timeoutMs: 20000,
       reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ONLY the ${batch1Weights.length} QA dimensions supplied in WEIGHTS.`,
       prompt: `Batch 1/2 — Audit ONLY these ${batch1Weights.length} QA dimensions:
@@ -667,7 +667,7 @@ Return JSON containing ALL ${batch1Weights.length} dimension IDs from WEIGHTS:
     });
 
     const parsed1 = extractAndParseJSON<any>(res1.text);
-    const remainingQaBudgetMs = Math.max(12000, 49000 - (Date.now() - qaStartTime));
+    const remainingQaBudgetMs = Math.max(10000, 44000 - (Date.now() - qaStartTime));
 
     const res2 = await aiRouter.execute({
       operation: 'qa.evaluate',
@@ -679,7 +679,7 @@ Return JSON containing ALL ${batch1Weights.length} dimension IDs from WEIGHTS:
       responseFormat: 'json',
       temperature: 0.15,
       maxTokens: 1650,
-      timeoutMs: Math.min(26000, remainingQaBudgetMs),
+      timeoutMs: Math.min(20000, remainingQaBudgetMs),
       reasoningEffort: 'low',
       systemInstruction: `${systemInstructionBase}\nEvaluate ONLY the ${batch2Weights.length} QA dimensions supplied in WEIGHTS.`,
       prompt: `Batch 2/2 — Audit ONLY these ${batch2Weights.length} QA dimensions:
