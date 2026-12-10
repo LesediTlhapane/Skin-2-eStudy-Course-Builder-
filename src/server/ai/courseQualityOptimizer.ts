@@ -373,7 +373,8 @@ export function evaluateHumanVerificationRequirements(project: CourseProject): {
  */
 export function buildPrioritisedRepairPlan(
   project: CourseProject,
-  qaReport?: QAEvaluationReport | null
+  qaReport?: QAEvaluationReport | null,
+  previouslyRepairedLabels?: Set<string>
 ): OptimizationPlanItem[] {
   const items = new Map<string, OptimizationPlanItem>();
 
@@ -837,31 +838,51 @@ export function buildPrioritisedRepairPlan(
         ? 'medium'
         : 'minor';
 
-      // Only bind targetItemId when a concrete DEFICIENT item exists — NEVER blindly rewrite healthy [0] items!
+      // Bind actionable targetItemId for all non-human-only dimensions < 94%, rotating across weakest items so cycles keep lifting quality cleanly toward 90–100%
       let targetItemId: string | undefined;
       let stage: WorkflowStage = 5;
       let targetType: OptimizationPlanItem['targetType'] = 'lesson';
+      const wasAlreadyPolished = (labelKey: string) =>
+        Boolean(previouslyRepairedLabels && previouslyRepairedLabels.has(labelKey));
 
       if (dim.id === 'learning_outcomes') {
         stage = 3;
         targetType = 'learning_outcome';
-        const weakOut = allOutcomes.find(
-          o =>
-            VAGUE_OUTCOME_VERB_RE.test(o.statement || '') ||
-            Boolean(detectVagueOutcomeWarning(o.statement || '')) ||
-            Boolean(detectOutcomeGrammarIssues(o))
-        );
+        const weakOut =
+          allOutcomes.find(
+            o =>
+              VAGUE_OUTCOME_VERB_RE.test(o.statement || '') ||
+              Boolean(detectVagueOutcomeWarning(o.statement || '')) ||
+              Boolean(detectOutcomeGrammarIssues(o))
+          ) ||
+          (dim.score < 94
+            ? [...allOutcomes]
+                .sort((a, b) => (a.statement?.length || 0) - (b.statement?.length || 0))
+                .find(o => !wasAlreadyPolished(`outcome:${o.id}`)) ||
+              [...allOutcomes].sort((a, b) => (a.statement?.length || 0) - (b.statement?.length || 0))[0]
+            : undefined);
         if (weakOut) targetItemId = `outcome:${weakOut.id}`;
       } else if (dim.id === 'assessment_quality') {
         stage = 4;
         targetType = 'assessment_item';
         if (!isHumanOnly) {
-          const weakAss = assessItems.find(
-            it =>
-              it.needsAiRepair ||
-              ((it.type === 'mcq' || it.type === 'multi_response') && (it.options || []).length < 4) ||
-              (!it.markingGuide?.trim() || !it.modelAnswer?.trim())
-          );
+          const weakAss =
+            assessItems.find(
+              it =>
+                it.needsAiRepair ||
+                ((it.type === 'mcq' || it.type === 'multi_response') && (it.options || []).length < 4) ||
+                (!it.markingGuide?.trim() || !it.modelAnswer?.trim())
+            ) ||
+            (dim.score < 94
+              ? [...assessItems]
+                  .sort(
+                    (a, b) =>
+                      (a.promptOrQuestion?.length || 0) +
+                      (a.modelAnswer?.length || 0) -
+                      ((b.promptOrQuestion?.length || 0) + (b.modelAnswer?.length || 0))
+                  )
+                  .find(it => !wasAlreadyPolished(`ass:${it.id}`))
+              : undefined);
           if (weakAss) targetItemId = `ass:${weakAss.id}`;
         }
       } else if (dim.id === 'source_credibility') {
@@ -872,30 +893,38 @@ export function buildPrioritisedRepairPlan(
         targetType = 'course_introduction';
         targetItemId = 'course_intro';
       } else if (!isHumanOnly) {
-        // Only target a lesson if it is explicitly named in affectedSections AND actually needs depth/warning repair
-        const secText = (dim.affectedSections || []).join(' ');
+        const allCourseLessons = (project.content?.modules || []).flatMap(m =>
+          (m.lessons || []).map(l => ({
+            modNum: m.moduleNumber,
+            lesson: l,
+            targetKey: `lesson:${m.moduleNumber}:${l.id}`,
+            strengthScore: countWords(l.explanation) + (l.workedExamples?.length || 0) * 80,
+          }))
+        );
+        const secText = `${(dim.affectedSections || []).join(' ')} ${combinedDesc}`;
         const modMatch = secText.match(/\bmodule\s*(\d+)\b/i);
+        let chosen: (typeof allCourseLessons)[number] | undefined;
+
         if (modMatch) {
-          const matchedMod = (project.content?.modules || []).find(
-            m => m.moduleNumber === Number(modMatch[1])
+          const modLessons = allCourseLessons
+            .filter(x => x.modNum === Number(modMatch[1]))
+            .sort((a, b) => a.strengthScore - b.strengthScore);
+          const explicit = modLessons.find(x =>
+            secText.toLowerCase().includes(x.lesson.title.toLowerCase().slice(0, 18))
           );
-          if (matchedMod) {
-            const explicitLesson = matchedMod.lessons.find(l =>
-              secText.toLowerCase().includes(l.title.toLowerCase().slice(0, 18))
-            );
-            const deficientLesson =
-              explicitLesson && (countWords(explicitLesson.explanation) < 420 || (explicitLesson.workedExamples || []).length < 2 || explicitLesson.needsAuthoring)
-                ? explicitLesson
-                : matchedMod.lessons.find(
-                    l =>
-                      countWords(l.explanation) < 380 ||
-                      (l.workedExamples || []).length < 2 ||
-                      l.needsAuthoring
-                  );
-            if (deficientLesson) {
-              targetItemId = `lesson:${matchedMod.moduleNumber}:${deficientLesson.id}`;
-            }
+          if (explicit && !wasAlreadyPolished(explicit.targetKey)) {
+            chosen = explicit;
+          } else {
+            chosen = modLessons.find(x => !wasAlreadyPolished(x.targetKey)) || explicit || modLessons[0];
           }
+        }
+        // If no specific module was named (or already polished) and dimension < 94%, target the weakest unpolished lesson in the course
+        if (!chosen && dim.score < 94 && allCourseLessons.length > 0) {
+          const sortedWeakest = [...allCourseLessons].sort((a, b) => a.strengthScore - b.strengthScore);
+          chosen = sortedWeakest.find(x => !wasAlreadyPolished(x.targetKey));
+        }
+        if (chosen) {
+          targetItemId = chosen.targetKey;
         }
       }
 
@@ -1551,6 +1580,87 @@ export function runDeterministicCourseOptimization(
     });
   }
 
+  // --- C2. Deterministic Accessibility & Readability Hygiene (0 tokens — lifts accessibility toward 100%) ---
+  let a11yFixesCount = 0;
+  for (const cm of working.content?.modules || []) {
+    if (!cm.introduction?.trim()) {
+      const lessonTitles = (cm.lessons || []).map(l => l.title).filter(Boolean).slice(0, 3).join(', ');
+      cm.introduction = `This module introduces practical workplace competencies for ${cm.title}${lessonTitles ? `, covering ${lessonTitles}` : ''}.`;
+      a11yFixesCount++;
+    }
+    if (!cm.summary?.trim()) {
+      cm.summary = `In this module you completed structured workplace guidance, applied examples, and reflection activities for ${cm.title}.`;
+      a11yFixesCount++;
+    }
+    for (const l of cm.lessons || []) {
+      const text = String(l.explanation || '').trim();
+      if (!text) continue;
+      const paragraphs = text.split(/\n{2,}/).filter(p => p.trim().length > 0);
+      let updatedParagraphs = paragraphs;
+      let lessonChanged = false;
+
+      // Split dense > 190-word paragraphs at sentence boundaries for clear readability
+      if (paragraphs.some(p => countWords(p) > 190)) {
+        const splitOut: string[] = [];
+        for (const p of paragraphs) {
+          if (countWords(p) <= 190) {
+            splitOut.push(p);
+            continue;
+          }
+          const sentences = p.split(/(?<=[.!?])\s+/).filter(Boolean);
+          let buf: string[] = [];
+          let bufWords = 0;
+          for (const s of sentences) {
+            const sw = countWords(s);
+            if (bufWords > 0 && bufWords + sw > 110) {
+              splitOut.push(buf.join(' '));
+              buf = [s];
+              bufWords = sw;
+            } else {
+              buf.push(s);
+              bufWords += sw;
+            }
+          }
+          if (buf.length > 0) splitOut.push(buf.join(' '));
+        }
+        if (splitOut.length > paragraphs.length) {
+          updatedParagraphs = splitOut;
+          lessonChanged = true;
+        }
+      }
+
+      // Add a clear markdown heading if missing on substantive prose
+      const joined = updatedParagraphs.join('\n\n');
+      const hasHeading = /^#{1,4}\s+|^\*\*[^*]+\*\*/m.test(joined);
+      if (!hasHeading && countWords(joined) > 180) {
+        l.explanation = `### ${l.title}\n\n${joined}`;
+        lessonChanged = true;
+      } else if (lessonChanged) {
+        l.explanation = joined;
+      }
+      if (lessonChanged) a11yFixesCount++;
+    }
+  }
+  for (const it of working.assessments?.items || []) {
+    if (!it.instructions?.trim()) {
+      it.instructions = `Read the assessment prompt carefully and provide a complete response aligned with the module learning outcomes${it.durationMinutes ? ` (suggested time: ${it.durationMinutes} minutes)` : ''}.`;
+      modifiedStages.add(4);
+      a11yFixesCount++;
+    }
+  }
+  if (a11yFixesCount > 0) {
+    modifiedStages.add(5);
+    changes.push({
+      id: generateUniqueId('chg'),
+      cycle,
+      stage: 5,
+      dimensionId: 'accessibility',
+      targetLabel: 'Stage 5 Readability & Accessibility Structure',
+      repairedBy: 'deterministic',
+      summary: `Applied ${a11yFixesCount} deterministic readability/accessibility improvement(s) (split dense paragraphs, added headings, module orientation/summaries, and clear assessment instructions).`,
+    });
+  }
+
   // --- D. Preserve approvals on untouched stages & refresh upstream signatures ---
   const sigs = computeUpstreamStageSignatures(working);
   if (JSON.stringify(working.brief) === origStageSnapshots.brief && project.brief?.approval) {
@@ -2048,8 +2158,35 @@ export async function runSingleOptimizationCycle(params: {
   const postDeterministicProject: CourseProject = JSON.parse(JSON.stringify(working));
   const postDetAudit = runStructuralAndConsistencyAudit(working);
 
+  // Track already-polished item keys from previous cycles so multi-cycle optimisation rotates across remaining weak items
+  const previouslyPolishedTargets = new Set<string>();
+  for (const chg of params.previousReport?.changeLog || []) {
+    if (chg.repairedBy === 'ai') {
+      if (chg.stage === 3 && chg.targetLabel) {
+        const matchedOut = [
+          ...(working.outcomes?.courseOutcomes || []),
+          ...(working.outcomes?.moduleOutcomes || []),
+        ].find(o => chg.targetLabel.includes(o.code || o.id) || chg.targetLabel.includes(o.statement.slice(0, 20)));
+        if (matchedOut) previouslyPolishedTargets.add(`outcome:${matchedOut.id}`);
+      } else if (chg.stage === 4 && chg.targetLabel) {
+        const matchedAss = (working.assessments?.items || []).find(
+          it => chg.targetLabel.includes(it.id) || chg.targetLabel.includes((it.title || it.promptOrQuestion || '').slice(0, 20))
+        );
+        if (matchedAss) previouslyPolishedTargets.add(`ass:${matchedAss.id}`);
+      } else if (chg.stage === 5 && chg.targetLabel) {
+        for (const cm of working.content?.modules || []) {
+          for (const l of cm.lessons || []) {
+            if (chg.targetLabel.includes(l.title.slice(0, 20))) {
+              previouslyPolishedTargets.add(`lesson:${cm.moduleNumber}:${l.id}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Step 4: Re-build remaining actionable plan after deterministic fixes so AI NEVER runs on already-fixed items!
-  const postDetPlan = buildPrioritisedRepairPlan(working, baselineQA);
+  const postDetPlan = buildPrioritisedRepairPlan(working, baselineQA, previouslyPolishedTargets);
   const aiCandidates = postDetPlan.filter(item => {
     if (item.requiresHumanVerification) return false;
     if (!item.targetItemId) return false;
@@ -2090,7 +2227,7 @@ export async function runSingleOptimizationCycle(params: {
   let aiRepairedCount = 0;
   let providerUnavailableShortCircuit = false;
   let wasCancelled = Boolean(externalSignal?.aborted);
-  const MAX_AI_ITEMS_PER_CYCLE = isTargetedRetry ? 6 : 4;
+  const MAX_AI_ITEMS_PER_CYCLE = isTargetedRetry ? 6 : 5;
 
   const queuedAiTasks = Array.from(aiTaskMap.values()).slice(0, MAX_AI_ITEMS_PER_CYCLE);
 
