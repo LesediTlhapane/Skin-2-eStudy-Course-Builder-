@@ -952,7 +952,12 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
               <button
                 type="button"
                 disabled={isOptimizing || isRunning || isRemediating || totalWeight !== 100}
-                onClick={() => void handleOptimizeTo100()}
+                onClick={() => {
+                  void handleOptimizeTo100();
+                  setTimeout(() => {
+                    document.getElementById('qa-optimizer-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  }, 100);
+                }}
                 className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white border-b-2 border-emerald-950 text-xs font-extrabold tracking-wide flex items-center gap-1.5 shadow-sm cursor-pointer"
               >
                 {isOptimizing ? (
@@ -1005,18 +1010,20 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
         )}
       </div>
 
-      {/* One-Click Course Quality Optimisation Dashboard & Final Report */}
-      <CourseQualityOptimizerPanel
-        isOptimizing={isOptimizing}
-        activePhase={optimizePhase}
-        currentCycle={optimizeCycle}
-        maxCycles={3}
-        report={optimizationReport}
-        errorMsg={optimizationError}
-        onCancel={handleCancelOptimization}
-        onRetryFailedItems={itemIds => void handleOptimizeTo100(itemIds)}
-        onRunAgain={() => void handleOptimizeTo100()}
-      />
+      {/* One-Click Course Quality Optimisation Dashboard & Final Report (shown here only before QA report exists) */}
+      {!qa && (
+        <CourseQualityOptimizerPanel
+          isOptimizing={isOptimizing}
+          activePhase={optimizePhase}
+          currentCycle={optimizeCycle}
+          maxCycles={3}
+          report={optimizationReport}
+          errorMsg={optimizationError}
+          onCancel={handleCancelOptimization}
+          onRetryFailedItems={itemIds => void handleOptimizeTo100(itemIds)}
+          onRunAgain={() => void handleOptimizeTo100()}
+        />
+      )}
 
       {/* 11-Pillar Course Readiness & 3-Tier Classification Summary */}
       <section className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 space-y-3">
@@ -2087,7 +2094,66 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
                 </ul>
               </div>
             )}
+
+            {/* Prominent One-Click Quality Improvement Bar directly inside QA Outcome Card */}
+            {!isReadOnly && !isCompleted && (
+              <div className="pt-3 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-slate-800 space-y-0.5">
+                  <div className="font-bold text-primary">
+                    {qa.weightedScore >= 90
+                      ? `Strong Automated Score (${qa.weightedScore}%) — Polish Remaining Automated Items`
+                      : `One-Click Course Quality Optimisation (Target: 90%–100%)`}
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Automatically reconciles course duration, upgrades measurable learning outcomes, balances assessments &amp; marking guides, strengthens weak lessons, and re-runs full QA across stages—without fabricating sources or bypassing human verification.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isOptimizing && (
+                    <button
+                      type="button"
+                      onClick={handleCancelOptimization}
+                      className="px-3 py-2.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-bold cursor-pointer"
+                    >
+                      Stop &amp; Keep Fixes
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isOptimizing || isRunning || isRemediating || totalWeight !== 100}
+                    onClick={() => void handleOptimizeTo100()}
+                    className="px-5 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white border-b-2 border-emerald-950 text-xs font-extrabold tracking-wide flex items-center gap-2 shadow-sm cursor-pointer"
+                  >
+                    {isOptimizing ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    <span>
+                      {isOptimizing
+                        ? `IMPROVING COURSE (CYCLE ${optimizeCycle}/3)...`
+                        : 'IMPROVE COURSE TO 100%'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
+
+          {/* Live Optimisation Progress & Course Quality Improvement Report directly below QA Outcome */}
+          <div id="qa-optimizer-panel">
+            <CourseQualityOptimizerPanel
+              isOptimizing={isOptimizing}
+              activePhase={optimizePhase}
+              currentCycle={optimizeCycle}
+              maxCycles={3}
+              report={optimizationReport}
+              errorMsg={optimizationError}
+              onCancel={handleCancelOptimization}
+              onRetryFailedItems={itemIds => void handleOptimizeTo100(itemIds)}
+              onRunAgain={() => void handleOptimizeTo100()}
+            />
+          </div>
 
           {/* Dimension Breakdown */}
           <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
