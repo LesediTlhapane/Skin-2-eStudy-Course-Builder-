@@ -34,6 +34,7 @@ import {
   buildDeterministicPartialQAResult,
   evaluateCourseQAWithAI,
   remediateCourseQualityWithAI,
+  runSingleOptimizationCycle,
   parseFilledTemplateTextDeterministically,
   parseFilledCourseBriefWithAI,
 } from './ai/index.js';
@@ -2368,6 +2369,125 @@ export function createApiRouter(options?: {
         });
       } finally {
         releaseRemediateLock?.('handler_finally');
+        req.aiReleaseLock?.('handler_finally');
+      }
+    }
+  );
+
+  // ---- STAGE 6 ONE-CLICK COURSE QUALITY OPTIMISATION TO 100% (BOUNDED CYCLE) ----
+  router.post(
+    '/v2/qa/optimize',
+    requireTenantAuth,
+    requireEditorRole,
+    requireAiConcurrencySlot,
+    async (req: AiAuthenticatedRequest, res) => {
+      const {
+        project,
+        weights,
+        provider,
+        model,
+        cycle,
+        maxCycles,
+        targetItemIds,
+        previousReport,
+      } = req.body || {};
+
+      if (!project || typeof project !== 'object') {
+        req.aiReleaseLock?.('route_error');
+        return res.status(400).json({ success: false, error: 'Missing project payload.' });
+      }
+
+      // Enforce strict multi-tenant boundary: reject payloads belonging to another company
+      if (
+        req.tenantAuth?.companyId &&
+        project.companyId &&
+        String(project.companyId) !== String(req.tenantAuth.companyId)
+      ) {
+        req.aiReleaseLock?.('route_error');
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_ISOLATION_VIOLATION',
+          error: 'You do not have permission to optimise a course belonging to another organisation.',
+        });
+      }
+
+      const sanitizedTargetItemIds = Array.isArray(targetItemIds)
+        ? targetItemIds
+            .map((id: any) => String(id || '').trim())
+            .filter(Boolean)
+            .slice(0, 30)
+        : undefined;
+
+      const optimizeKey = req.tenantAuth
+        ? `optimize:${req.tenantAuth.companyId}:${req.tenantAuth.userId}:${String(project.id || 'default')}`
+        : null;
+
+      let releaseOptimizeLock:
+        | ((reason: 'handler_finally' | 'response_finish' | 'client_close' | 'timeout') => void)
+        | undefined;
+
+      if (optimizeKey && req.tenantAuth) {
+        const optLock = concurrencyManager.acquireQaLock({
+          qaKey: optimizeKey,
+          requestId: req.aiRequestId || generateAiRequestId(),
+          companyId: req.tenantAuth.companyId,
+          userId: req.tenantAuth.userId,
+          courseId: String(project.id || 'default'),
+          endpoint: '/v2/qa/optimize',
+          operation: 'qa.optimize',
+        });
+        if (!optLock.allowed) {
+          req.aiReleaseLock?.('qa_duplicate_reject');
+          res.setHeader('Retry-After', '5');
+          return res.status(429).json({
+            success: false,
+            code: 'AI_CONCURRENCY_LIMIT',
+            scope: 'qa_optimize_duplicate',
+            requestId: req.aiRequestId,
+            retryAfterSeconds: 5,
+            error:
+              'A course quality optimisation cycle is already running for this course. Please wait for it to finish.',
+          });
+        }
+        releaseOptimizeLock = optLock.release;
+        res.once('close', () => releaseOptimizeLock?.('client_close'));
+      }
+
+      try {
+        const QA_ROUTE_DEADLINE_MS = options?.qaRouteDeadlineMs || 50_000;
+        const result = await runWithAiTelemetry(
+          req,
+          'qa.optimize',
+          () =>
+            runSingleOptimizationCycle({
+              project,
+              weights,
+              provider,
+              model,
+              cycle: Number(cycle || 1),
+              maxCycles: Number(maxCycles || 3),
+              targetItemIds: sanitizedTargetItemIds,
+              previousReport: previousReport || null,
+              deadlineMs: Math.max(12_000, QA_ROUTE_DEADLINE_MS - 4_000),
+              abortSignal: req.aiAbortController?.signal,
+            }),
+          { deadlineMs: QA_ROUTE_DEADLINE_MS }
+        );
+
+        return res.json({
+          success: true,
+          updatedProject: result.updatedProject,
+          updatedQA: result.updatedQA,
+          report: result.report,
+          preservedExistingContent: true,
+          ...(req.aiRequestId ? { requestId: req.aiRequestId } : {}),
+        });
+      } catch (err: any) {
+        return sendAiError(res, err, 'Course quality optimisation failed.', {
+          preservedExistingContent: true,
+        });
+      } finally {
+        releaseOptimizeLock?.('handler_finally');
         req.aiReleaseLock?.('handler_finally');
       }
     }

@@ -44,6 +44,13 @@ export {
   remediateCourseQualityWithAI,
 } from './qaEngineServer.js';
 export {
+  buildPrioritisedRepairPlan,
+  evaluateHumanVerificationRequirements,
+  runCourseQualityOptimizationLoop,
+  runDeterministicCourseOptimization,
+  runSingleOptimizationCycle,
+} from './courseQualityOptimizer.js';
+export {
   parseFilledTemplateTextDeterministically,
   parseFilledCourseBriefWithAI,
 } from './templateRoundTrip.js';

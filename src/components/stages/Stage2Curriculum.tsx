@@ -22,6 +22,7 @@ import {
 } from '../../utils/apiClient';
 import { generateUniqueId } from '../../utils/id';
 import { computeDurationValidation } from '../../utils/validationChecks';
+import { applyStageTransitionHygiene } from '../../utils/stageTransitionHygiene';
 
 interface Stage2CurriculumProps {
   project: CourseProject;
@@ -880,18 +881,21 @@ export const Stage2Curriculum: React.FC<Stage2CurriculumProps> = ({
           disabled={!canApprove}
           onClick={() => {
             onUpdateProject(
-              prev => ({
-                ...prev,
-                currentStage: 3,
-                curriculum: {
-                  ...prev.curriculum,
-                  approval: {
-                    approved: true,
-                    approvedAt: new Date().toISOString(),
-                    approvedBy: 'Course Developer',
+              prev => {
+                const cleaned = applyStageTransitionHygiene(prev, 2);
+                return {
+                  ...cleaned,
+                  currentStage: 3,
+                  curriculum: {
+                    ...cleaned.curriculum,
+                    approval: {
+                      approved: true,
+                      approvedAt: new Date().toISOString(),
+                      approvedBy: 'Course Developer',
+                    },
                   },
-                },
-              }),
+                };
+              },
               { trigger: 'stage_approval', summary: 'Approved Stage 2 Curriculum Architecture' }
             );
             onApproveAndContinue();

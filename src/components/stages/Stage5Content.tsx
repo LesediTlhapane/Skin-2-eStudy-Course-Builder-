@@ -33,6 +33,7 @@ import {
   classifyIssueTier,
   computeUpstreamStageSignatures,
 } from '../../utils/courseValidation';
+import { applyStageTransitionHygiene } from '../../utils/stageTransitionHygiene';
 import { generateUniqueId } from '../../utils/id';
 import {
   analyzeStage5Completion,
@@ -2793,13 +2794,14 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           onClick={() => {
             onUpdateProject(
               prev => {
-                const sigs = computeUpstreamStageSignatures(prev);
+                const cleaned = applyStageTransitionHygiene(prev, 5);
+                const sigs = computeUpstreamStageSignatures(cleaned);
                 return {
-                  ...prev,
+                  ...cleaned,
                   currentStage: 6,
                   lifecycleStatus: 'awaiting_review',
                   content: {
-                    ...prev.content,
+                    ...cleaned.content,
                     upstreamCurriculumSignature: sigs.curriculumSignature,
                     upstreamOutcomesSignature: sigs.outcomesSignature,
                     approval: {

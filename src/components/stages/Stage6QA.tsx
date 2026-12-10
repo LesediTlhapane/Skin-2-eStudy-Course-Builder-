@@ -20,7 +20,9 @@ import type {
   CompanyRole,
   CourseGovernanceApprovalRecord,
   CourseProject,
+  CourseQualityOptimizationReport,
   GovernanceRole,
+  OptimizationPhase,
   PartialQAEvaluationResult,
   QADimensionWeight,
   QAIssueItem,
@@ -28,6 +30,7 @@ import type {
   RoleSignOffRecord,
   WorkflowStage,
 } from '../../types';
+import { CourseQualityOptimizerPanel } from './CourseQualityOptimizerPanel';
 import { DEFAULT_QA_WEIGHTS } from '../../data/templates';
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
 import {
@@ -144,8 +147,15 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   });
   const qaOpKey = `qa.evaluate:${project.id}`;
   const remediateOpKey = `qa.remediate:${project.id}`;
+  const optimizeOpKey = `qa.optimize:${project.id}`;
   const [isRunning, setIsRunning] = useState(() => isActiveAiOperation(qaOpKey));
   const [isRemediating, setIsRemediating] = useState(() => isActiveAiOperation(remediateOpKey));
+  const [isOptimizing, setIsOptimizing] = useState(() => isActiveAiOperation(optimizeOpKey));
+  const [optimizePhase, setOptimizePhase] = useState<OptimizationPhase>('analysing');
+  const [optimizeCycle, setOptimizeCycle] = useState<number>(1);
+  const [optimizationReport, setOptimizationReport] =
+    useState<CourseQualityOptimizationReport | null>(null);
+  const [optimizationError, setOptimizationError] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [partialResult, setPartialResult] = useState<PartialQAEvaluationResult | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
@@ -158,6 +168,8 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
   const [isCompleting, setIsCompleting] = useState(false);
   const qaInFlightRef = useRef(isActiveAiOperation(qaOpKey));
   const remediateInFlightRef = useRef(isActiveAiOperation(remediateOpKey));
+  const optimizeInFlightRef = useRef(isActiveAiOperation(optimizeOpKey));
+  const optimizeCancelledRef = useRef(false);
   const governanceSectionRef = useRef<HTMLElement | null>(null);
   const [eligibleReviewers, setEligibleReviewers] = useState<EligibleReviewerSummary[]>([]);
   const [serverHumanSignOff, setServerHumanSignOff] = useState<
@@ -204,14 +216,17 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     const syncActiveOps = () => {
       const qaActive = isActiveAiOperation(qaOpKey);
       const remActive = isActiveAiOperation(remediateOpKey);
+      const optActive = isActiveAiOperation(optimizeOpKey);
       qaInFlightRef.current = qaActive;
       remediateInFlightRef.current = remActive;
+      optimizeInFlightRef.current = optActive;
       setIsRunning(qaActive);
       setIsRemediating(remActive);
+      setIsOptimizing(optActive);
     };
     syncActiveOps();
     return subscribeActiveAiOperations(syncActiveOps);
-  }, [qaOpKey, remediateOpKey]);
+  }, [qaOpKey, remediateOpKey, optimizeOpKey]);
 
   // Live countdown ticker for short provider retry-after cooldowns without forcing a page refresh
   const isRemediationCoolingDown = remediationCooldownSec > 0;
@@ -774,6 +789,151 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
     }
   };
 
+  const handleCancelOptimization = () => {
+    optimizeCancelledRef.current = true;
+    cancelActiveAiOperation(optimizeOpKey);
+    setIsOptimizing(false);
+    optimizeInFlightRef.current = false;
+    setOptimizePhase('cancelled');
+  };
+
+  const handleOptimizeTo100 = async (retryItemIds?: string[]) => {
+    if (optimizeInFlightRef.current || qaInFlightRef.current || remediateInFlightRef.current) {
+      return;
+    }
+    const MAX_CYCLES = 3;
+    const isSelectiveRetry = Array.isArray(retryItemIds) && retryItemIds.length > 0;
+    optimizeInFlightRef.current = true;
+    optimizeCancelledRef.current = false;
+    setIsOptimizing(true);
+    setOptimizationError(null);
+    setErrorMsg(null);
+    setBackupNotice(null);
+    setRepairNotice(null);
+    if (!isSelectiveRetry) {
+      setOptimizationReport(null);
+    }
+
+    let workingProject: CourseProject = project;
+    let runningReport: CourseQualityOptimizationReport | null = isSelectiveRetry
+      ? optimizationReport
+      : null;
+
+    const phaseSequence: OptimizationPhase[] = [
+      'analysing',
+      'identifying_weaknesses',
+      'repairing_content',
+      'correcting_assessments',
+      'verifying_sources',
+      'checking_alignment',
+      'running_final_qa',
+    ];
+
+    try {
+      const totalCycles = isSelectiveRetry ? 1 : MAX_CYCLES;
+      for (let cycle = 1; cycle <= totalCycles; cycle++) {
+        if (optimizeCancelledRef.current) break;
+        const effectiveCycleNumber = isSelectiveRetry
+          ? (runningReport?.cyclesCompleted || 0) + 1
+          : cycle;
+        setOptimizeCycle(effectiveCycleNumber);
+        setOptimizePhase('analysing');
+
+        // Smooth visual step progression while server executes deterministic + AI repairs + QA reassessment
+        let stepCursor = 0;
+        const phaseTimer = window.setInterval(() => {
+          stepCursor = Math.min(stepCursor + 1, phaseSequence.length - 1);
+          setOptimizePhase(phaseSequence[stepCursor]);
+        }, 2800);
+
+        try {
+          const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+            '/api/v2/qa/optimize',
+            {
+              project: compactProjectForApi(workingProject),
+              weights,
+              provider: selectedProvider,
+              model: selectedModel,
+              cycle: effectiveCycleNumber,
+              maxCycles: MAX_CYCLES,
+              targetItemIds: isSelectiveRetry ? retryItemIds : undefined,
+              previousReport: runningReport,
+            },
+            {
+              operationKey: optimizeOpKey,
+            }
+          );
+
+          if (usedBackupModel) {
+            setBackupNotice(
+              'Primary AI provider hit temporary capacity — backup AI model completed part of the course quality optimisation.'
+            );
+          }
+
+          if (!res.ok || !data?.success) {
+            if (data?.updatedProject) {
+              workingProject = data.updatedProject;
+              onUpdateProject(() => data.updatedProject);
+            }
+            if (data?.report) {
+              runningReport = data.report;
+              setOptimizationReport(data.report);
+            }
+            throw new Error(
+              formatAiErrorMessage(
+                res,
+                data,
+                usedBackupModel,
+                'Course quality optimisation paused due to temporary AI capacity. All completed repairs were preserved.'
+              )
+            );
+          }
+
+          // Immediately persist every completed cycle's improvements so cancellation or later errors never lose progress
+          if (data.updatedProject) {
+            workingProject = data.updatedProject;
+            onUpdateProject(
+              prev => ({
+                ...prev,
+                ...data.updatedProject,
+                latestQA: data.updatedQA || data.updatedProject.latestQA || prev.latestQA,
+                qaHistory: data.updatedProject.qaHistory || prev.qaHistory,
+              }),
+              {
+                trigger: 'ai_generation',
+                summary: `One-Click Course Quality Optimisation (Cycle ${effectiveCycleNumber}) — QA ${
+                  data.updatedQA?.weightedScore ?? data.report?.currentScore ?? ''
+                }%`,
+              }
+            );
+          }
+
+          if (data.report) {
+            runningReport = data.report;
+            setOptimizationReport(data.report);
+          }
+
+          if (!data.report?.shouldContinue) {
+            setOptimizePhase('completed');
+            break;
+          }
+        } finally {
+          window.clearInterval(phaseTimer);
+        }
+      }
+    } catch (err: any) {
+      if (!optimizeCancelledRef.current) {
+        setOptimizationError(
+          err?.message ||
+            'Optimisation encountered an interruption. All previously completed repairs were preserved.'
+        );
+      }
+    } finally {
+      optimizeInFlightRef.current = false;
+      setIsOptimizing(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
@@ -788,10 +948,27 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
 
         {!isReadOnly && (
           <div className="flex flex-wrap items-center gap-2">
+            {!isCompleted && (
+              <button
+                type="button"
+                disabled={isOptimizing || isRunning || isRemediating || totalWeight !== 100}
+                onClick={() => void handleOptimizeTo100()}
+                className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white border-b-2 border-emerald-950 text-xs font-extrabold tracking-wide flex items-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                {isOptimizing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isOptimizing ? `IMPROVING COURSE (CYCLE ${optimizeCycle}/3)...` : 'IMPROVE COURSE TO 100%'}
+                </span>
+              </button>
+            )}
             {(activeBlockingErrors.length > 0 || activeWarnings.length > 0) && (
               <button
                 type="button"
-                disabled={isRemediating || isRunning}
+                disabled={isRemediating || isRunning || isOptimizing}
                 onClick={() => handleGuidedRemediation()}
                 className="px-3.5 py-2 rounded-lg bg-primary hover:bg-primary-dark disabled:opacity-60 text-primary-contrast border-b-2 border-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
@@ -807,7 +984,7 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
             )}
             <button
               type="button"
-              disabled={isRunning || isRemediating || totalWeight !== 100}
+              disabled={isRunning || isRemediating || isOptimizing || totalWeight !== 100}
               onClick={handleRunQA}
               className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-dark disabled:opacity-60 text-accent-contrast text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
@@ -827,6 +1004,19 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
           </div>
         )}
       </div>
+
+      {/* One-Click Course Quality Optimisation Dashboard & Final Report */}
+      <CourseQualityOptimizerPanel
+        isOptimizing={isOptimizing}
+        activePhase={optimizePhase}
+        currentCycle={optimizeCycle}
+        maxCycles={3}
+        report={optimizationReport}
+        errorMsg={optimizationError}
+        onCancel={handleCancelOptimization}
+        onRetryFailedItems={itemIds => void handleOptimizeTo100(itemIds)}
+        onRunAgain={() => void handleOptimizeTo100()}
+      />
 
       {/* 11-Pillar Course Readiness & 3-Tier Classification Summary */}
       <section className="bg-white border border-slate-200 border-t-[3px] border-t-accent rounded-xl p-4 space-y-3">

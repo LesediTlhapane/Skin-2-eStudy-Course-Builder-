@@ -7,6 +7,7 @@ import {
   detectVagueOutcomeWarning,
 } from '../../utils/alignmentHelpers';
 import { apiFetchWithAiBackup, formatAiErrorMessage } from '../../utils/apiClient';
+import { applyStageTransitionHygiene } from '../../utils/stageTransitionHygiene';
 
 interface Stage3OutcomesProps {
   project: CourseProject;
@@ -577,18 +578,21 @@ export const Stage3Outcomes: React.FC<Stage3OutcomesProps> = ({
           disabled={!canApprove}
           onClick={() => {
             onUpdateProject(
-              prev => ({
-                ...prev,
-                currentStage: 4,
-                outcomes: {
-                  ...prev.outcomes,
-                  approval: {
-                    approved: true,
-                    approvedAt: new Date().toISOString(),
-                    approvedBy: 'Course Developer',
+              prev => {
+                const cleaned = applyStageTransitionHygiene(prev, 3);
+                return {
+                  ...cleaned,
+                  currentStage: 4,
+                  outcomes: {
+                    ...cleaned.outcomes,
+                    approval: {
+                      approved: true,
+                      approvedAt: new Date().toISOString(),
+                      approvedBy: 'Course Developer',
+                    },
                   },
-                },
-              }),
+                };
+              },
               { trigger: 'stage_approval', summary: 'Approved Stage 3 Learning Outcomes' }
             );
             onApproveAndContinue();

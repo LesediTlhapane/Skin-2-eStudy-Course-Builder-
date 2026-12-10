@@ -21,6 +21,7 @@ import type {
   TemplateImportExpansionStub,
 } from '../../types';
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers';
+import { applyStageTransitionHygiene } from '../../utils/stageTransitionHygiene';
 import {
   apiFetchWithAiBackup,
   compactAssessmentItemRepairPayload,
@@ -2086,15 +2087,17 @@ export const Stage4Assessments: React.FC<Stage4AssessmentsProps> = ({
           onClick={() => {
             onUpdateProject(
               prev => {
-                const sigs = computeUpstreamStageSignatures(prev);
+                const cleaned = applyStageTransitionHygiene(prev, 4);
+                const sigs = computeUpstreamStageSignatures(cleaned);
+                const refreshedAlign = computeFullAlignmentReport(cleaned);
                 return {
-                  ...prev,
+                  ...cleaned,
                   currentStage: 5,
                   assessments: {
-                    ...prev.assessments,
+                    ...cleaned.assessments,
                     upstreamOutcomesSignature: sigs.outcomesSignature,
-                    alignmentFlags: liveFlags,
-                    alignmentScorePercent: alignmentReport.scorePercent,
+                    alignmentFlags: refreshedAlign.flags,
+                    alignmentScorePercent: refreshedAlign.scorePercent,
                     approval: {
                       approved: true,
                       approvedAt: new Date().toISOString(),

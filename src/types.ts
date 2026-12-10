@@ -742,6 +742,139 @@ export interface PartialQAEvaluationResult {
   sourceVerificationSummary: SourceVerificationSummary;
 }
 
+/* ---------------- ONE-CLICK COURSE QUALITY OPTIMISATION TO 100% ---------------- */
+
+export type QualityIssuePriority =
+  | 'critical'
+  | 'high'
+  | 'medium'
+  | 'minor'
+  | 'human_verification';
+
+export type OptimizationPublicationReadiness =
+  | 'PUBLICATION_READY_100'
+  | 'AWAITING_HUMAN_VERIFICATION'
+  | 'IMPROVED_REQUIRES_REVIEW'
+  | 'BLOCKED_CRITICAL_ISSUES';
+
+export type OptimizationPhase =
+  | 'analysing'
+  | 'identifying_weaknesses'
+  | 'repairing_content'
+  | 'correcting_assessments'
+  | 'verifying_sources'
+  | 'checking_alignment'
+  | 'running_final_qa'
+  | 'completed'
+  | 'cancelled'
+  | 'stopped_provider_limit';
+
+export type OptimizationTargetType =
+  | 'learning_outcome'
+  | 'curriculum_structure'
+  | 'assessment_plan'
+  | 'assessment_item'
+  | 'course_introduction'
+  | 'lesson'
+  | 'case_study'
+  | 'scenario'
+  | 'knowledge_check'
+  | 'module_overview'
+  | 'source_verification'
+  | 'governance_compliance'
+  | 'accessibility_presentation';
+
+export interface OptimizationPlanItem {
+  id: string;
+  dimensionId: QADimensionId;
+  priority: QualityIssuePriority;
+  stage: WorkflowStage;
+  targetType: OptimizationTargetType;
+  targetItemId?: string;
+  label: string;
+  rule: string;
+  description: string;
+  recommendedFix: string;
+  requiresHumanVerification: boolean;
+  status:
+    | 'pending'
+    | 'repaired'
+    | 'failed'
+    | 'human_verification_required'
+    | 'skipped';
+  repairedBy?: 'deterministic' | 'ai';
+  verificationPassed?: boolean;
+  failureReason?: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+}
+
+export interface OptimizationChangeRecord {
+  id: string;
+  cycle: number;
+  stage: WorkflowStage;
+  dimensionId: QADimensionId;
+  targetLabel: string;
+  repairedBy: 'deterministic' | 'ai';
+  summary: string;
+  beforeSummary?: string;
+  afterSummary?: string;
+}
+
+export interface OptimizationCycleSummary {
+  cycle: number;
+  scoreBefore: number;
+  scoreAfter: number;
+  scoreDelta: number;
+  issuesIdentified: number;
+  issuesRepaired: number;
+  issuesFailed: number;
+  humanVerificationCount: number;
+  regressedDimensions: QADimensionId[];
+  durationMs: number;
+  providersUsed: AIProvider[];
+  stoppedReason?: string;
+}
+
+export type OptimizationStoppedReason =
+  | 'target_100_reached'
+  | 'awaiting_human_verification'
+  | 'max_cycles_reached'
+  | 'no_further_automated_progress'
+  | 'provider_unavailable'
+  | 'cancelled'
+  | 'cycle_completed_continue';
+
+export interface CourseQualityOptimizationReport {
+  originalScore: number;
+  currentScore: number;
+  improvementPoints: number;
+  cyclesCompleted: number;
+  maxCycles: number;
+  issuesIdentified: number;
+  issuesCorrected: number;
+  issuesRemaining: number;
+  humanVerificationRequired: number;
+  publicationReadiness: OptimizationPublicationReadiness;
+  publicationReadinessLabel: string;
+  automatedQualityScore: number;
+  outstandingEvidenceRequirements: string[];
+  externalApprovalRequirements: string[];
+  dimensionScoresBefore: Record<string, number>;
+  dimensionScoresAfter: Record<string, number>;
+  planItems: OptimizationPlanItem[];
+  changeLog: OptimizationChangeRecord[];
+  cycleHistory: OptimizationCycleSummary[];
+  failedItems: RemediationItemResult[];
+  providersUsed: AIProvider[];
+  providerFailures: RemediationProviderFailure[];
+  stoppedReason: OptimizationStoppedReason;
+  shouldContinue: boolean;
+  preservedExistingContent: true;
+  preservedApprovedContent: true;
+  completedPhases: OptimizationPhase[];
+}
+
 /* ---------------- IMPROVE EXISTING COURSE MODE ---------------- */
 
 export interface ImproveDiagnosisItem {
