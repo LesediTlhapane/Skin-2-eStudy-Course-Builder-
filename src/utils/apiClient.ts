@@ -83,7 +83,9 @@ export function classifyAiFailure(
   if (code === 'AI_BOTH_PROVIDERS_UNAVAILABLE') return 'both_providers_unavailable';
   if (code === 'AI_SERVER_TIMEOUT') return 'timeout';
   if (code === 'APP_RATE_LIMIT') return 'app_rate_limit';
-  if (code === 'AI_PROVIDER_RATE_LIMIT') return 'provider_capacity';
+  if (code === 'AI_PROVIDER_RATE_LIMIT' || code === 'AI_DAILY_QUOTA_EXHAUSTED') {
+    return 'provider_capacity';
+  }
   if (!res) return 'provider_capacity';
   if (res.status === 401 || res.status === 403) return 'auth_or_permission';
   if (res.status === 400 || res.status === 404 || res.status === 409 || res.status === 413) {
@@ -211,6 +213,11 @@ export async function apiFetchWithAiBackup<T = any>(
   let firstData: any = null;
   let firstNetworkErr: any = null;
 
+  const effectivePayload: Record<string, any> = {
+    ...payload,
+    routingMode: payload?.routingMode || 'smart',
+  };
+
   try {
     firstRes = await fetcher(input, {
       method: 'POST',
@@ -218,7 +225,7 @@ export async function apiFetchWithAiBackup<T = any>(
         'Content-Type': 'application/json',
         'X-Idempotency-Key': idempotencyKey,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(effectivePayload),
     });
     firstData = await parseApiJson<T>(firstRes);
     if (firstRes.ok && firstData?.success) {
@@ -269,7 +276,7 @@ export async function apiFetchWithAiBackup<T = any>(
         'Content-Type': 'application/json',
         'X-Idempotency-Key': idempotencyKey,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(effectivePayload),
     });
     const retryData = await parseApiJson<T>(retryRes);
     return {
@@ -310,7 +317,7 @@ export async function apiFetchWithAiBackup<T = any>(
         success: false,
         code: 'AI_SERVER_TIMEOUT',
         error:
-          'Request timed out at the server gateway (HTTP 504). Try running with a smaller batch or switching to Gemini 4 Hydrogen in the AI model selector.',
+          'Request timed out at the server gateway (HTTP 504). Try running with a smaller batch or switching to Gemini 3.8 Flash in the AI model selector.',
       } as T,
       usedBackupModel: false,
       failureCategory: 'timeout',
@@ -334,7 +341,7 @@ export async function apiFetchWithAiBackup<T = any>(
       'X-Idempotency-Key': `${idempotencyKey}:backup`,
     },
     body: JSON.stringify({
-      ...payload,
+      ...effectivePayload,
       useBackupModel: true,
     }),
   });

@@ -28,6 +28,12 @@ const mockGoogleGenAIConstructor = vi.fn();
 
 vi.mock('@google/genai', () => {
   return {
+    ThinkingLevel: {
+      MINIMAL: 'MINIMAL',
+      LOW: 'LOW',
+      MEDIUM: 'MEDIUM',
+      HIGH: 'HIGH',
+    },
     GoogleGenAI: class MockGoogleGenAI {
       models = {
         generateContent: (args: any) => mockGeminiGenerateContent(args),
@@ -77,11 +83,11 @@ describe('Phase 3: Gemini Primary Long-Form Routing, Split Calls & Quality Contr
     process.env = { ...envBackup };
   });
 
-  it('3.1 GeminiProvider uses @google/genai gemini-4-hydrogen, User-Agent header, omits deprecated params, and enforces deprecated-model rejection', async () => {
+  it('3.1 GeminiProvider uses @google/genai gemini-3.8-flash, User-Agent header, omits deprecated params, and enforces deprecated-model rejection', async () => {
     process.env.GEMINI_API_KEY = 'AIza_test_phase3_gemini_key_12345';
 
-    expect(GEMINI_DEFAULT_MODEL).toBe('gemini-4-hydrogen');
-    expect(getRegisteredModels('gemini').map(m => m.id)).toContain('gemini-4-hydrogen');
+    expect(GEMINI_DEFAULT_MODEL).toBe('gemini-3.8-flash');
+    expect(getRegisteredModels('gemini').map(m => m.id)).toContain('gemini-3.8-flash');
     expect(() => validateModelSelection('gemini', 'gemini-2.5-flash')).toThrow(
       InvalidModelConfigError
     );
@@ -90,7 +96,7 @@ describe('Phase 3: Gemini Primary Long-Form Routing, Split Calls & Quality Contr
     );
 
     mockGeminiGenerateContent.mockResolvedValueOnce({
-      text: JSON.stringify({ ok: true, content: 'Rich Gemini 4 output' }),
+      text: JSON.stringify({ ok: true, content: 'Rich Gemini 3.8 Flash output' }),
       candidates: [{ finishReason: 'STOP' }],
       usageMetadata: { promptTokenCount: 410, candidatesTokenCount: 920 },
     });
@@ -101,11 +107,12 @@ describe('Phase 3: Gemini Primary Long-Form Routing, Split Calls & Quality Contr
       systemInstruction: 'Be rigorous.',
       responseFormat: 'json',
       taskCategory: 'long_form_content',
+      thinkingLevel: 'MEDIUM',
       temperature: 0.2,
     });
 
     expect(res.provider).toBe('gemini');
-    expect(res.model).toBe('gemini-4-hydrogen');
+    expect(res.model).toBe('gemini-3.8-flash');
     expect(res.finishReason).toBe('STOP');
     expect(res.usage).toEqual({ inputTokens: 410, outputTokens: 920 });
 
@@ -121,8 +128,9 @@ describe('Phase 3: Gemini Primary Long-Form Routing, Split Calls & Quality Contr
       })
     );
     const callArg = mockGeminiGenerateContent.mock.calls[0][0];
-    expect(callArg.model).toBe('gemini-4-hydrogen');
+    expect(callArg.model).toBe('gemini-3.8-flash');
     expect(callArg.config.responseMimeType).toBe('application/json');
+    expect(callArg.config.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
     expect(callArg.config.maxOutputTokens).toBeGreaterThanOrEqual(16384);
     expect(callArg.config.temperature).toBeUndefined();
     expect(callArg.config.topP).toBeUndefined();
@@ -191,7 +199,7 @@ describe('Phase 3: Gemini Primary Long-Form Routing, Split Calls & Quality Contr
       maxTokens: 3200,
     });
     expect(escalated.provider).toBe('gemini');
-    expect(escalated.model).toBe('gemini-4-hydrogen');
+    expect(escalated.model).toBe('gemini-3.8-flash');
 
     // Check /api/ai/models output
     const env = createInMemoryTenantEnv();
@@ -211,8 +219,8 @@ describe('Phase 3: Gemini Primary Long-Form Routing, Split Calls & Quality Contr
     const modelsRes = await request(app).get('/api/ai/models');
     expect(modelsRes.status).toBe(200);
     expect(modelsRes.body.recommendedLongFormProvider).toBe('gemini');
-    expect(modelsRes.body.recommendedLongFormModel).toBe('gemini-4-hydrogen');
-    expect(modelsRes.body.models.some((m: any) => m.id === 'gemini-4-hydrogen')).toBe(true);
+    expect(modelsRes.body.recommendedLongFormModel).toBe('gemini-3.8-flash');
+    expect(modelsRes.body.models.some((m: any) => m.id === 'gemini-3.8-flash')).toBe(true);
   });
 
   it('3.3 Quality Contracts enforce lesson depth, >=3 prompts, flawed AI failure case, scenario structure/variety & case study richness', () => {

@@ -122,6 +122,7 @@ export const TemplateCopilotDrawer: React.FC<TemplateCopilotDrawerProps> = ({
             .map(m => ({ role: m.role, content: m.content })),
           provider: selectedProvider,
           model: selectedModel,
+          routingMode: 'smart',
         }),
       });
       const data = await parseApiJson<any>(res);

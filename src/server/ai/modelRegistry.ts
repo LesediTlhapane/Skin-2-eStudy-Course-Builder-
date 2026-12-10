@@ -53,7 +53,7 @@ export function getGroqApiKeys(): string[] {
 
 export const PRIMARY_GROQ_MODEL = 'openai/gpt-oss-120b';
 export const SECONDARY_GROQ_MODEL = 'openai/gpt-oss-20b';
-export const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash';
 
 export const DEPRECATED_GROQ_MODELS = new Set<string>([
   'llama-3.1-8b-instant',
@@ -86,39 +86,39 @@ export class InvalidModelConfigError extends Error {
 
 export const STATIC_MODEL_REGISTRY: AIModelMeta[] = [
   {
-    id: PRIMARY_GROQ_MODEL,
-    provider: 'groq',
-    displayName: 'GPT OSS 120B (Groq Primary)',
-    description:
-      'Primary high-capability 120B reasoning model on Groq LPU with 128k context and structured JSON support.',
-    contextWindow: 131072,
-    enabledForCourseGeneration: true,
-    enabledForCopilot: true,
-    isDefault: true,
-    recommendedBadge: 'Primary (Groq Default)',
-  },
-  {
     id: GEMINI_DEFAULT_MODEL,
     provider: 'gemini',
-    displayName: 'Gemini 4 Hydrogen (Google AI)',
+    displayName: 'Gemini 3.8 Flash (Gemini Flash Primary)',
     description:
-      'High-capacity long-form instructional authoring and full-course QA model with 1M context and generous output token budgets.',
+      'Primary free-tier Google Gemini Flash model for full course generation, detailed lessons, assessments, Stage 4/5 repairs, and 12-dimension QA with 1M context.',
     contextWindow: 1048576,
     enabledForCourseGeneration: true,
     enabledForCopilot: true,
+    isDefault: true,
+    recommendedBadge: 'Primary (Gemini Flash)',
+  },
+  {
+    id: PRIMARY_GROQ_MODEL,
+    provider: 'groq',
+    displayName: 'GPT OSS 120B (Groq Secondary)',
+    description:
+      'High-capability 120B reasoning model on Groq LPU used for complex fallback and structured synthesis.',
+    contextWindow: 131072,
+    enabledForCourseGeneration: true,
+    enabledForCopilot: true,
     isDefault: false,
-    recommendedBadge: 'Long-Form Recommended',
+    recommendedBadge: 'Groq High-Capability',
   },
   {
     id: SECONDARY_GROQ_MODEL,
     provider: 'groq',
-    displayName: 'GPT OSS 20B (Groq Secondary)',
+    displayName: 'GPT OSS 20B (Groq Fast / Lightweight)',
     description:
-      'Low-latency 20B secondary Groq model used as fast failover and for quick edits.',
+      'Low-latency 20B Groq model for lightweight Copilot tasks, quick rewrites, brief analysis, and fast failover.',
     contextWindow: 131072,
     enabledForCourseGeneration: true,
     enabledForCopilot: true,
-    recommendedBadge: 'Secondary / Backup',
+    recommendedBadge: 'Secondary / Lightweight',
   },
   {
     id: 'llama-3.3-70b-versatile',
@@ -168,15 +168,43 @@ export function isDeprecatedModelId(modelId?: string | null): boolean {
   );
 }
 
+let warnedGeminiSecretInModelEnv = false;
+
 export function resolveGeminiModel(): string {
-  const envCandidate = normalizeEnvModelValue(
-    process.env.GEMINI_MODEL || process.env.GEMINI_BACKUP_MODEL
+  const explicitPrimary = normalizeEnvModelValue(
+    process.env.GEMINI_MODEL || process.env.GEMINI_FLASH_MODEL
   );
-  if (!envCandidate) return GEMINI_DEFAULT_MODEL;
-  if (isDeprecatedModelId(envCandidate)) {
+  if (explicitPrimary) {
+    if (looksLikeApiKeyOrSecret(explicitPrimary)) {
+      if (!warnedGeminiSecretInModelEnv) {
+        warnedGeminiSecretInModelEnv = true;
+        console.warn(
+          `[modelRegistry] GEMINI_MODEL appears to contain an API key instead of a model ID; falling back to "${GEMINI_DEFAULT_MODEL}".`
+        );
+      }
+      return GEMINI_DEFAULT_MODEL;
+    }
+    if (isDeprecatedModelId(explicitPrimary)) {
+      throw new InvalidModelConfigError(
+        `Invalid GEMINI_MODEL configuration ("${explicitPrimary}"). Model is deprecated; configure "${GEMINI_DEFAULT_MODEL}".`,
+        explicitPrimary
+      );
+    }
+    if (!/^[a-z0-9][a-z0-9._-]{2,80}$/i.test(explicitPrimary)) {
+      throw new InvalidModelConfigError(
+        `Invalid GEMINI_MODEL configuration ("${explicitPrimary}"). Configure a valid Gemini Flash model such as "${GEMINI_DEFAULT_MODEL}".`,
+        explicitPrimary
+      );
+    }
+    return explicitPrimary;
+  }
+
+  const legacyBackup = normalizeEnvModelValue(process.env.GEMINI_BACKUP_MODEL);
+  if (!legacyBackup) return GEMINI_DEFAULT_MODEL;
+  if (looksLikeApiKeyOrSecret(legacyBackup) || isDeprecatedModelId(legacyBackup)) {
     return GEMINI_DEFAULT_MODEL;
   }
-  return envCandidate;
+  return legacyBackup;
 }
 
 export function isValidRegisteredModel(provider: AIProvider, modelId?: string | null): boolean {
@@ -186,7 +214,7 @@ export function isValidRegisteredModel(provider: AIProvider, modelId?: string | 
   if (provider === 'groq') {
     return VALID_GROQ_MODEL_IDS.has(normalized);
   }
-  return normalized.length > 0;
+  return /^[a-z0-9][a-z0-9._-]{2,80}$/i.test(normalized);
 }
 
 function normalizeEnvModelValue(raw?: string | null): string {
@@ -202,6 +230,7 @@ export function looksLikeApiKeyOrSecret(value?: string | null): boolean {
   return (
     /^gsk_[A-Za-z0-9_-]{8,}$/i.test(v) ||
     /^AIza[A-Za-z0-9_-]{8,}$/.test(v) ||
+    /^AQ\.[A-Za-z0-9_-]{12,}$/.test(v) ||
     /^sk-[A-Za-z0-9_-]{12,}$/i.test(v) ||
     /^sb_[A-Za-z0-9_-]{8,}$/i.test(v)
   );
@@ -285,6 +314,12 @@ export function validateModelSelection(provider: AIProvider, requestedModel?: st
   if (provider === 'groq' && !VALID_GROQ_MODEL_IDS.has(candidate)) {
     throw new InvalidModelConfigError(
       `Invalid Groq model configuration: "${candidate}" is not a supported model. Use "${PRIMARY_GROQ_MODEL}" or "${SECONDARY_GROQ_MODEL}".`,
+      candidate
+    );
+  }
+  if (provider === 'gemini' && !/^[a-z0-9][a-z0-9._-]{2,80}$/i.test(candidate)) {
+    throw new InvalidModelConfigError(
+      `Invalid Gemini model configuration: "${candidate}" is not a valid Gemini model ID. Use "${GEMINI_DEFAULT_MODEL}".`,
       candidate
     );
   }

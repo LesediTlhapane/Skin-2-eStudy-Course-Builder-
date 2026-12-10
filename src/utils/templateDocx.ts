@@ -1151,6 +1151,7 @@ export async function uploadAndParseFilledTemplateFile(params: {
       template: hintTemplate,
       provider: params.provider,
       model: params.model,
+      routingMode: 'smart',
     }),
   });
   const data = await parseApiJson<any>(res);

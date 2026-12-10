@@ -1329,15 +1329,15 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
 
           {tab === 'usage' && (
             <div className="space-y-5">
-              {/* Live Session, Daily Ledger & Groq Header-Reported Rate Limits */}
+              {/* Live Session, Daily Ledger, Multi-Provider Health & Rate Limits */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-xs font-bold text-primary">
-                      Live Groq API Usage, Smart Routing &amp; Rate-Limit Monitor
+                      Live Multi-Provider AI Usage, Smart Routing &amp; Failover Monitor
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      Smart Task-Complexity Routing automatically sends routine &amp; targeted repairs to <span className="font-mono">openai/gpt-oss-20b</span> and complex synthesis/QA to <span className="font-mono">openai/gpt-oss-120b</span>.
+                      Primary: <span className="font-mono">Google Gemini Flash</span> for course generation, assessments, Stage 4/5 authoring &amp; QA. Secondary: <span className="font-mono">Groq</span> for lightweight tasks &amp; automatic failover.
                     </p>
                   </div>
                   <button
@@ -1397,43 +1397,48 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
                         <div className="text-[10px] text-slate-500 flex items-center justify-between">
                           <span>Daily Tokens</span>
-                          <span className="font-semibold text-emerald-700">Measured</span>
+                          <span className="font-semibold text-emerald-700">
+                            {liveStats.dataProvenance.tokenMeasurement === 'estimated'
+                              ? 'Estimated'
+                              : liveStats.dataProvenance.tokenMeasurement === 'mixed'
+                              ? 'Mixed'
+                              : 'Measured'}
+                          </span>
                         </div>
                         <div className="text-base font-bold text-primary tabular-nums mt-0.5">
                           {liveStats.totalTokensToday.toLocaleString()}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          {liveStats.requestsToday} req · {liveStats.rateLimits429Today} 429s
+                          {liveStats.requestsToday} req · {liveStats.failedRequestsToday || 0} err · {liveStats.rateLimits429Today} 429s
                         </div>
                       </div>
                       <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
                         <div className="text-[10px] text-slate-500 flex items-center justify-between">
-                          <span>Input / Output</span>
-                          <span className="font-semibold text-emerald-700">Measured</span>
+                          <span>Est. Cost / Failovers</span>
+                          <span className="font-semibold text-primary">Estimated</span>
                         </div>
                         <div className="text-base font-bold text-primary tabular-nums mt-0.5">
-                          {liveStats.inputTokensToday.toLocaleString()} /{' '}
-                          {liveStats.outputTokensToday.toLocaleString()}
+                          ${(liveStats.estimatedCostTodayUsd || 0).toFixed(4)}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          {liveStats.retriesToday} retries · {liveStats.dateKey}
+                          {liveStats.failoversToday || 0} failovers · {liveStats.retriesToday} retries
                         </div>
                       </div>
                       <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
                         <div className="text-[10px] text-slate-500 flex items-center justify-between">
-                          <span>499 / Cache Saved</span>
+                          <span>Cache / 499 Saved</span>
                           <span className="font-semibold text-emerald-700">Measured</span>
                         </div>
                         <div className="text-base font-bold text-primary tabular-nums mt-0.5">
                           {liveStats.idempotencyCacheHitsToday} hits
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          {liveStats.disconnectRecoveries499Today} 499 recoveries saved
+                          {liveStats.responseCacheHitsToday || 0} content cache · {liveStats.disconnectRecoveries499Today} 499s
                         </div>
                       </div>
                       <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
                         <div className="text-[10px] text-slate-500 flex items-center justify-between">
-                          <span>Quota Utilization</span>
+                          <span>Groq Quota Used</span>
                           <span className="font-semibold text-primary">
                             {liveStats.dataProvenance.tpdPercent === 'header_reported'
                               ? 'Header-Reported'
@@ -1455,6 +1460,94 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       </div>
                     </div>
 
+                    {/* Live Provider Health & Cooldown Status */}
+                    {Array.isArray(liveStats.providerCooldowns) && liveStats.providerCooldowns.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-bold text-primary">
+                            Provider Health &amp; Cooldown Status
+                          </h4>
+                          <span className="text-[10px] text-slate-500">
+                            Automatic failover active between configured providers
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                          {liveStats.providerCooldowns.map(cd => (
+                            <div
+                              key={cd.provider}
+                              className="px-3 py-2 border border-slate-200 rounded-lg bg-white flex items-center justify-between gap-2"
+                            >
+                              <div>
+                                <div className="font-semibold text-primary capitalize">
+                                  {cd.provider === 'gemini'
+                                    ? 'Google Gemini Flash (Primary)'
+                                    : 'Groq Cloud (Secondary)'}
+                                </div>
+                                {cd.message && (
+                                  <div className="text-[10px] text-slate-500 truncate max-w-[240px]">
+                                    {cd.message}
+                                  </div>
+                                )}
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase whitespace-nowrap ${
+                                  cd.status === 'healthy'
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                    : cd.status === 'unconfigured'
+                                    ? 'bg-slate-100 text-slate-600 border border-slate-200'
+                                    : 'bg-amber-50 text-amber-900 border border-amber-300'
+                                }`}
+                              >
+                                {cd.status === 'healthy'
+                                  ? 'Healthy'
+                                  : cd.status === 'unconfigured'
+                                  ? 'Not Configured'
+                                  : `${cd.status.replace(/_/g, ' ')} (${cd.cooldownRemainingSeconds}s)`}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Per-Provider Usage Breakdown */}
+                    {liveStats.byProvider && Object.keys(liveStats.byProvider).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-bold text-primary">
+                            Daily Usage by Provider
+                          </h4>
+                          <span className="text-[10px] text-slate-500">
+                            {liveStats.dataProvenance.tokenMeasurement === 'estimated'
+                              ? 'Tokens estimated'
+                              : liveStats.dataProvenance.tokenMeasurement === 'mixed'
+                              ? 'Tokens mixed (measured + est.)'
+                              : 'Tokens measured'}{' '}
+                            · Cost estimated
+                          </span>
+                        </div>
+                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
+                          {Object.entries(liveStats.byProvider).map(([prov, bucket]) => (
+                            <div
+                              key={prov}
+                              className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <div className="font-semibold text-primary capitalize">
+                                {prov === 'gemini' ? 'Google Gemini Flash' : prov === 'groq' ? 'Groq Cloud' : prov}
+                              </div>
+                              <div className="tabular-nums text-slate-600">
+                                {bucket.requests} req · {bucket.totalTokens.toLocaleString()} tok · $
+                                {bucket.estimatedCostUsd.toFixed(4)}
+                                {bucket.failures > 0 ? ` · ${bucket.failures} err` : ''}
+                                {bucket.failoversOut > 0 ? ` · ${bucket.failoversOut} failover out` : ''}
+                                {bucket.failoversIn > 0 ? ` · ${bucket.failoversIn} failover in` : ''}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Per-Model Smart Routing Breakdown */}
                     {Object.keys(liveStats.byModel).length > 0 && (
                       <div className="space-y-1.5">
@@ -1463,7 +1556,11 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                             Daily Usage by Model (Smart Routing Split)
                           </h4>
                           <span className="text-[10px] font-semibold text-emerald-700">
-                            Measured from API responses
+                            {liveStats.dataProvenance.tokenMeasurement === 'estimated'
+                              ? 'Estimated from payload length'
+                              : liveStats.dataProvenance.tokenMeasurement === 'mixed'
+                              ? 'Measured + Estimated mix'
+                              : 'Measured from API responses'}
                           </span>
                         </div>
                         <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
@@ -1590,7 +1687,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       <h4 className="text-xs font-bold text-primary">Recent AI Operations</h4>
                       {usage.recentRecords.length === 0 ? (
                         <p className="text-xs text-slate-500">
-                          No recorded Groq AI calls for this workspace yet.
+                          No recorded AI calls (Gemini / Groq) for this workspace yet.
                         </p>
                       ) : (
                         <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-xs">
@@ -1599,9 +1696,12 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                               key={rec.id}
                               className="px-3 py-2 flex items-center justify-between gap-2"
                             >
-                              <div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold uppercase">
+                                  {rec.provider || (/^gemini-/i.test(rec.model) ? 'gemini' : 'groq')}
+                                </span>
                                 <span className="font-semibold text-primary">{rec.operation}</span>
-                                <span className="text-slate-400 ml-2">{rec.model}</span>
+                                <span className="text-slate-400 font-mono text-[11px]">{rec.model}</span>
                               </div>
                               <div className="tabular-nums text-slate-600">
                                 {rec.inputTokens} in / {rec.outputTokens} out

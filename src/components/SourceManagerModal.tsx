@@ -86,6 +86,7 @@ export const SourceManagerModal: React.FC<SourceManagerModalProps> = ({
           existingSources: compactSourcesForApi(project.sources),
           provider: selectedProvider,
           model: selectedModel,
+          routingMode: 'smart',
         }),
       });
       const data = await parseApiJson<any>(res);

@@ -8,6 +8,7 @@ import {
   GroqModelUnavailableError,
   GroqRateLimitError,
   GroqTimeoutError,
+  isGroqFullyCooledDown,
 } from './groqProvider.js';
 import {
   InvalidModelConfigError,
@@ -16,8 +17,15 @@ import {
   validateModelSelection,
 } from './modelRegistry.js';
 import { aiUsageContextStorage, recordAiUsage } from '../supabaseAdmin.js';
-import { resolveRoutedRequestParams } from './taskRouting.js';
-import { recordAiCallSuccess } from './usageTelemetry.js';
+import {
+  getPreferredProviderForTask,
+  resolveRoutedRequestParams,
+} from './taskRouting.js';
+import {
+  recordAiCallFailure,
+  recordAiCallSuccess,
+  recordAiFailover,
+} from './usageTelemetry.js';
 
 export class AIUnavailableError extends Error {
   status: number;
@@ -45,7 +53,11 @@ export class AIUnavailableError extends Error {
 
 export function isFinishReasonTruncated(finishReason?: string | null): boolean {
   const normalized = String(finishReason || '').trim().toUpperCase();
-  return normalized === 'LENGTH' || normalized === 'MAX_TOKENS' || normalized === 'MAX_OUTPUT_TOKENS';
+  return (
+    normalized === 'LENGTH' ||
+    normalized === 'MAX_TOKENS' ||
+    normalized === 'MAX_OUTPUT_TOKENS'
+  );
 }
 
 class AIRouter {
@@ -70,29 +82,59 @@ class AIRouter {
     this.backupAdaptersOverride = adapters;
   }
 
+  private isProviderInCooldown(provider: AIProvider): boolean {
+    if (provider === 'gemini') return isGeminiInCooldown();
+    if (provider === 'groq') return isGroqFullyCooledDown();
+    return false;
+  }
+
   public getConfiguredIndependentBackupAdapters(excludeProvider: AIProvider): AIProviderAdapter[] {
-    const candidates = this.backupAdaptersOverride ?? [
-      this.adapters.get('gemini')!,
-      this.adapters.get('groq')!,
-      this.adapters.get('openai')!,
-    ];
+    const candidates =
+      this.backupAdaptersOverride ??
+      (excludeProvider === 'gemini'
+        ? [this.adapters.get('groq')!, this.adapters.get('openai')!]
+        : [this.adapters.get('gemini')!, this.adapters.get('groq')!, this.adapters.get('openai')!]);
     return candidates.filter(a => a && a.provider !== excludeProvider && a.isConfigured());
   }
 
+  /**
+   * Resolves the active primary provider using centralised task-based routing:
+   * - `routingMode === 'manual'` with an explicit configured `requested` provider honors manual choice.
+   * - `routingMode === 'smart'` (or omitted `requested`) routes via `taskRouting.ts`:
+   *   Gemini Flash primary for heavy course/assessment/content/QA tasks, Groq primary for lightweight tasks,
+   *   automatically falling over to the healthy secondary provider if the preferred one is unconfigured or in cooldown.
+   * - Explicit `requested` without `routingMode` (direct API / test calls) honors `requested` when configured.
+   */
   public resolveProvider(
     requested?: AIProvider,
-    taskCategory?: AIRequest['taskCategory']
+    taskCategory?: AIRequest['taskCategory'],
+    operation?: string,
+    routingMode?: AIRequest['routingMode']
   ): AIProvider {
-    if (requested && this.adapters.has(requested) && this.adapters.get(requested)!.isConfigured()) {
+    const isConfigured = (p: AIProvider) => Boolean(this.adapters.get(p)?.isConfigured());
+
+    if (routingMode === 'manual' && requested && isConfigured(requested)) {
       return requested;
     }
-    if (
-      !requested &&
-      (taskCategory === 'long_form_content' || taskCategory === 'qa') &&
-      this.adapters.get('gemini')?.isConfigured() &&
-      !isGeminiInCooldown()
-    ) {
-      return 'gemini';
+
+    if (requested && routingMode !== 'smart' && isConfigured(requested)) {
+      return requested;
+    }
+
+    const preferred = getPreferredProviderForTask(operation, taskCategory);
+    const secondary: AIProvider = preferred === 'gemini' ? 'groq' : 'gemini';
+
+    if (isConfigured(preferred) && !this.isProviderInCooldown(preferred)) {
+      return preferred;
+    }
+    if (isConfigured(secondary) && !this.isProviderInCooldown(secondary)) {
+      return secondary;
+    }
+    if (isConfigured(preferred)) {
+      return preferred;
+    }
+    if (isConfigured(secondary)) {
+      return secondary;
     }
     return 'groq';
   }
@@ -111,6 +153,7 @@ class AIRouter {
       operation,
       inputTokens: response.usage?.inputTokens,
       outputTokens: response.usage?.outputTokens,
+      tokenSource: response.tokenSource || 'provider_reported',
     });
     if (usageCtx?.companyId) {
       void recordAiUsage({
@@ -137,9 +180,14 @@ class AIRouter {
       return initialResponse;
     }
 
-    // Attempt 1: If Groq truncated and Gemini is configured, escalate to Gemini with expanded token/timeout budget
+    // Attempt 1: If Groq truncated and Gemini is configured & healthy, escalate to Gemini with expanded token/timeout budget
     const geminiAdapter = this.adapters.get('gemini');
-    if (provider !== 'gemini' && geminiAdapter?.isConfigured() && !request.preferBackupModel) {
+    if (
+      provider !== 'gemini' &&
+      geminiAdapter?.isConfigured() &&
+      !isGeminiInCooldown() &&
+      !request.preferBackupModel
+    ) {
       try {
         return await geminiAdapter.execute({
           ...request,
@@ -154,7 +202,7 @@ class AIRouter {
       }
     }
 
-    // Attempt 2: Continuation/expanded-budget retry on the working model (avoid re-calling a cooled-down primary)
+    // Attempt 2: Continuation/expanded-budget retry on the working model
     const targetModel = initialResponse.model || model;
     const expandedTokens =
       provider === 'gemini'
@@ -189,26 +237,45 @@ class AIRouter {
 
   public async execute(request: AIRequest): Promise<AIResponse> {
     const startMs = Date.now();
-    const overallDeadlineMs = Math.min(
-      Math.max(request.timeoutMs ? request.timeoutMs + 18000 : 48000, 15000),
-      49000
-    );
     const usageCtx = aiUsageContextStorage.getStore();
     const operation = request.operation || usageCtx?.operation;
+    const routingMode = request.routingMode ?? usageCtx?.routingMode;
     const preferBackupModel = Boolean(request.preferBackupModel || usageCtx?.preferBackupModel);
-    const provider = this.resolveProvider(request.provider, request.taskCategory);
+
+    // Track whether smart routing pre-emptively bypassed a cooled-down preferred provider
+    const preferredByPolicy = getPreferredProviderForTask(operation, request.taskCategory);
+    const provider = this.resolveProvider(
+      request.provider,
+      request.taskCategory,
+      operation,
+      routingMode
+    );
+    const preemptiveFailoverFrom =
+      (routingMode === 'smart' || !request.provider) &&
+      preferredByPolicy !== provider &&
+      this.adapters.get(preferredByPolicy)?.isConfigured() &&
+      this.isProviderInCooldown(preferredByPolicy)
+        ? preferredByPolicy
+        : undefined;
+
+    const overallDeadlineMs =
+      provider === 'gemini'
+        ? Math.min(Math.max(request.timeoutMs ? request.timeoutMs + 16000 : 52000, 20000), 54000)
+        : Math.min(Math.max(request.timeoutMs ? request.timeoutMs + 16000 : 48000, 15000), 52000);
+
     const adapter = this.getAdapter(provider);
 
     const routed = resolveRoutedRequestParams({
       operation,
       provider,
       requestedModel: request.model,
-      routingMode: request.routingMode ?? usageCtx?.routingMode,
+      routingMode,
       maxTokens: request.maxTokens,
       reasoningEffort: request.reasoningEffort,
+      thinkingLevel: request.thinkingLevel,
     });
 
-    // Validate model config up front — invalid/deprecated model configs fail fast cleanly
+    // Validate model config up front — invalid/deprecated model configs fail fast cleanly (400)
     const validatedPrimaryModel =
       provider === 'groq' || provider === 'gemini'
         ? validateModelSelection(provider, routed.model)
@@ -222,8 +289,10 @@ class AIRouter {
     const effectiveRequest: AIRequest = {
       ...request,
       operation,
+      routingMode,
       maxTokens: routed.maxTokens,
       reasoningEffort: routed.reasoningEffort,
+      thinkingLevel: routed.thinkingLevel,
       preferBackupModel,
       failedPrimaryModel: preferBackupModel ? validatedPrimaryModel : request.failedPrimaryModel,
       provider,
@@ -236,7 +305,9 @@ class AIRouter {
       if (isFinishReasonTruncated(response.finishReason)) {
         let alreadyValidJsonOnConstrainedModel = false;
         if (request.responseFormat === 'json' && provider === 'groq') {
-          const geminiReady = Boolean(this.adapters.get('gemini')?.isConfigured() && !isGeminiInCooldown());
+          const geminiReady = Boolean(
+            this.adapters.get('gemini')?.isConfigured() && !isGeminiInCooldown()
+          );
           if (!geminiReady) {
             try {
               extractAndParseJSON(response.text);
@@ -263,61 +334,132 @@ class AIRouter {
         }
       }
 
+      if (preemptiveFailoverFrom) {
+        recordAiFailover({
+          companyId: usageCtx?.companyId,
+          fromProvider: preemptiveFailoverFrom,
+          toProvider: response.provider,
+          operation,
+        });
+        response = {
+          ...response,
+          failoverUsed: true,
+          failoverFrom: preemptiveFailoverFrom,
+        };
+      }
+
       this.recordTelemetry(usageCtx, response, operation);
       return response;
     } catch (primaryErr: any) {
       // Never swallow or fail over explicit invalid model configuration errors
-      if (primaryErr instanceof InvalidModelConfigError || primaryErr?.code === 'AI_INVALID_MODEL_CONFIG') {
+      if (
+        primaryErr instanceof InvalidModelConfigError ||
+        primaryErr?.code === 'AI_INVALID_MODEL_CONFIG'
+      ) {
+        recordAiCallFailure({
+          companyId: usageCtx?.companyId,
+          provider,
+          model,
+          operation,
+        });
         throw primaryErr;
       }
 
-      // Check genuinely independent configured backup providers (Gemini / OpenAI)
+      recordAiCallFailure({
+        companyId: usageCtx?.companyId,
+        provider,
+        model,
+        operation,
+        is429: primaryErr?.status === 429,
+      });
+
+      // Automatic failover to configured independent secondary provider (Gemini <-> Groq <-> OpenAI)
       const independentBackups = this.getConfiguredIndependentBackupAdapters(provider);
       const remainingBackupMs = overallDeadlineMs - (Date.now() - startMs);
-      if (independentBackups.length === 0 || remainingBackupMs < 5000) {
+      if (independentBackups.length === 0 || remainingBackupMs < 4000) {
         throw primaryErr;
       }
 
       let lastBackupErr: any = null;
       for (const backupAdapter of independentBackups) {
         const budgetNow = overallDeadlineMs - (Date.now() - startMs);
-        if (budgetNow < 4000) break;
+        if (budgetNow < 3500) break;
         try {
+          const backupRouted = resolveRoutedRequestParams({
+            operation,
+            provider: backupAdapter.provider,
+            requestedModel: undefined,
+            routingMode: 'smart',
+            maxTokens: request.maxTokens,
+            reasoningEffort: request.reasoningEffort,
+            thinkingLevel: request.thinkingLevel,
+          });
+          const backupModel =
+            backupAdapter.provider === 'groq' || backupAdapter.provider === 'gemini'
+              ? validateModelSelection(backupAdapter.provider, backupRouted.model)
+              : undefined;
+
           const backupResponse = await backupAdapter.execute({
             ...request,
+            operation,
             provider: backupAdapter.provider,
-            model: undefined,
+            model: backupModel,
             preferBackupModel: backupAdapter.provider !== 'groq',
             maxTokens:
               backupAdapter.provider === 'groq'
-                ? Math.min(request.maxTokens || 3200, 3200)
-                : request.maxTokens,
+                ? Math.min(backupRouted.maxTokens || request.maxTokens || 3200, 3200)
+                : backupRouted.maxTokens || request.maxTokens,
+            reasoningEffort: backupRouted.reasoningEffort,
+            thinkingLevel: backupRouted.thinkingLevel,
             timeoutMs:
               backupAdapter.provider === 'gemini'
-                ? Math.min(Math.max(request.timeoutMs || 28000, 12000), Math.max(8000, budgetNow))
-                : Math.min(request.timeoutMs || 20000, Math.max(6000, budgetNow)),
+                ? Math.min(Math.max(request.timeoutMs || 30000, 12000), Math.max(8000, budgetNow))
+                : Math.min(request.timeoutMs || 22000, Math.max(6000, budgetNow)),
           });
+
+          recordAiFailover({
+            companyId: usageCtx?.companyId,
+            fromProvider: provider,
+            toProvider: backupAdapter.provider,
+            operation,
+          });
+
           const enriched: AIResponse = {
             ...backupResponse,
             failoverUsed: true,
+            failoverFrom: provider,
           };
           this.recordTelemetry(usageCtx, enriched, operation);
           return enriched;
         } catch (backupErr: any) {
+          recordAiCallFailure({
+            companyId: usageCtx?.companyId,
+            provider: backupAdapter.provider,
+            operation,
+            is429: backupErr?.status === 429,
+          });
           lastBackupErr = backupErr;
         }
       }
 
       const bothTimedOut =
         (primaryErr instanceof GroqTimeoutError || primaryErr?.status === 504) &&
-        (lastBackupErr?.status === 504 || /timeout|timed out/i.test(String(lastBackupErr?.message || '')));
+        (lastBackupErr?.status === 504 ||
+          /timeout|timed out/i.test(String(lastBackupErr?.message || '')));
       const bothRateLimited =
         (primaryErr instanceof GroqRateLimitError || primaryErr?.status === 429) &&
         lastBackupErr?.status === 429;
+      const bothAuthFailed =
+        (primaryErr?.code === 'AI_PROVIDER_AUTH_FAILED' ||
+          primaryErr?.status === 401 ||
+          primaryErr instanceof GroqAuthError) &&
+        (lastBackupErr?.code === 'AI_PROVIDER_AUTH_FAILED' ||
+          lastBackupErr?.status === 401 ||
+          lastBackupErr instanceof GroqAuthError);
 
       throw new AIUnavailableError({
         status: bothTimedOut ? 504 : bothRateLimited ? 429 : 502,
-        retryable: true,
+        retryable: !bothAuthFailed,
         primaryError: String(primaryErr?.message || 'Primary AI provider unavailable.'),
         backupError: String(lastBackupErr?.message || 'Backup AI provider unavailable.'),
         message: `Both primary (${provider}) and backup AI providers failed: Primary: ${String(
@@ -330,7 +472,13 @@ class AIRouter {
 
 export const aiRouter = new AIRouter();
 
-export { GroqAuthError, GroqModelUnavailableError, GroqRateLimitError, GroqTimeoutError, InvalidModelConfigError };
+export {
+  GroqAuthError,
+  GroqModelUnavailableError,
+  GroqRateLimitError,
+  GroqTimeoutError,
+  InvalidModelConfigError,
+};
 
 export function extractAndParseJSON<T = any>(rawText: string): T {
   const cleaned = rawText

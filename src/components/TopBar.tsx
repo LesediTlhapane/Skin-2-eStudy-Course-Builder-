@@ -166,7 +166,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             onClick={onOpenUsageMonitor}
-            title="AI Usage, Smart Routing (20B/120B) & Groq Rate-Limit Monitor"
+            title="Multi-Provider AI Usage (Gemini Flash Primary + Groq Secondary), Failover & Rate-Limit Monitor"
             className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
               usageStats?.thresholds.currentLevel === 'critical_95'
                 ? 'bg-red-50 border-red-300 text-red-800 hover:bg-red-100'

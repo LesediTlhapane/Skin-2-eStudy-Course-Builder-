@@ -149,6 +149,7 @@ export const CreateCourseModal: React.FC<CreateCourseModalProps> = ({
           messages: nextHistory.map(m => ({ role: m.role, content: m.content })),
           provider: selectedProvider,
           model: selectedModel,
+          routingMode: 'smart',
         }),
       });
       const data = await parseApiJson<any>(res);
@@ -281,6 +282,7 @@ export const CreateCourseModal: React.FC<CreateCourseModalProps> = ({
             rawText: filePayload.rawText,
             provider: selectedProvider,
             model: selectedModel,
+            routingMode: 'smart',
           }),
         });
         const data = await parseApiJson<any>(res);
@@ -330,6 +332,7 @@ export const CreateCourseModal: React.FC<CreateCourseModalProps> = ({
             rawText: filePayload.rawText,
             provider: selectedProvider,
             model: selectedModel,
+            routingMode: 'smart',
           }),
         });
         const data = await parseApiJson<any>(res);

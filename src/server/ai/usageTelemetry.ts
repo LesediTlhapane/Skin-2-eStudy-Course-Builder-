@@ -1,21 +1,31 @@
 import type {
+  AIProvider,
   AiTaskComplexity,
   AiUsageRecord,
   AiUsageStatsReport,
   ObservedRateLimitSnapshot,
+  ProviderCooldownStatus,
+  ProviderUsageBucket,
 } from '../../types.js';
 import { getOperationRoutingPolicy } from './taskRouting.js';
 
 interface DailyCompanyLedger {
   dateKey: string;
   requestsToday: number;
+  failedRequestsToday: number;
+  failoversToday: number;
   inputTokensToday: number;
   outputTokensToday: number;
   totalTokensToday: number;
+  estimatedCostTodayUsd: number;
   retriesToday: number;
   rateLimits429Today: number;
   disconnectRecoveries499Today: number;
   idempotencyCacheHitsToday: number;
+  responseCacheHitsToday: number;
+  providerReportedCallsToday: number;
+  estimatedTokenCallsToday: number;
+  byProvider: Record<string, ProviderUsageBucket>;
   byModel: AiUsageStatsReport['byModel'];
   byStage: AiUsageStatsReport['byStage'];
   byOperation: AiUsageStatsReport['byOperation'];
@@ -27,11 +37,62 @@ const DEFAULT_TPD_ASSUMPTIONS: Record<string, number> = {
   'openai/gpt-oss-20b': 200_000,
 };
 
+// Transparent reference rates (USD per 1M tokens) for cost estimation only
+const REFERENCE_MODEL_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
+  'gemini-3.8-flash': { input: 0.15, output: 0.6 },
+  'gemini-4-hydrogen': { input: 0.15, output: 0.6 },
+  'openai/gpt-oss-120b': { input: 0.15, output: 0.75 },
+  'openai/gpt-oss-20b': { input: 0.1, output: 0.5 },
+  'llama-3.3-70b-versatile': { input: 0.59, output: 0.79 },
+  'meta-llama/llama-4-scout-17b-16e-instruct': { input: 0.11, output: 0.34 },
+  'qwen/qwen3.8-27b': { input: 0.29, output: 0.59 },
+  'gpt-4o-mini': { input: 0.15, output: 0.6 },
+};
+
 const companyLedgers = new Map<string, DailyCompanyLedger>();
 const observedHeadersByModel = new Map<string, ObservedRateLimitSnapshot>();
+const providerStatusReaders = new Map<AIProvider, () => ProviderCooldownStatus>();
+
+export function registerProviderStatusReader(
+  provider: AIProvider,
+  reader: () => ProviderCooldownStatus
+): void {
+  providerStatusReaders.set(provider, reader);
+}
+
+export function estimateAiCostUsd(
+  model: string,
+  inputTokens: number,
+  outputTokens: number
+): number {
+  const rate =
+    REFERENCE_MODEL_PRICING_PER_1M[model] ||
+    (/^gemini-/i.test(model)
+      ? { input: 0.15, output: 0.6 }
+      : { input: 0.15, output: 0.6 });
+  const cost =
+    (Math.max(0, inputTokens) / 1_000_000) * rate.input +
+    (Math.max(0, outputTokens) / 1_000_000) * rate.output;
+  return Number(cost.toFixed(6));
+}
 
 function getUtcDateKey(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function createEmptyProviderBucket(): ProviderUsageBucket {
+  return {
+    requests: 0,
+    failures: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    retries: 0,
+    rateLimits429: 0,
+    failoversIn: 0,
+    failoversOut: 0,
+    estimatedCostUsd: 0,
+  };
 }
 
 function getOrCreateLedger(companyId: string): DailyCompanyLedger {
@@ -44,13 +105,20 @@ function getOrCreateLedger(companyId: string): DailyCompanyLedger {
   const fresh: DailyCompanyLedger = {
     dateKey,
     requestsToday: 0,
+    failedRequestsToday: 0,
+    failoversToday: 0,
     inputTokensToday: 0,
     outputTokensToday: 0,
     totalTokensToday: 0,
+    estimatedCostTodayUsd: 0,
     retriesToday: 0,
     rateLimits429Today: 0,
     disconnectRecoveries499Today: 0,
     idempotencyCacheHitsToday: 0,
+    responseCacheHitsToday: 0,
+    providerReportedCallsToday: 0,
+    estimatedTokenCallsToday: 0,
+    byProvider: {},
     byModel: {},
     byStage: {},
     byOperation: {},
@@ -161,6 +229,7 @@ export function recordGroqRateLimitHeaders(params: {
 
 export function recordAiCallRetryOrRateLimit(params: {
   companyId?: string;
+  provider?: string;
   model: string;
   operation?: string;
   isRetry?: boolean;
@@ -170,6 +239,12 @@ export function recordAiCallRetryOrRateLimit(params: {
   if (params.isRetry) ledger.retriesToday += 1;
   if (params.is429) ledger.rateLimits429Today += 1;
 
+  const providerKey =
+    params.provider || (/^gemini-/i.test(params.model) ? 'gemini' : 'groq');
+  const pBucket = (ledger.byProvider[providerKey] ||= createEmptyProviderBucket());
+  if (params.isRetry) pBucket.retries += 1;
+  if (params.is429) pBucket.rateLimits429 += 1;
+
   const modelEntry = (ledger.byModel[params.model] ||= {
     requests: 0,
     inputTokens: 0,
@@ -177,13 +252,50 @@ export function recordAiCallRetryOrRateLimit(params: {
     totalTokens: 0,
     retries: 0,
     rateLimits429: 0,
+    estimatedCostUsd: 0,
   });
   if (params.isRetry) modelEntry.retries += 1;
   if (params.is429) modelEntry.rateLimits429 += 1;
 }
 
+export function recordAiCallFailure(params: {
+  companyId?: string;
+  provider: string;
+  model?: string;
+  operation?: string;
+  is429?: boolean;
+}): void {
+  const ledger = getOrCreateLedger(params.companyId || 'local');
+  ledger.failedRequestsToday += 1;
+  const pBucket = (ledger.byProvider[params.provider] ||= createEmptyProviderBucket());
+  pBucket.failures += 1;
+  if (params.is429) {
+    // Only increment if caller indicates a 429 that wasn't already recorded by provider retries
+  }
+}
+
+export function recordAiFailover(params: {
+  companyId?: string;
+  fromProvider: string;
+  toProvider: string;
+  operation?: string;
+}): void {
+  const ledger = getOrCreateLedger(params.companyId || 'local');
+  ledger.failoversToday += 1;
+  const fromBucket = (ledger.byProvider[params.fromProvider] ||= createEmptyProviderBucket());
+  fromBucket.failoversOut += 1;
+  const toBucket = (ledger.byProvider[params.toProvider] ||= createEmptyProviderBucket());
+  toBucket.failoversIn += 1;
+}
+
 export function recordIdempotencyCacheHit(companyId?: string): void {
   const ledger = getOrCreateLedger(companyId || 'local');
+  ledger.idempotencyCacheHitsToday += 1;
+}
+
+export function recordResponseCacheHit(companyId?: string): void {
+  const ledger = getOrCreateLedger(companyId || 'local');
+  ledger.responseCacheHitsToday += 1;
   ledger.idempotencyCacheHitsToday += 1;
 }
 
@@ -200,6 +312,7 @@ export function recordAiCallSuccess(params: {
   operation?: string;
   inputTokens?: number;
   outputTokens?: number;
+  tokenSource?: 'provider_reported' | 'estimated';
 }): void {
   const companyId = params.companyId || 'local';
   const ledger = getOrCreateLedger(companyId);
@@ -208,11 +321,27 @@ export function recordAiCallSuccess(params: {
   const total = inputTokens + outputTokens;
   const opKey = params.operation || 'general';
   const policy = getOperationRoutingPolicy(opKey);
+  const estimatedCost = estimateAiCostUsd(params.model, inputTokens, outputTokens);
 
   ledger.requestsToday += 1;
   ledger.inputTokensToday += inputTokens;
   ledger.outputTokensToday += outputTokens;
   ledger.totalTokensToday += total;
+  ledger.estimatedCostTodayUsd = Number(
+    (ledger.estimatedCostTodayUsd + estimatedCost).toFixed(6)
+  );
+  if (params.tokenSource === 'estimated') {
+    ledger.estimatedTokenCallsToday += 1;
+  } else {
+    ledger.providerReportedCallsToday += 1;
+  }
+
+  const pBucket = (ledger.byProvider[params.provider] ||= createEmptyProviderBucket());
+  pBucket.requests += 1;
+  pBucket.inputTokens += inputTokens;
+  pBucket.outputTokens += outputTokens;
+  pBucket.totalTokens += total;
+  pBucket.estimatedCostUsd = Number((pBucket.estimatedCostUsd + estimatedCost).toFixed(6));
 
   const mBucket = (ledger.byModel[params.model] ||= {
     requests: 0,
@@ -221,11 +350,13 @@ export function recordAiCallSuccess(params: {
     totalTokens: 0,
     retries: 0,
     rateLimits429: 0,
+    estimatedCostUsd: 0,
   });
   mBucket.requests += 1;
   mBucket.inputTokens += inputTokens;
   mBucket.outputTokens += outputTokens;
   mBucket.totalTokens += total;
+  mBucket.estimatedCostUsd = Number(((mBucket.estimatedCostUsd || 0) + estimatedCost).toFixed(6));
 
   const sBucket = (ledger.byStage[policy.stage] ||= {
     requests: 0,
@@ -255,12 +386,27 @@ export function recordAiCallSuccess(params: {
     operation: opKey,
     inputTokens,
     outputTokens,
-    estimatedCost: 0,
+    estimatedCost,
     createdAt: new Date().toISOString(),
   });
   if (ledger.recentRecords.length > 40) {
     ledger.recentRecords.length = 40;
   }
+}
+
+export function getProviderCooldownSnapshots(): ProviderCooldownStatus[] {
+  const snapshots: ProviderCooldownStatus[] = [];
+  for (const provider of ['gemini', 'groq'] as AIProvider[]) {
+    const reader = providerStatusReaders.get(provider);
+    if (reader) {
+      try {
+        snapshots.push(reader());
+      } catch {
+        /* ignore reader errors */
+      }
+    }
+  }
+  return snapshots;
 }
 
 export function getAiUsageStats(
@@ -274,6 +420,7 @@ export function getAiUsageStats(
   const critPct = thresholds?.criticalPercent ?? 95;
 
   const observedHeaders = Array.from(observedHeadersByModel.values());
+  const providerCooldowns = getProviderCooldownSnapshots();
 
   // Compute utilization % separating header-reported TPD vs estimated session TPD
   let utilizationPercent: number | null = null;
@@ -297,12 +444,15 @@ export function getAiUsageStats(
     utilizationBasis = 'header_reported';
   } else if (ledger.totalTokensToday > 0) {
     const highestModelTokens = Object.entries(ledger.byModel).reduce((maxPct, [model, stats]) => {
+      if (/^gemini-/i.test(model)) return maxPct;
       const assumed = DEFAULT_TPD_ASSUMPTIONS[model] || 200_000;
       const pct = Math.round((stats.totalTokens / assumed) * 100);
       return Math.max(maxPct, pct);
     }, 0);
-    utilizationPercent = Math.min(100, highestModelTokens);
-    utilizationBasis = 'estimated';
+    if (highestModelTokens > 0) {
+      utilizationPercent = Math.min(100, highestModelTokens);
+      utilizationBasis = 'estimated';
+    }
   }
 
   let currentLevel: AiUsageStatsReport['thresholds']['currentLevel'] = 'ok';
@@ -312,36 +462,61 @@ export function getAiUsageStats(
     if (utilizationPercent >= critPct) {
       currentLevel = 'critical_95';
       alerts.push(
-        `CRITICAL (${utilizationPercent}% ${utilizationBasis === 'header_reported' ? 'Groq-reported' : 'estimated'} daily quota): Pause broad generations and use deterministic fixes or manual edits.`
+        `CRITICAL (${utilizationPercent}% ${utilizationBasis === 'header_reported' ? 'Groq-reported' : 'estimated'} daily quota): Heavy tasks route to Gemini Flash; pause broad Groq calls or use deterministic fixes.`
       );
     } else if (utilizationPercent >= elevPct) {
       currentLevel = 'elevated_85';
       alerts.push(
-        `Elevated usage (${utilizationPercent}% ${utilizationPercent >= elevPct ? 'threshold' : ''}): Targeted single-item repairs recommended.`
+        `Elevated Groq usage (${utilizationPercent}% threshold): Automatic failover to Gemini Flash is active for high-volume tasks.`
       );
     } else if (utilizationPercent >= warnPct) {
       currentLevel = 'warning_70';
       alerts.push(
-        `Warning (${utilizationPercent}% of daily reference budget reached): Prefer 20B routine routing and targeted patches.`
+        `Warning (${utilizationPercent}% of Groq daily reference budget reached): Smart routing prefers Gemini Flash for authoring/QA and 20B for lightweight tasks.`
       );
     }
   }
+
+  for (const cd of providerCooldowns) {
+    if (
+      cd.configured &&
+      cd.status !== 'healthy' &&
+      cd.cooldownRemainingSeconds > 0
+    ) {
+      alerts.push(
+        `${cd.provider === 'gemini' ? 'Google Gemini' : 'Groq Cloud'} in ${cd.status.replace(/_/g, ' ')} cooldown (~${cd.cooldownRemainingSeconds}s remaining) — automatic failover active.`
+      );
+    }
+  }
+
+  const tokenMeasurement: AiUsageStatsReport['dataProvenance']['tokenMeasurement'] =
+    ledger.estimatedTokenCallsToday > 0 && ledger.providerReportedCallsToday > 0
+      ? 'mixed'
+      : ledger.estimatedTokenCallsToday > 0
+      ? 'estimated'
+      : 'provider_reported';
 
   return {
     companyId: cid,
     dateKey: ledger.dateKey,
     requestsToday: ledger.requestsToday,
+    failedRequestsToday: ledger.failedRequestsToday,
+    failoversToday: ledger.failoversToday,
     inputTokensToday: ledger.inputTokensToday,
     outputTokensToday: ledger.outputTokensToday,
     totalTokensToday: ledger.totalTokensToday,
+    estimatedCostTodayUsd: ledger.estimatedCostTodayUsd,
     retriesToday: ledger.retriesToday,
     rateLimits429Today: ledger.rateLimits429Today,
     disconnectRecoveries499Today: ledger.disconnectRecoveries499Today,
     idempotencyCacheHitsToday: ledger.idempotencyCacheHitsToday,
+    responseCacheHitsToday: ledger.responseCacheHitsToday,
+    byProvider: ledger.byProvider,
     byModel: ledger.byModel,
     byStage: ledger.byStage,
     byOperation: ledger.byOperation,
     observedHeaders,
+    providerCooldowns,
     thresholds: {
       warningPercent: warnPct,
       elevatedPercent: elevPct,
@@ -353,6 +528,8 @@ export function getAiUsageStats(
     },
     dataProvenance: {
       sessionTotals: 'measured',
+      tokenMeasurement,
+      costEstimate: 'estimated',
       rateLimitRemaining: observedHeaders.length > 0 ? 'header_reported' : 'unavailable',
       tpdPercent: utilizationBasis,
     },

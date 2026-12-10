@@ -11,9 +11,11 @@ import {
   validateModelSelection,
 } from './modelRegistry.js';
 import { aiUsageContextStorage } from '../supabaseAdmin.js';
+import type { ProviderCooldownStatus } from '../../types.js';
 import {
   recordAiCallRetryOrRateLimit,
   recordGroqRateLimitHeaders,
+  registerProviderStatusReader,
 } from './usageTelemetry.js';
 
 export { getGroqApiKeys };
@@ -22,15 +24,22 @@ export const GROQ_BACKUP_MODELS = [SECONDARY_GROQ_MODEL];
 
 export class GroqRateLimitError extends Error {
   status = 429;
-  code = 'AI_PROVIDER_RATE_LIMIT';
+  code: 'AI_PROVIDER_RATE_LIMIT' | 'AI_DAILY_QUOTA_EXHAUSTED' = 'AI_PROVIDER_RATE_LIMIT';
   retryAfterSeconds: number;
   backupAlreadyAttempted: boolean;
-  retryable = true;
-  constructor(message: string, retryAfterSeconds = 6, backupAlreadyAttempted = false) {
+  retryable: boolean;
+  constructor(
+    message: string,
+    retryAfterSeconds = 6,
+    backupAlreadyAttempted = false,
+    isDailyQuotaExhausted = false
+  ) {
     super(message);
     this.name = 'GroqRateLimitError';
     this.retryAfterSeconds = retryAfterSeconds;
     this.backupAlreadyAttempted = backupAlreadyAttempted;
+    this.code = isDailyQuotaExhausted ? 'AI_DAILY_QUOTA_EXHAUSTED' : 'AI_PROVIDER_RATE_LIMIT';
+    this.retryable = !isDailyQuotaExhausted;
   }
 }
 
@@ -95,6 +104,94 @@ export function clearGroqCooldownsForTest(): void {
   invalidKeyCooldowns.clear();
   unavailableModelCooldowns.clear();
   modelTokenCeilingCache.clear();
+}
+
+export function getGroqCooldownStatus(): ProviderCooldownStatus {
+  const keys = getGroqApiKeys();
+  if (keys.length === 0) {
+    return {
+      provider: 'groq',
+      configured: false,
+      status: 'unconfigured',
+      cooldownRemainingSeconds: 0,
+      message: 'GROQ_API_KEY not configured.',
+    };
+  }
+  const now = Date.now();
+  const activeKeys = keys.filter(k => !isKeyMarkedInvalid(k));
+  if (activeKeys.length === 0) {
+    let minAuthMs = Number.POSITIVE_INFINITY;
+    for (const k of keys) {
+      const rem = (invalidKeyCooldowns.get(keyFingerprint(k)) || 0) - now;
+      if (rem > 0 && rem < minAuthMs) minAuthMs = rem;
+    }
+    return {
+      provider: 'groq',
+      configured: true,
+      status: 'auth_failed',
+      cooldownRemainingSeconds: Number.isFinite(minAuthMs)
+        ? Math.max(1, Math.ceil(minAuthMs / 1000))
+        : 60,
+      message: 'All configured Groq API keys failed authentication.',
+    };
+  }
+
+  let primaryModel: string;
+  try {
+    primaryModel = resolvePrimaryGroqModel();
+  } catch {
+    primaryModel = PRIMARY_GROQ_MODEL;
+  }
+  const candidateModels = [primaryModel, SECONDARY_GROQ_MODEL];
+  let anyReady = false;
+  let soonestCooldownMs = Number.POSITIVE_INFINITY;
+
+  for (const m of candidateModels) {
+    if (isModelMarkedUnavailable(m)) continue;
+    for (const k of activeKeys) {
+      const rem = getCooldownRemainingMs(k, m);
+      if (rem <= 0) {
+        anyReady = true;
+        break;
+      }
+      if (rem < soonestCooldownMs) soonestCooldownMs = rem;
+    }
+    if (anyReady) break;
+  }
+
+  if (anyReady) {
+    return {
+      provider: 'groq',
+      configured: true,
+      status: 'healthy',
+      cooldownRemainingSeconds: 0,
+    };
+  }
+
+  if (Number.isFinite(soonestCooldownMs) && soonestCooldownMs > 0) {
+    const isLongDaily = soonestCooldownMs >= 60_000;
+    return {
+      provider: 'groq',
+      configured: true,
+      status: isLongDaily ? 'daily_quota_exhausted' : 'rate_limited',
+      cooldownRemainingSeconds: Math.max(1, Math.ceil(soonestCooldownMs / 1000)),
+      message: isLongDaily
+        ? 'Groq daily token quota (TPD) exhausted across primary/secondary models.'
+        : 'Groq Cloud rate limit cooldown active across primary/secondary models.',
+    };
+  }
+
+  return {
+    provider: 'groq',
+    configured: true,
+    status: 'healthy',
+    cooldownRemainingSeconds: 0,
+  };
+}
+
+export function isGroqFullyCooledDown(): boolean {
+  const status = getGroqCooldownStatus();
+  return status.configured && status.status !== 'healthy' && status.cooldownRemainingSeconds > 0;
 }
 
 function getCachedModelTokenCeiling(model: string): number | null {
@@ -356,7 +453,7 @@ function parseRetryDelayMs(err: any): number {
   let bodyDelayMs = 0;
   const msg = String(err?.message || '');
   const durationMatch = msg.match(
-    /try again in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:([\d.]+)\s*(ms|s))?/i
+    /(?:try again|retry)\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:([\d.]+)\s*(ms|s))?/i
   );
   if (durationMatch && (durationMatch[1] || durationMatch[2] || durationMatch[3])) {
     const hours = Number(durationMatch[1] || 0);
@@ -611,10 +708,11 @@ export class GroqProvider implements AIProviderAdapter {
             : `${retrySec}s`;
           throw new GroqRateLimitError(
             isLongCooldown
-              ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Switch models, configure GEMINI_API_KEY, or retry after reset.`
+              ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Automatic failover or retry after reset.`
               : `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
             retrySec,
-            true
+            true,
+            isLongCooldown
           );
         }
       }
@@ -890,12 +988,13 @@ export class GroqProvider implements AIProviderAdapter {
       const remBudget = deadline - Date.now();
       if (
         soonestPoolPair &&
+        Number.isFinite(minSuggestedWaitMs) &&
         Number.isFinite(briefWaitMs) &&
         briefWaitMs > 0 &&
-        briefWaitMs <= 10_000 &&
+        briefWaitMs <= 3_500 &&
         remBudget > briefWaitMs + 5000
       ) {
-        await new Promise(resolve => setTimeout(resolve, Math.min(briefWaitMs + 650, 10_800)));
+        await new Promise(resolve => setTimeout(resolve, Math.min(briefWaitMs + 450, 4_000)));
         const remAfterWait = deadline - Date.now();
         if (remAfterWait >= 4500) {
           try {
@@ -972,12 +1071,13 @@ export class GroqProvider implements AIProviderAdapter {
         : `${retryAfterSec}s`;
       throw new GroqRateLimitError(
         isLongQuotaReset
-          ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Switch models, configure GEMINI_API_KEY, or retry after reset.`
+          ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Automatic failover or retry after reset.`
           : backupAlreadyAttempted
           ? `Groq Cloud rate limit reached across primary and secondary models. Please retry in ${retryAfterSec}s.`
           : `Groq Cloud rate limit reached. Please retry in ${retryAfterSec}s.`,
         retryAfterSec,
-        backupAlreadyAttempted
+        backupAlreadyAttempted,
+        isLongQuotaReset
       );
     }
 
@@ -1001,3 +1101,6 @@ export class GroqProvider implements AIProviderAdapter {
 }
 
 export const groqProvider = new GroqProvider();
+
+registerProviderStatusReader('groq', getGroqCooldownStatus);
+

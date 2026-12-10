@@ -8,6 +8,7 @@ export interface AIRequest {
   taskCategory?: 'default' | 'long_form_content' | 'qa';
   preferBackupModel?: boolean;
   failedPrimaryModel?: string;
+  bypassCache?: boolean;
   systemInstruction?: string;
   prompt: string;
   responseFormat?: 'json' | 'text';
@@ -15,6 +16,7 @@ export interface AIRequest {
   temperature?: number;
   timeoutMs?: number;
   reasoningEffort?: 'none' | 'default' | 'low' | 'medium' | 'high';
+  thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
 }
 
 export interface AIResponse {
@@ -23,6 +25,9 @@ export interface AIResponse {
   model: string;
   finishReason?: string;
   failoverUsed?: boolean;
+  failoverFrom?: AIProvider;
+  cacheHit?: boolean;
+  tokenSource?: 'provider_reported' | 'estimated';
   triedModels?: string[];
   durationMs: number;
   usage?: {
@@ -38,3 +43,4 @@ export interface AIProviderAdapter {
   getKeyCount(): number;
   execute(request: AIRequest): Promise<AIResponse>;
 }
+

@@ -676,16 +676,8 @@ export function useV2Store(options?: UseV2StoreOptions) {
         if (Array.isArray(data.models)) {
           setAvailableModels(data.models);
           const validIds = new Set(data.models.map((m: AIModelMeta) => m.id));
-          const hasSavedProvider = (() => {
-            try {
-              return Boolean(localStorage.getItem(AI_PROVIDER_KEY));
-            } catch {
-              return false;
-            }
-          })();
-
-          if (!hasSavedProvider && data.recommendedLongFormProvider === 'gemini' && data.keysConfigured?.gemini) {
-            const recModel = String(data.recommendedLongFormModel || 'gemini-4-hydrogen');
+          if (data.defaultProvider === 'gemini' && data.keysConfigured?.gemini) {
+            const recModel = String(data.recommendedLongFormModel || 'gemini-3.8-flash');
             setSelectedProviderState('gemini');
             setSelectedModelState(recModel);
             return;
@@ -1414,7 +1406,7 @@ export function useV2Store(options?: UseV2StoreOptions) {
       /* ignore localStorage unavailable */
     }
     const defaultModel =
-      nextProvider === 'gemini' ? 'gemini-4-hydrogen' : 'openai/gpt-oss-120b';
+      nextProvider === 'gemini' ? 'gemini-3.8-flash' : 'openai/gpt-oss-120b';
     setSelectedModelState(defaultModel);
     try {
       localStorage.setItem(AI_MODEL_KEY, defaultModel);

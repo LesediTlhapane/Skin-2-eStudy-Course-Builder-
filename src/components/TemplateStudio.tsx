@@ -181,6 +181,7 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
           rawText,
           provider: selectedProvider,
           model: selectedModel,
+          routingMode: 'smart',
         }),
       });
       const data = await parseApiJson<any>(res);

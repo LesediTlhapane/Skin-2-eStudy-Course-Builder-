@@ -964,17 +964,49 @@ export interface ObservedRateLimitSnapshot {
   observedAt: string;
 }
 
+export interface ProviderUsageBucket {
+  requests: number;
+  failures: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  retries: number;
+  rateLimits429: number;
+  failoversIn: number;
+  failoversOut: number;
+  estimatedCostUsd: number;
+}
+
+export interface ProviderCooldownStatus {
+  provider: AIProvider;
+  configured: boolean;
+  status:
+    | 'healthy'
+    | 'rate_limited'
+    | 'daily_quota_exhausted'
+    | 'auth_failed'
+    | 'model_unavailable'
+    | 'unconfigured';
+  cooldownRemainingSeconds: number;
+  message?: string;
+}
+
 export interface AiUsageStatsReport {
   companyId: string;
   dateKey: string;
   requestsToday: number;
+  failedRequestsToday: number;
+  failoversToday: number;
   inputTokensToday: number;
   outputTokensToday: number;
   totalTokensToday: number;
+  estimatedCostTodayUsd: number;
   retriesToday: number;
   rateLimits429Today: number;
   disconnectRecoveries499Today: number;
   idempotencyCacheHitsToday: number;
+  responseCacheHitsToday: number;
+  byProvider: Record<string, ProviderUsageBucket>;
   byModel: Record<
     string,
     {
@@ -984,6 +1016,7 @@ export interface AiUsageStatsReport {
       totalTokens: number;
       retries: number;
       rateLimits429: number;
+      estimatedCostUsd?: number;
     }
   >;
   byStage: Record<
@@ -1003,6 +1036,7 @@ export interface AiUsageStatsReport {
     }
   >;
   observedHeaders: ObservedRateLimitSnapshot[];
+  providerCooldowns: ProviderCooldownStatus[];
   thresholds: {
     warningPercent: number;
     elevatedPercent: number;
@@ -1014,10 +1048,13 @@ export interface AiUsageStatsReport {
   };
   dataProvenance: {
     sessionTotals: 'measured';
+    tokenMeasurement: 'provider_reported' | 'estimated' | 'mixed';
+    costEstimate: 'estimated';
     rateLimitRemaining: 'header_reported' | 'unavailable';
     tpdPercent: 'header_reported' | 'estimated' | 'unavailable';
   };
   recentRecords: AiUsageRecord[];
 }
+
 
 

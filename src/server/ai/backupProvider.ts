@@ -65,7 +65,7 @@ export class BackupProviderError extends Error {
 
 export class GeminiBackupProvider implements AIProviderAdapter {
   provider = 'gemini' as const;
-  name = 'Google Gemini (gemini-4-hydrogen)';
+  name = 'Google Gemini (gemini-3.8-flash)';
 
   isConfigured(): boolean {
     return Boolean(getGeminiBackupApiKey());

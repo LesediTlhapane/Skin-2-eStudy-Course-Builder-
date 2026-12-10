@@ -401,7 +401,11 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       let attempt = await apiFetchWithAiBackup<any>(endpoint, payload, {
         onBackupFailover,
       });
-      if (attempt.res.status === 429) {
+      if (
+        attempt.res.status === 429 &&
+        attempt.data?.retryable !== false &&
+        attempt.data?.code !== 'AI_DAILY_QUOTA_EXHAUSTED'
+      ) {
         const waitSec = Number(attempt.data?.providerRetryAfterSeconds || 0);
         if (Number.isFinite(waitSec) && waitSec > 0 && waitSec <= 10) {
           setGeneratingStatus(

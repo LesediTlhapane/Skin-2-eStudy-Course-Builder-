@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_QA_WEIGHTS } from '../src/data/templates.js';
 import { aiRouter } from '../src/server/ai/aiRouter.js';
 import { clearGroqCooldownsForTest } from '../src/server/ai/groqProvider.js';
+import { clearIdempotencyCacheForTest } from '../src/server/ai/idempotencyCache.js';
 import {
   DEPRECATED_GROQ_MODELS,
   PRIMARY_GROQ_MODEL,
@@ -179,6 +180,7 @@ describe('Stage 6 QA Stabilisation — 10 Required Production Scenarios', () => 
 
     // Now simulate BOTH 120b and 20b returning 404
     clearGroqCooldownsForTest();
+    clearIdempotencyCacheForTest();
     mockCreate.mockReset();
     const callsBoth404: string[] = [];
     mockCreate.mockImplementation(async (args: any) => {

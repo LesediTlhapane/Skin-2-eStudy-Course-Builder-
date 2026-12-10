@@ -13,6 +13,7 @@ import type {
   QAVerdict,
 } from '../../types.js';
 import { aiRouter, extractAndParseJSON } from './aiRouter.js';
+import { aiUsageContextStorage } from '../supabaseAdmin.js';
 import { computeFullAlignmentReport } from '../../utils/alignmentHelpers.js';
 import { runStructuralAndConsistencyAudit } from '../../utils/courseValidation.js';
 import {
@@ -497,7 +498,12 @@ export async function evaluateCourseQAWithAI(params: {
   };
 
   const compactJson = JSON.stringify(compactCourseForAudit);
-  const resolvedQaProvider = aiRouter.resolveProvider(params.provider, 'qa');
+  const resolvedQaProvider = aiRouter.resolveProvider(
+    params.provider,
+    'qa',
+    'qa.evaluate',
+    aiUsageContextStorage.getStore()?.routingMode
+  );
   const isLargeCourse =
     resolvedQaProvider === 'gemini'
       ? compactJson.length > 45000

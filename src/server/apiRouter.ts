@@ -50,8 +50,10 @@ import {
 import { attachTenantRoutes, type TenantRouterDependencies } from './tenantRoutes.js';
 import { runIdempotentAiOperation } from './ai/idempotencyCache.js';
 import { getAiUsageStats } from './ai/usageTelemetry.js';
+import { resolveGeminiModel } from './ai/modelRegistry.js';
 import { repairSingleAssessmentItemDeterministic } from '../utils/stage4Helpers.js';
 import { computeStemSimilarity, detectAnswerKeyContradiction } from '../utils/alignmentHelpers.js';
+import { runStructuralAndConsistencyAudit } from '../utils/courseValidation.js';
 
 const ALLOWED_UPLOAD_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md', '.csv', '.json'];
 
@@ -61,6 +63,7 @@ export function sanitizeErrorMessage(err: any, fallback = 'Request processing fa
   return raw
     .replace(/gsk_[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
     .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/AQ\.[A-Za-z0-9_-]{12,}/g, '[redacted-key]')
     .replace(/sb_[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(/\s+at\s+[^\n]+/g, '')
@@ -152,18 +155,26 @@ function sendAiError(
   }
 
   const retryAfterRaw = Number(err?.retryAfterSeconds);
-  if (status === 429 || err?.name === 'GroqRateLimitError' || code === 'AI_PROVIDER_RATE_LIMIT') {
+  if (
+    status === 429 ||
+    err?.name === 'GroqRateLimitError' ||
+    code === 'AI_PROVIDER_RATE_LIMIT' ||
+    code === 'AI_DAILY_QUOTA_EXHAUSTED'
+  ) {
+    const isDailyQuota = code === 'AI_DAILY_QUOTA_EXHAUSTED';
     const providerRetryAfterSeconds =
       Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
         ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 120)
+        : isDailyQuota
+        ? 60
         : 6;
     res.setHeader('Retry-After', String(providerRetryAfterSeconds));
     return res.status(429).json({
       success: false,
-      code: 'AI_PROVIDER_RATE_LIMIT',
-      retryable: true,
+      code: isDailyQuota ? 'AI_DAILY_QUOTA_EXHAUSTED' : 'AI_PROVIDER_RATE_LIMIT',
+      retryable: !isDailyQuota,
       providerRetryAfterSeconds,
-      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted),
+      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted ?? isDailyQuota),
       error: sanitizeErrorMessage(err, fallbackMessage),
       ...extra,
     });
@@ -749,10 +760,13 @@ export function createApiRouter(options?: {
     });
   });
 
+  const routerCacheScope = `rtr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
   router.get('/ai/models', (_req, res) => {
     const keys = checkKeysConfigured();
     let primaryModel: string;
     let secondaryModel: string;
+    let geminiModel: string;
     try {
       primaryModel = getDefaultModelForProvider('groq');
       secondaryModel = getBackupModelForProvider('groq');
@@ -760,24 +774,30 @@ export function createApiRouter(options?: {
       primaryModel = PRIMARY_GROQ_MODEL;
       secondaryModel = SECONDARY_GROQ_MODEL;
     }
+    try {
+      geminiModel = resolveGeminiModel();
+    } catch {
+      geminiModel = GEMINI_DEFAULT_MODEL;
+    }
     const geminiConfigured = Boolean(keys.gemini);
     const models = [
-      ...getRegisteredModels('groq'),
       ...(geminiConfigured ? getRegisteredModels('gemini') : []),
+      ...getRegisteredModels('groq'),
     ];
     res.json({
       providers: [
-        { id: 'groq', name: 'Groq Cloud', isConfigured: keys.groq, keyCount: keys.groqKeyCount },
         ...(geminiConfigured
-          ? [{ id: 'gemini', name: 'Google Gemini (Long-Form & Backup)', isConfigured: true, keyCount: 1 }]
+          ? [{ id: 'gemini', name: 'Google Gemini Flash (Primary)', isConfigured: true, keyCount: 1 }]
           : []),
-        ...(keys.openai ? [{ id: 'openai', name: 'OpenAI-Compatible (Backup)', isConfigured: true, keyCount: 1 }] : []),
+        { id: 'groq', name: 'Groq Cloud (Secondary & Lightweight)', isConfigured: keys.groq, keyCount: keys.groqKeyCount },
+        ...(keys.openai ? [{ id: 'openai', name: 'OpenAI-Compatible (Fallback)', isConfigured: true, keyCount: 1 }] : []),
       ],
       models,
       keysConfigured: keys,
-      defaultProvider: 'groq',
+      defaultProvider: geminiConfigured ? 'gemini' : 'groq',
       recommendedLongFormProvider: geminiConfigured ? 'gemini' : 'groq',
-      recommendedLongFormModel: geminiConfigured ? GEMINI_DEFAULT_MODEL : primaryModel,
+      recommendedLongFormModel: geminiConfigured ? geminiModel : primaryModel,
+      geminiModel,
       primaryModel,
       secondaryModel,
       backupModel: secondaryModel,
@@ -858,16 +878,30 @@ export function createApiRouter(options?: {
             error: 'Could not extract readable text from this file. Try pasting text or uploading a text-based PDF/DOCX.',
           });
         }
-        const analysis = await runWithAiTelemetry(req, 'sources.analyse', () =>
-          analyseSourceDocumentWithAI({
-            fileName: fileName || 'Source Document',
-            extractedText,
-            existingSources,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, extractedText, ...analysis });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'sources.analyse',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { fileName, extractedText, existingSources, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'sources.analyse', () =>
+              analyseSourceDocumentWithAI({
+                fileName: fileName || 'Source Document',
+                extractedText,
+                existingSources,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, extractedText, ...idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Source analysis failed.');
       }
@@ -898,15 +932,29 @@ export function createApiRouter(options?: {
             error: 'Could not extract readable course content. Please upload a DOCX/PDF/TXT or paste the course text.',
           });
         }
-        const result = await runWithAiTelemetry(req, 'improve.diagnose', () =>
-          diagnoseExistingCourseWithAI({
-            fileName: fileName || 'Existing Course',
-            extractedText,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, extractedText, ...result });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'improve.diagnose',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { fileName, extractedText, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'improve.diagnose', () =>
+              diagnoseExistingCourseWithAI({
+                fileName: fileName || 'Existing Course',
+                extractedText,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, extractedText, ...idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Course diagnosis failed.');
       }
@@ -1045,8 +1093,10 @@ export function createApiRouter(options?: {
           companyId: req.tenantAuth?.companyId,
           userId: req.tenantAuth?.userId,
           operation: 'templates.expand_stubs',
+          cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          payload: { expansionQueue, provider, model, projectId: project?.id },
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { expansionQueue, provider, model, projectId: project?.id, updatedAt: project?.updatedAt },
           req,
           shouldCache: r => r.expandedCount > 0,
           handler: () =>
@@ -1094,10 +1144,24 @@ export function createApiRouter(options?: {
         if (!brief || typeof brief !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing course brief.' });
         }
-        const analysis = await runWithAiTelemetry(req, 'brief.analyse', () =>
-          analyseCourseBriefWithAI({ brief, sources: Array.isArray(sources) ? sources : [], provider, model })
-        );
-        return res.json({ success: true, analysis });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'brief.analyse',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, sources: Array.isArray(sources) ? sources : [], provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'brief.analyse', () =>
+              analyseCourseBriefWithAI({ brief, sources: Array.isArray(sources) ? sources : [], provider, model })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, analysis: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Brief analysis failed.');
       }
@@ -1115,17 +1179,31 @@ export function createApiRouter(options?: {
         if (!brief || typeof brief !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing course brief.' });
         }
-        const curriculum = await runWithAiTelemetry(req, 'curriculum.propose', () =>
-          proposeCurriculumWithAI({
-            brief,
-            sources: Array.isArray(sources) ? sources : [],
-            desiredModuleCount,
-            existingModules,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, curriculum });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'curriculum.propose',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, sources: Array.isArray(sources) ? sources : [], desiredModuleCount, existingModules, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'curriculum.propose', () =>
+              proposeCurriculumWithAI({
+                brief,
+                sources: Array.isArray(sources) ? sources : [],
+                desiredModuleCount,
+                existingModules,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, curriculum: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Curriculum proposal failed.');
       }
@@ -1141,16 +1219,30 @@ export function createApiRouter(options?: {
       try {
         const { brief, sources, curriculum, provider, model } = req.body || {};
         if (!brief || !curriculum) return res.status(400).json({ success: false, error: 'Missing brief or curriculum.' });
-        const result = await runWithAiTelemetry(req, 'curriculum.check_coverage', () =>
-          auditCurriculumCoverageWithAI({
-            brief,
-            sources: Array.isArray(sources) ? sources : [],
-            curriculum,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, ...result });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'curriculum.check_coverage',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, sources: Array.isArray(sources) ? sources : [], curriculum, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'curriculum.check_coverage', () =>
+              auditCurriculumCoverageWithAI({
+                brief,
+                sources: Array.isArray(sources) ? sources : [],
+                curriculum,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, ...idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Coverage check failed.');
       }
@@ -1166,10 +1258,24 @@ export function createApiRouter(options?: {
       try {
         const { brief, curriculum, provider, model } = req.body || {};
         if (!brief || !curriculum) return res.status(400).json({ success: false, error: 'Missing brief or curriculum.' });
-        const outcomes = await runWithAiTelemetry(req, 'outcomes.generate', () =>
-          generateOutcomesWithAI({ brief, curriculum, provider, model })
-        );
-        return res.json({ success: true, outcomes });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'outcomes.generate',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, curriculum, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'outcomes.generate', () =>
+              generateOutcomesWithAI({ brief, curriculum, provider, model })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, outcomes: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Outcome generation failed.');
       }
@@ -1191,8 +1297,10 @@ export function createApiRouter(options?: {
           companyId: req.tenantAuth?.companyId,
           userId: req.tenantAuth?.userId,
           operation: 'assessments.design',
+          cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          payload: { briefTitle: brief?.title, outcomeCount: outcomes?.moduleOutcomes?.length, provider, model },
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, curriculum, outcomes, provider, model },
           req,
           handler: () =>
             runWithAiTelemetry(req, 'assessments.design', () =>
@@ -1308,8 +1416,10 @@ export function createApiRouter(options?: {
           companyId: req.tenantAuth?.companyId,
           userId: req.tenantAuth?.userId,
           operation: 'assessments.repair_item',
+          cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          payload: { item: deterministicRepaired, reason, provider, model },
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { item: deterministicRepaired, mappedOutcomes: allOutcomes, reason, provider, model },
           req,
           handler: () =>
             runWithAiTelemetry(req, 'assessments.repair_item', () =>
@@ -1367,22 +1477,36 @@ export function createApiRouter(options?: {
         if (!brief || !modulePlan) {
           return res.status(400).json({ success: false, error: 'Missing brief or module plan.' });
         }
-        const moduleContent = await runWithAiTelemetry(req, 'content.generate_module', () =>
-          generateModuleContentWithAI({
-            brief,
-            modulePlan,
-            allModules: allModules || [modulePlan],
-            outcomes,
-            assessments: assessments || [],
-            sources: sources || [],
-            previousModuleSummaries: Array.isArray(previousModuleSummaries)
-              ? previousModuleSummaries
-              : undefined,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, moduleContent });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'content.generate_module',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, modulePlan, outcomes, assessments, sources, previousModuleSummaries, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'content.generate_module', () =>
+              generateModuleContentWithAI({
+                brief,
+                modulePlan,
+                allModules: allModules || [modulePlan],
+                outcomes,
+                assessments: assessments || [],
+                sources: sources || [],
+                previousModuleSummaries: Array.isArray(previousModuleSummaries)
+                  ? previousModuleSummaries
+                  : undefined,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, moduleContent: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Module content generation failed.');
       }
@@ -1410,22 +1534,36 @@ export function createApiRouter(options?: {
         if (!brief || !modulePlan) {
           return res.status(400).json({ success: false, error: 'Missing brief or module plan.' });
         }
-        const moduleContent = await runWithAiTelemetry(req, 'content.generate_module_scaffold', () =>
-          generateModuleScaffoldWithAI({
-            brief,
-            modulePlan,
-            allModules: allModules || [modulePlan],
-            outcomes: outcomes || { courseOutcomes: [], moduleOutcomes: [], durationRealismNote: '', nqfSummaryNote: '', approval: { approved: false } },
-            assessments: assessments || [],
-            sources: sources || [],
-            previousModuleSummaries: Array.isArray(previousModuleSummaries)
-              ? previousModuleSummaries
-              : undefined,
-            provider,
-            model,
-          })
-        );
-        return res.json({ success: true, moduleContent });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'content.generate_module_scaffold',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { brief, modulePlan, outcomes, assessments, sources, previousModuleSummaries, provider, model },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'content.generate_module_scaffold', () =>
+              generateModuleScaffoldWithAI({
+                brief,
+                modulePlan,
+                allModules: allModules || [modulePlan],
+                outcomes: outcomes || { courseOutcomes: [], moduleOutcomes: [], durationRealismNote: '', nqfSummaryNote: '', approval: { approved: false } },
+                assessments: assessments || [],
+                sources: sources || [],
+                previousModuleSummaries: Array.isArray(previousModuleSummaries)
+                  ? previousModuleSummaries
+                  : undefined,
+                provider,
+                model,
+              })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, moduleContent: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Module overview generation failed.');
       }
@@ -1458,8 +1596,21 @@ export function createApiRouter(options?: {
           companyId: req.tenantAuth?.companyId,
           userId: req.tenantAuth?.userId,
           operation: 'content.generate_lesson',
+          cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          payload: { moduleId: modulePlan?.id, lessonId: lessonPlan?.id, lessonIndex, provider, model },
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: {
+            brief,
+            modulePlan,
+            lessonPlan,
+            lessonIndex,
+            outcomes,
+            sources,
+            previousLessonSummaries,
+            enforceQualityContract,
+            provider,
+            model,
+          },
           req,
           handler: () =>
             runWithAiTelemetry(req, 'content.generate_lesson', () =>
@@ -1522,78 +1673,107 @@ export function createApiRouter(options?: {
           nqfSummaryNote: '',
           approval: { approved: false },
         };
-        const partResult = await runWithAiTelemetry(req, `content.part.${String(partType)}`, async () => {
-          switch (partType) {
-            case 'overview_case_studies':
-              return generateModuleCaseStudiesWithAI({
-                brief,
-                modulePlan,
-                allModules: allModules || [modulePlan],
-                outcomes: safeOutcomes,
-                assessments: assessments || [],
-                sources: sources || [],
-                previousModuleSummaries,
-                provider,
-                model,
-              });
-            case 'scenarios':
-              return {
-                scenarios: await generateModuleScenariosWithAI({
-                  brief,
-                  modulePlan,
-                  outcomes: safeOutcomes,
-                  sources: sources || [],
-                  previousModuleSummaries,
-                  provider,
-                  model,
-                }),
-              };
-            case 'knowledge_checks':
-              return {
-                knowledgeChecks: await generateModuleKnowledgeChecksWithAI({
-                  brief,
-                  modulePlan,
-                  outcomes: safeOutcomes,
-                  sources: sources || [],
-                  provider,
-                  model,
-                }),
-              };
-            case 'lesson_core':
-              if (!lessonPlan) throw new Error('Missing lessonPlan for lesson_core.');
-              return (
-                await generateLessonCoreWithAI({
-                  brief,
-                  modulePlan,
-                  lessonPlan,
-                  lessonIndex: Number(lessonIndex) || 0,
-                  outcomes: safeOutcomes,
-                  sources: sources || [],
-                  previousLessonSummaries,
-                  provider,
-                  model,
-                })
-              ).parsed;
-            case 'lesson_practice':
-              if (!lessonPlan || !coreLesson) {
-                throw new Error('Missing lessonPlan or coreLesson for lesson_practice.');
+        const partOp = `content.part.${String(partType)}`;
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: partOp,
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: {
+            partType,
+            brief,
+            modulePlan,
+            lessonPlan,
+            lessonIndex,
+            coreLesson,
+            outcomes: safeOutcomes,
+            assessments,
+            sources,
+            previousModuleSummaries,
+            previousLessonSummaries,
+            provider,
+            model,
+          },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, partOp, async () => {
+              switch (partType) {
+                case 'overview_case_studies':
+                  return generateModuleCaseStudiesWithAI({
+                    brief,
+                    modulePlan,
+                    allModules: allModules || [modulePlan],
+                    outcomes: safeOutcomes,
+                    assessments: assessments || [],
+                    sources: sources || [],
+                    previousModuleSummaries,
+                    provider,
+                    model,
+                  });
+                case 'scenarios':
+                  return {
+                    scenarios: await generateModuleScenariosWithAI({
+                      brief,
+                      modulePlan,
+                      outcomes: safeOutcomes,
+                      sources: sources || [],
+                      previousModuleSummaries,
+                      provider,
+                      model,
+                    }),
+                  };
+                case 'knowledge_checks':
+                  return {
+                    knowledgeChecks: await generateModuleKnowledgeChecksWithAI({
+                      brief,
+                      modulePlan,
+                      outcomes: safeOutcomes,
+                      sources: sources || [],
+                      provider,
+                      model,
+                    }),
+                  };
+                case 'lesson_core':
+                  if (!lessonPlan) throw new Error('Missing lessonPlan for lesson_core.');
+                  return (
+                    await generateLessonCoreWithAI({
+                      brief,
+                      modulePlan,
+                      lessonPlan,
+                      lessonIndex: Number(lessonIndex) || 0,
+                      outcomes: safeOutcomes,
+                      sources: sources || [],
+                      previousLessonSummaries,
+                      provider,
+                      model,
+                    })
+                  ).parsed;
+                case 'lesson_practice':
+                  if (!lessonPlan || !coreLesson) {
+                    throw new Error('Missing lessonPlan or coreLesson for lesson_practice.');
+                  }
+                  return generateLessonPracticeWithAI({
+                    brief,
+                    modulePlan,
+                    lessonPlan,
+                    lessonIndex: Number(lessonIndex) || 0,
+                    coreLesson,
+                    sources: sources || [],
+                    previousLessonSummaries,
+                    provider,
+                    model,
+                  });
+                default:
+                  throw new Error(`Unsupported partType: ${String(partType)}`);
               }
-              return generateLessonPracticeWithAI({
-                brief,
-                modulePlan,
-                lessonPlan,
-                lessonIndex: Number(lessonIndex) || 0,
-                coreLesson,
-                sources: sources || [],
-                previousLessonSummaries,
-                provider,
-                model,
-              });
-            default:
-              throw new Error(`Unsupported partType: ${String(partType)}`);
-          }
+            }),
         });
-        return res.json({ success: true, partType, result: partResult });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, partType, result: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Focused content part generation failed.');
       }
@@ -1611,10 +1791,31 @@ export function createApiRouter(options?: {
         if (!project || typeof project !== 'object' || !project.brief) {
           return res.status(400).json({ success: false, error: 'Missing project payload.' });
         }
-        const courseIntroduction = await runWithAiTelemetry(req, 'content.generate_course_intro', () =>
-          generateCourseIntroductionWithAI({ project, provider, model })
-        );
-        return res.json({ success: true, courseIntroduction });
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'content.generate_course_intro',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: {
+            brief: project.brief,
+            curriculum: project.curriculum,
+            outcomes: project.outcomes,
+            assessments: project.assessments,
+            provider,
+            model,
+          },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'content.generate_course_intro', () =>
+              generateCourseIntroductionWithAI({ project, provider, model })
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, courseIntroduction: idemp.result });
       } catch (err: any) {
         return sendAiError(res, err, 'Course introduction generation failed.');
       }
@@ -1632,12 +1833,25 @@ export function createApiRouter(options?: {
         if (!project || !targetType || !moduleId) {
           return res.status(400).json({ success: false, error: 'Missing project, targetType, or moduleId.' });
         }
+        const targetMod = (project?.content?.modules || []).find((m: any) => m.moduleId === moduleId);
         const idemp = await runIdempotentAiOperation({
           companyId: req.tenantAuth?.companyId,
           userId: req.tenantAuth?.userId,
           operation: 'content.regenerate',
+          cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          payload: { targetType, moduleId, targetId, instruction, provider, model },
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: {
+            projectId: project?.id,
+            updatedAt: project?.updatedAt,
+            targetType,
+            moduleId,
+            targetId,
+            instruction,
+            targetMod,
+            provider,
+            model,
+          },
           req,
           handler: () =>
             runWithAiTelemetry(req, 'content.regenerate', () =>
@@ -1668,7 +1882,7 @@ export function createApiRouter(options?: {
     requireEditorRole,
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
-      const { project, weights, provider, model } = req.body || {};
+      const { project, weights, provider, model, forceRegenerate, bypassCache } = req.body || {};
       if (!project || typeof project !== 'object' || !Array.isArray(weights) || weights.length === 0) {
         return res.status(400).json({ success: false, error: 'Missing project or weights array.' });
       }
@@ -1699,25 +1913,47 @@ export function createApiRouter(options?: {
       let routeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
         const useExtendedGeminiDeadline =
-          Boolean(checkKeysConfigured().gemini) && provider !== 'groq';
+          Boolean(checkKeysConfigured().gemini) &&
+          !(req.body?.routingMode === 'manual' && provider === 'groq');
         const QA_ROUTE_DEADLINE_MS = useExtendedGeminiDeadline ? 85_000 : 53_000;
-        const report = await runWithAiTelemetry(req, 'qa.evaluate', () =>
-          Promise.race([
-            evaluateCourseQAWithAI({ project, weights, provider, model }),
-            new Promise<never>((_, reject) => {
-              routeTimeoutHandle = setTimeout(() => {
-                const err: any = new Error(
-                  `Stage 6 QA evaluation reached the server execution budget (${Math.round(QA_ROUTE_DEADLINE_MS / 1000)}s). Partial deterministic checks completed; existing course and QA history preserved.`
-                );
-                err.status = 504;
-                err.code = 'AI_SERVER_TIMEOUT';
-                err.backupAlreadyAttempted = true;
-                reject(err);
-              }, QA_ROUTE_DEADLINE_MS);
-            }),
-          ])
-        );
-        return res.json({ success: true, report });
+        const preAudit = runStructuralAndConsistencyAudit(project);
+        const idemp = await runIdempotentAiOperation({
+          companyId: req.tenantAuth?.companyId,
+          userId: req.tenantAuth?.userId,
+          operation: 'qa.evaluate',
+          cacheScope: routerCacheScope,
+          headerKey: String(req.headers['x-idempotency-key'] || ''),
+          bypassCache: Boolean(forceRegenerate || bypassCache),
+          payload: {
+            projectId: project.id,
+            dataSignature: preAudit.dataSignature,
+            weights,
+            routingMode: req.body?.routingMode || 'smart',
+            ...(req.body?.routingMode === 'manual' ? { provider, model } : {}),
+          },
+          req,
+          handler: () =>
+            runWithAiTelemetry(req, 'qa.evaluate', () =>
+              Promise.race([
+                evaluateCourseQAWithAI({ project, weights, provider, model }),
+                new Promise<never>((_, reject) => {
+                  routeTimeoutHandle = setTimeout(() => {
+                    const err: any = new Error(
+                      `Stage 6 QA evaluation reached the server execution budget (${Math.round(QA_ROUTE_DEADLINE_MS / 1000)}s). Partial deterministic checks completed; existing course and QA history preserved.`
+                    );
+                    err.status = 504;
+                    err.code = 'AI_SERVER_TIMEOUT';
+                    err.backupAlreadyAttempted = true;
+                    reject(err);
+                  }, QA_ROUTE_DEADLINE_MS);
+                }),
+              ])
+            ),
+        });
+        if (idemp.fromCache || idemp.recoveredFromDisconnect) {
+          res.setHeader('X-Idempotency-Recovered', 'true');
+        }
+        return res.json({ success: true, report: idemp.result, fromCache: idemp.fromCache });
       } catch (err: any) {
         let partialResult: ReturnType<typeof buildDeterministicPartialQAResult> | undefined;
         try {
@@ -1754,12 +1990,15 @@ export function createApiRouter(options?: {
         if (!project || typeof project !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing project payload.' });
         }
+        const preAudit = runStructuralAndConsistencyAudit(project);
         const idemp = await runIdempotentAiOperation({
           companyId: req.tenantAuth?.companyId,
           userId: req.tenantAuth?.userId,
           operation: 'qa.remediate',
+          cacheScope: routerCacheScope,
           headerKey: String(req.headers['x-idempotency-key'] || ''),
-          payload: { projectId: project?.id, updatedAt: project?.updatedAt, provider, model },
+          bypassCache: Boolean(req.body?.forceRegenerate || req.body?.bypassCache),
+          payload: { projectId: project?.id, dataSignature: preAudit.dataSignature, provider, model },
           req,
           handler: () =>
             runWithAiTelemetry(req, 'qa.remediate', () =>
