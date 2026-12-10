@@ -3992,12 +3992,33 @@ export function attachTenantRoutes(
         let existingForValidation: CourseProject | null = existingProject;
         let allowGovernanceReset = false;
 
+        // If an already-completed course is saved after a QA re-run or stale local recovery draft
+        // carrying an empty/unsigned humanSignOff, preserve the immutable server-authoritative
+        // approvals rather than looping on HTTP 409. Any non-empty altered/forged approval payload
+        // still falls through to validateCourseGovernanceMutation and is rejected with 409.
         if (
           existingProject?.lifecycleStatus === 'completed' &&
-          project.lifecycleStatus === 'completed' &&
+          existingProject.latestQA?.humanSignOff?.signedOff &&
+          (!project.latestQA || isEmptyUnsignedSignOff(project.latestQA.humanSignOff))
+        ) {
+          projectToSave = {
+            ...project,
+            lifecycleStatus: 'completed',
+            latestQA: project.latestQA
+              ? {
+                  ...project.latestQA,
+                  humanSignOff: existingProject.latestQA.humanSignOff,
+                }
+              : existingProject.latestQA,
+          };
+        }
+
+        if (
+          existingProject?.lifecycleStatus === 'completed' &&
+          projectToSave.lifecycleStatus === 'completed' &&
           !didSupplyOrChangeApprovalInPayload(
             existingProject.latestQA?.humanSignOff,
-            project.latestQA?.humanSignOff
+            projectToSave.latestQA?.humanSignOff
           )
         ) {
           const existingSignOffCheck = hasGenuineHumanGovernanceSignOff(

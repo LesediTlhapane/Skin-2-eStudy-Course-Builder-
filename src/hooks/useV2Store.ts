@@ -1738,13 +1738,26 @@ export function useV2Store(options?: UseV2StoreOptions) {
         summary: `Auto-saved before restoring v${target.versionNumber}`,
         data: JSON.parse(JSON.stringify(currentRest)),
       };
-      const restored = normalizeProjectSchema({
+      const restoredRaw = normalizeProjectSchema({
         ...JSON.parse(JSON.stringify(target.data)),
         id: current.id,
         companyId: current.companyId,
         updatedAt: now,
         versions: [backupBeforeRestore, ...current.versions].slice(0, 30),
       });
+      const restored: CourseProject =
+        current.lifecycleStatus === 'completed' && current.latestQA?.humanSignOff
+          ? {
+              ...restoredRaw,
+              lifecycleStatus: 'completed',
+              latestQA: restoredRaw.latestQA
+                ? {
+                    ...restoredRaw.latestQA,
+                    humanSignOff: current.latestQA.humanSignOff,
+                  }
+                : current.latestQA,
+            }
+          : restoredRaw;
 
       if (isCloudMode) {
         dirtyProjectIdsRef.current.add(projectId);

@@ -276,7 +276,21 @@ export function reconcileCloudRecoveryDrafts(
     }
 
     if (baseUpdatedAt === serverUpdatedAt && draftUpdatedAt > serverUpdatedAt) {
-      byId.set(draft.projectId, normalizedDraftProject);
+      const reconciledProject =
+        serverProj.lifecycleStatus === 'completed' &&
+        serverProj.latestQA?.humanSignOff?.signedOff &&
+        normalizedDraftProject.latestQA &&
+        !normalizedDraftProject.latestQA.humanSignOff?.signedOff
+          ? {
+              ...normalizedDraftProject,
+              lifecycleStatus: 'completed' as const,
+              latestQA: {
+                ...normalizedDraftProject.latestQA,
+                humanSignOff: serverProj.latestQA.humanSignOff,
+              },
+            }
+          : normalizedDraftProject;
+      byId.set(draft.projectId, reconciledProject);
       autoRecoveredIds.push(draft.projectId);
       continue;
     }

@@ -253,6 +253,57 @@ describe('Priority 2 — Tenant Isolation, Multi-Role RBAC & Human Governance Ap
       .set('X-Company-Id', COMPANY_A_ID)
       .send({ governanceRole: 'compliance_authorizer', decision: 'rejected' });
     expect(reapproveCompletedRes.status).toBe(409);
+
+    // 10. Saving a completed course after a QA re-run or stale local recovery draft
+    // (carrying empty/unsigned humanSignOff) preserves immutable approvals and succeeds -> 200
+    const saveAfterQaRerunRes = await request(app)
+      .put('/api/v2/courses/course-1')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID)
+      .send({
+        project: {
+          ...completeRes.body.course,
+          lifecycleStatus: 'awaiting_review',
+          latestQA: buildSampleQAReport({
+            weightedScore: 95,
+            humanSignOff: { signedOff: false, reviewerName: '' },
+          }),
+        },
+      });
+    expect(saveAfterQaRerunRes.status).toBe(200);
+    expect(saveAfterQaRerunRes.body.course.lifecycleStatus).toBe('completed');
+    expect(saveAfterQaRerunRes.body.course.latestQA.weightedScore).toBe(95);
+    expect(saveAfterQaRerunRes.body.course.latestQA.humanSignOff.signedOff).toBe(true);
+    expect(saveAfterQaRerunRes.body.course.latestQA.humanSignOff.roles.sme.reviewerUserId).toBe(
+      'user-author-a'
+    );
+    expect(
+      saveAfterQaRerunRes.body.course.latestQA.humanSignOff.roles.instructionalDesigner
+        .reviewerUserId
+    ).toBe('user-author-a');
+    expect(
+      saveAfterQaRerunRes.body.course.latestQA.humanSignOff.roles.complianceAuthorizer
+        .reviewerUserId
+    ).toBe('user-author-a');
+
+    // 11. Attempting to overwrite/forge approvals via PUT on a completed course is still rejected -> 409
+    const forgedCompletedPutRes = await request(app)
+      .put('/api/v2/courses/course-1')
+      .set('Authorization', 'Bearer token-author-a')
+      .set('X-Company-Id', COMPANY_A_ID)
+      .send({
+        project: {
+          ...completeRes.body.course,
+          latestQA: buildSampleQAReport({
+            humanSignOff: {
+              ...buildGenuineHumanSignOff(),
+              reviewerName: 'Forged Reviewer',
+            },
+          }),
+        },
+      });
+    expect(forgedCompletedPutRes.status).toBe(409);
+    expect(String(forgedCompletedPutRes.body.error || '').toLowerCase()).toContain('immutable');
   });
 
   it('enforces aligned frontend/backend RBAC across sources, templates, courses, versions, and admin governance assignment', async () => {

@@ -388,15 +388,27 @@ export const Stage6QA: React.FC<Stage6QAProps> = ({
       }
       const report = data.report;
       onUpdateProject(
-        prev => ({
-          ...prev,
-          latestQA: report,
-          qaHistory: [report, ...prev.qaHistory],
-          lifecycleStatus:
-            report.verdict === 'FAIL'
+        prev => {
+          const isCompletedWithSignOff =
+            prev.lifecycleStatus === 'completed' &&
+            Boolean(prev.latestQA?.humanSignOff?.signedOff);
+          const mergedReport = isCompletedWithSignOff
+            ? {
+                ...report,
+                humanSignOff: prev.latestQA!.humanSignOff,
+              }
+            : report;
+          return {
+            ...prev,
+            latestQA: mergedReport,
+            qaHistory: [mergedReport, ...prev.qaHistory],
+            lifecycleStatus: isCompletedWithSignOff
+              ? 'completed'
+              : report.verdict === 'FAIL'
               ? 'revision_required'
               : 'awaiting_review',
-        }),
+          };
+        },
         {
           trigger: 'ai_generation',
           summary: `Executed Stage 6 QA: ${report.verdict} (${report.weightedScore}%)`,
