@@ -166,11 +166,16 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             onClick={onOpenUsageMonitor}
-            title="Multi-Provider AI Usage (Gemini Flash Primary + Groq Secondary), Failover & Rate-Limit Monitor"
+            title={
+              usageStats?.providerOrchestration?.statusBanner ||
+              'Multi-Provider AI Usage (Gemini Flash Primary + Groq Secondary), Failover & Rate-Limit Monitor'
+            }
             className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+              usageStats?.providerOrchestration?.allProvidersUnavailable ||
               usageStats?.thresholds.currentLevel === 'critical_95'
                 ? 'bg-red-50 border-red-300 text-red-800 hover:bg-red-100'
-                : usageStats?.thresholds.currentLevel === 'elevated_85'
+                : usageStats?.providerOrchestration?.failoverActive ||
+                  usageStats?.thresholds.currentLevel === 'elevated_85'
                 ? 'bg-orange-50 border-orange-300 text-orange-800 hover:bg-orange-100'
                 : usageStats?.thresholds.currentLevel === 'warning_70'
                 ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
@@ -179,7 +184,11 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             <Activity className="w-3.5 h-3.5 text-accent-ink shrink-0" />
             <span className="tabular-nums">
-              {usageStats
+              {usageStats?.providerOrchestration?.allProvidersUnavailable
+                ? 'AI Unavailable'
+                : usageStats?.providerOrchestration?.failoverActive
+                ? 'AI Failover'
+                : usageStats
                 ? `${usageStats.totalTokensToday.toLocaleString()} tok`
                 : 'AI Usage'}
             </span>

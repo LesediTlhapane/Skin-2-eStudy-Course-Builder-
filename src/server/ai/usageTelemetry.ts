@@ -4,6 +4,7 @@ import type {
   AiDiagnosticEvent,
   AiDiagnosticEventType,
   AiProviderErrorCategory,
+  AiProviderOrchestrationStatus,
   AiTaskComplexity,
   AiUsageRecord,
   AiUsageStatsReport,
@@ -577,11 +578,15 @@ export function recordAiCallSuccess(params: {
 
 export function getProviderCooldownSnapshots(): ProviderCooldownStatus[] {
   const snapshots: ProviderCooldownStatus[] = [];
-  for (const provider of ['gemini', 'groq'] as AIProvider[]) {
+  for (const provider of ['gemini', 'groq', 'openai'] as AIProvider[]) {
     const reader = providerStatusReaders.get(provider);
     if (reader) {
       try {
-        snapshots.push(reader());
+        const snap = reader();
+        if (provider === 'openai' && !snap.configured) {
+          continue;
+        }
+        snapshots.push(snap);
       } catch {
         /* ignore reader errors */
       }
@@ -597,6 +602,7 @@ export function getAiUsageStats(
     elevatedPercent?: number;
     criticalPercent?: number;
     activeConcurrency?: AiConcurrencySnapshot;
+    providerOrchestration?: AiProviderOrchestrationStatus;
   }
 ): AiUsageStatsReport {
   const cid = companyId || 'local';
@@ -606,7 +612,8 @@ export function getAiUsageStats(
   const critPct = thresholds?.criticalPercent ?? 95;
 
   const observedHeaders = Array.from(observedHeadersByModel.values());
-  const providerCooldowns = getProviderCooldownSnapshots();
+  const providerCooldowns =
+    thresholds?.providerOrchestration?.providers ?? getProviderCooldownSnapshots();
 
   // Compute utilization % separating header-reported TPD vs estimated session TPD
   let utilizationPercent: number | null = null;
@@ -664,13 +671,22 @@ export function getAiUsageStats(
   }
 
   for (const cd of providerCooldowns) {
-    if (
-      cd.configured &&
-      cd.status !== 'healthy' &&
-      cd.cooldownRemainingSeconds > 0
-    ) {
+    if (cd.configured && cd.status !== 'healthy') {
+      const name =
+        cd.displayName ||
+        (cd.provider === 'gemini'
+          ? 'Google Gemini'
+          : cd.provider === 'groq'
+          ? 'Groq Cloud'
+          : 'Third AI Provider');
+      const timingNote =
+        cd.resetAt && cd.resetEvidence && cd.resetEvidence !== 'unknown'
+          ? ` (reset ~${cd.cooldownRemainingSeconds}s)`
+          : cd.status === 'rate_limited' && cd.cooldownRemainingSeconds > 0
+          ? ` (~${cd.cooldownRemainingSeconds}s cooldown)`
+          : ' (reset time unknown)';
       alerts.push(
-        `${cd.provider === 'gemini' ? 'Google Gemini' : 'Groq Cloud'} in ${cd.status.replace(/_/g, ' ')} cooldown (~${cd.cooldownRemainingSeconds}s remaining) — automatic failover active.`
+        `${name} is ${cd.status.replace(/_/g, ' ')}${timingNote} — automatic failover active where available.`
       );
     }
   }
@@ -703,6 +719,9 @@ export function getAiUsageStats(
     byOperation: ledger.byOperation,
     observedHeaders,
     providerCooldowns,
+    ...(thresholds?.providerOrchestration
+      ? { providerOrchestration: thresholds.providerOrchestration }
+      : {}),
     thresholds: {
       warningPercent: warnPct,
       elevatedPercent: elevPct,

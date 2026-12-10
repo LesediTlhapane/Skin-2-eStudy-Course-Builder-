@@ -1110,18 +1110,76 @@ export interface ProviderUsageBucket {
   estimatedCostUsd: number;
 }
 
+export type AiProviderHealthState =
+  | 'AVAILABLE'
+  | 'RATE_LIMITED'
+  | 'DAILY_QUOTA_EXHAUSTED'
+  | 'BILLING_LIMIT_REACHED'
+  | 'AUTHENTICATION_FAILED'
+  | 'MODEL_UNAVAILABLE'
+  | 'TEMPORARILY_UNAVAILABLE'
+  | 'CONFIGURATION_ERROR';
+
+export type AiProviderQuotaStatus = 'AVAILABLE' | 'EXHAUSTED' | 'UNKNOWN';
+
+export interface ModelHealthSnapshot {
+  model: string;
+  healthState: AiProviderHealthState;
+  cooldownUntil: string | null;
+  cooldownRemainingSeconds: number;
+  resetAt: string | null;
+  resetEvidence: 'provider_header' | 'provider_error' | 'unknown';
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  lastFailureReason: string | null;
+}
+
 export interface ProviderCooldownStatus {
   provider: AIProvider;
+  displayName?: string;
+  role?: 'primary' | 'secondary' | 'tertiary';
   configured: boolean;
   status:
     | 'healthy'
     | 'rate_limited'
     | 'daily_quota_exhausted'
+    | 'billing_limit_reached'
     | 'auth_failed'
     | 'model_unavailable'
+    | 'temporarily_unavailable'
+    | 'configuration_error'
     | 'unconfigured';
+  healthState?: AiProviderHealthState;
+  activeModel?: string | null;
+  quotaStatus?: AiProviderQuotaStatus;
   cooldownRemainingSeconds: number;
+  cooldownUntil?: string | null;
+  /** Real provider-backed reset timestamp ONLY when exposed by headers or error payload; null means UNKNOWN */
+  resetAt?: string | null;
+  resetEvidence?: 'provider_header' | 'provider_error' | 'unknown';
+  lastSuccessAt?: string | null;
+  lastFailureAt?: string | null;
+  lastFailureReason?: string | null;
+  lastFailureCategory?: AiProviderErrorCategory | null;
+  requestsRemaining?: number | null;
+  requestsLimit?: number | null;
+  tokensRemaining?: number | null;
+  tokensLimit?: number | null;
+  models?: ModelHealthSnapshot[];
   message?: string;
+}
+
+export interface AiProviderOrchestrationStatus {
+  stateStoreMode: 'supabase' | 'memory' | 'custom';
+  failoverActive: boolean;
+  activePrimaryProvider: AIProvider | null;
+  failoverSummary: string;
+  statusBanner: string;
+  allProvidersUnavailable: boolean;
+  deterministicModeAvailable: boolean;
+  activeOperationsCount: number;
+  providers: ProviderCooldownStatus[];
+  checkedAt: string;
 }
 
 export interface AiUsageStatsReport {
@@ -1170,6 +1228,7 @@ export interface AiUsageStatsReport {
   >;
   observedHeaders: ObservedRateLimitSnapshot[];
   providerCooldowns: ProviderCooldownStatus[];
+  providerOrchestration?: AiProviderOrchestrationStatus;
   thresholds: {
     warningPercent: number;
     elevatedPercent: number;
@@ -1204,10 +1263,12 @@ export type AiProviderErrorCategory =
   | 'timeout'
   | 'rate_limited'
   | 'daily_quota_exhausted'
+  | 'billing_limit_reached'
   | 'auth_failed'
   | 'model_unavailable'
   | 'network_or_transient'
   | 'invalid_config'
+  | 'configuration_error'
   | 'unknown';
 
 export type RemediationItemStatus = 'repaired' | 'failed' | 'skipped';

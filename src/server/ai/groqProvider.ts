@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import Groq from 'groq-sdk';
 import type { AIProviderAdapter, AIRequest, AIResponse } from './types.js';
 import {
@@ -11,7 +12,19 @@ import {
   validateModelSelection,
 } from './modelRegistry.js';
 import { aiUsageContextStorage } from '../supabaseAdmin.js';
-import type { AiProviderErrorCategory, ProviderCooldownStatus } from '../../types.js';
+import type {
+  AiProviderErrorCategory,
+  AiProviderHealthState,
+  ProviderCooldownStatus,
+} from '../../types.js';
+import {
+  PROVIDER_SCOPE_MODEL,
+  buildModelHealthSnapshot,
+  getEffectiveHealthState,
+  getProviderStateStore,
+  isRecordBlockingAvailability,
+  mapHealthStateToLegacyStatus,
+} from './providerStateStore.js';
 import {
   recordAiCallRetryOrRateLimit,
   recordAiDiagnosticEvent,
@@ -25,24 +38,40 @@ export const GROQ_BACKUP_MODELS = [SECONDARY_GROQ_MODEL];
 
 export class GroqRateLimitError extends Error {
   status = 429;
-  code: 'AI_PROVIDER_RATE_LIMIT' | 'AI_DAILY_QUOTA_EXHAUSTED' = 'AI_PROVIDER_RATE_LIMIT';
+  code: 'AI_PROVIDER_RATE_LIMIT' | 'AI_DAILY_QUOTA_EXHAUSTED' | 'AI_BILLING_LIMIT_REACHED' =
+    'AI_PROVIDER_RATE_LIMIT';
   errorCategory: AiProviderErrorCategory;
-  retryAfterSeconds: number;
+  retryAfterSeconds?: number;
+  resetEvidence: 'provider_header' | 'provider_error' | 'unknown';
   backupAlreadyAttempted: boolean;
   retryable: boolean;
   constructor(
     message: string,
-    retryAfterSeconds = 6,
+    retryAfterSeconds?: number,
     backupAlreadyAttempted = false,
-    isDailyQuotaExhausted = false
+    isDailyQuotaExhausted = false,
+    isBillingLimitReached = false,
+    resetEvidence: 'provider_header' | 'provider_error' | 'unknown' = 'unknown'
   ) {
     super(message);
     this.name = 'GroqRateLimitError';
-    this.retryAfterSeconds = retryAfterSeconds;
+    this.retryAfterSeconds =
+      typeof retryAfterSeconds === 'number' && retryAfterSeconds > 0
+        ? retryAfterSeconds
+        : undefined;
+    this.resetEvidence = resetEvidence;
     this.backupAlreadyAttempted = backupAlreadyAttempted;
-    this.code = isDailyQuotaExhausted ? 'AI_DAILY_QUOTA_EXHAUSTED' : 'AI_PROVIDER_RATE_LIMIT';
-    this.errorCategory = isDailyQuotaExhausted ? 'daily_quota_exhausted' : 'rate_limited';
-    this.retryable = !isDailyQuotaExhausted;
+    this.code = isBillingLimitReached
+      ? 'AI_BILLING_LIMIT_REACHED'
+      : isDailyQuotaExhausted
+      ? 'AI_DAILY_QUOTA_EXHAUSTED'
+      : 'AI_PROVIDER_RATE_LIMIT';
+    this.errorCategory = isBillingLimitReached
+      ? 'billing_limit_reached'
+      : isDailyQuotaExhausted
+      ? 'daily_quota_exhausted'
+      : 'rate_limited';
+    this.retryable = !isDailyQuotaExhausted && !isBillingLimitReached;
   }
 }
 
@@ -123,37 +152,30 @@ export function clearGroqCooldownsForTest(): void {
   invalidKeyCooldowns.clear();
   unavailableModelCooldowns.clear();
   modelTokenCeilingCache.clear();
+  const store = getProviderStateStore();
+  for (const rec of store.getAllSync().filter(r => r.provider === 'groq')) {
+    store.upsertSync({
+      provider: 'groq',
+      modelId: rec.modelId,
+      healthState: 'AVAILABLE',
+      quotaStatus: 'UNKNOWN',
+      cooldownUntilMs: null,
+      resetAtMs: null,
+      resetEvidence: 'unknown',
+      isSuccess: true,
+    });
+  }
 }
 
 export function getGroqCooldownStatus(): ProviderCooldownStatus {
   const keys = getGroqApiKeys();
-  if (keys.length === 0) {
-    return {
-      provider: 'groq',
-      configured: false,
-      status: 'unconfigured',
-      cooldownRemainingSeconds: 0,
-      message: 'GROQ_API_KEY not configured.',
-    };
-  }
+  const store = getProviderStateStore();
   const now = Date.now();
-  const activeKeys = keys.filter(k => !isKeyMarkedInvalid(k));
-  if (activeKeys.length === 0) {
-    let minAuthMs = Number.POSITIVE_INFINITY;
-    for (const k of keys) {
-      const rem = (invalidKeyCooldowns.get(keyFingerprint(k)) || 0) - now;
-      if (rem > 0 && rem < minAuthMs) minAuthMs = rem;
-    }
-    return {
-      provider: 'groq',
-      configured: true,
-      status: 'auth_failed',
-      cooldownRemainingSeconds: Number.isFinite(minAuthMs)
-        ? Math.max(1, Math.ceil(minAuthMs / 1000))
-        : 60,
-      message: 'All configured Groq API keys failed authentication.',
-    };
-  }
+  const sharedProviderRec = store.getStateSync('groq', PROVIDER_SCOPE_MODEL);
+  const modelRecs = store
+    .getAllSync()
+    .filter(r => r.provider === 'groq' && r.modelId !== PROVIDER_SCOPE_MODEL)
+    .map(r => buildModelHealthSnapshot(r, now));
 
   let primaryModel: string;
   try {
@@ -161,6 +183,101 @@ export function getGroqCooldownStatus(): ProviderCooldownStatus {
   } catch {
     primaryModel = PRIMARY_GROQ_MODEL;
   }
+
+  const resetStillValid =
+    sharedProviderRec?.resetAtMs !== null &&
+    sharedProviderRec?.resetAtMs !== undefined &&
+    sharedProviderRec.resetAtMs > now &&
+    sharedProviderRec.resetEvidence !== 'unknown';
+
+  const baseMeta = {
+    displayName: 'Groq Cloud',
+    role: 'secondary' as const,
+    activeModel: keys.length > 0 ? primaryModel : null,
+    resetAt:
+      resetStillValid && sharedProviderRec?.resetAtMs
+        ? new Date(sharedProviderRec.resetAtMs).toISOString()
+        : null,
+    resetEvidence:
+      resetStillValid && sharedProviderRec ? sharedProviderRec.resetEvidence : ('unknown' as const),
+    lastSuccessAt: sharedProviderRec?.lastSuccessAtMs
+      ? new Date(sharedProviderRec.lastSuccessAtMs).toISOString()
+      : null,
+    lastFailureAt: sharedProviderRec?.lastFailureAtMs
+      ? new Date(sharedProviderRec.lastFailureAtMs).toISOString()
+      : null,
+    lastFailureReason: sharedProviderRec?.lastFailureReason ?? null,
+    lastFailureCategory: sharedProviderRec?.lastFailureCategory ?? null,
+    requestsRemaining: sharedProviderRec?.requestsRemaining ?? null,
+    requestsLimit: sharedProviderRec?.requestsLimit ?? null,
+    tokensRemaining: sharedProviderRec?.tokensRemaining ?? null,
+    tokensLimit: sharedProviderRec?.tokensLimit ?? null,
+    models: modelRecs,
+  };
+
+  if (keys.length === 0) {
+    return {
+      provider: 'groq',
+      ...baseMeta,
+      configured: false,
+      status: 'unconfigured',
+      healthState: 'CONFIGURATION_ERROR',
+      quotaStatus: 'UNKNOWN',
+      cooldownRemainingSeconds: 0,
+      cooldownUntil: null,
+      message: 'GROQ_API_KEY not configured.',
+    };
+  }
+
+  // Respect shared serverless provider-wide block (e.g. written by another Vercel instance)
+  if (isRecordBlockingAvailability(sharedProviderRec, now) && sharedProviderRec) {
+    const effective = getEffectiveHealthState(sharedProviderRec, true, now);
+    const remMs =
+      sharedProviderRec.cooldownUntilMs && sharedProviderRec.cooldownUntilMs > now
+        ? sharedProviderRec.cooldownUntilMs - now
+        : 0;
+    return {
+      provider: 'groq',
+      ...baseMeta,
+      configured: true,
+      status: mapHealthStateToLegacyStatus(effective, true),
+      healthState: effective,
+      quotaStatus:
+        effective === 'DAILY_QUOTA_EXHAUSTED' || effective === 'BILLING_LIMIT_REACHED'
+          ? 'EXHAUSTED'
+          : sharedProviderRec.quotaStatus,
+      cooldownRemainingSeconds: remMs > 0 ? Math.max(1, Math.ceil(remMs / 1000)) : 0,
+      cooldownUntil:
+        remMs > 0 && sharedProviderRec.cooldownUntilMs
+          ? new Date(sharedProviderRec.cooldownUntilMs).toISOString()
+          : null,
+      message:
+        sharedProviderRec.lastFailureReason ||
+        `Groq Cloud is currently ${effective.toLowerCase().replace(/_/g, ' ')}.`,
+    };
+  }
+
+  const activeKeys = keys.filter(k => !isKeyMarkedInvalid(k));
+  if (activeKeys.length === 0) {
+    let minAuthMs = Number.POSITIVE_INFINITY;
+    for (const k of keys) {
+      const rem = (invalidKeyCooldowns.get(keyFingerprint(k)) || 0) - now;
+      if (rem > 0 && rem < minAuthMs) minAuthMs = rem;
+    }
+    const remSec = Number.isFinite(minAuthMs) ? Math.max(1, Math.ceil(minAuthMs / 1000)) : 60;
+    return {
+      provider: 'groq',
+      ...baseMeta,
+      configured: true,
+      status: 'auth_failed',
+      healthState: 'AUTHENTICATION_FAILED',
+      quotaStatus: 'UNKNOWN',
+      cooldownRemainingSeconds: remSec,
+      cooldownUntil: new Date(now + remSec * 1000).toISOString(),
+      message: 'All configured Groq API keys failed authentication.',
+    };
+  }
+
   const candidateModels = [primaryModel, SECONDARY_GROQ_MODEL];
   let anyReady = false;
   let soonestCooldownMs = Number.POSITIVE_INFINITY;
@@ -185,19 +302,28 @@ export function getGroqCooldownStatus(): ProviderCooldownStatus {
   if (anyReady) {
     return {
       provider: 'groq',
+      ...baseMeta,
       configured: true,
       status: 'healthy',
+      healthState: 'AVAILABLE',
+      quotaStatus: sharedProviderRec?.quotaStatus || 'UNKNOWN',
       cooldownRemainingSeconds: 0,
+      cooldownUntil: null,
     };
   }
 
   if (Number.isFinite(soonestCooldownMs) && soonestCooldownMs > 0) {
     const isLongDaily = allExhaustedByDailyQuota || soonestCooldownMs >= 60_000;
+    const remSec = Math.max(1, Math.ceil(soonestCooldownMs / 1000));
     return {
       provider: 'groq',
+      ...baseMeta,
       configured: true,
       status: isLongDaily ? 'daily_quota_exhausted' : 'rate_limited',
-      cooldownRemainingSeconds: Math.max(1, Math.ceil(soonestCooldownMs / 1000)),
+      healthState: isLongDaily ? 'DAILY_QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+      quotaStatus: isLongDaily ? 'EXHAUSTED' : sharedProviderRec?.quotaStatus || 'UNKNOWN',
+      cooldownRemainingSeconds: remSec,
+      cooldownUntil: new Date(now + soonestCooldownMs).toISOString(),
       message: isLongDaily
         ? 'Groq daily token/request quota exhausted across available models.'
         : 'Groq Cloud temporary rate limit cooldown active across primary/secondary models.',
@@ -206,15 +332,26 @@ export function getGroqCooldownStatus(): ProviderCooldownStatus {
 
   return {
     provider: 'groq',
+    ...baseMeta,
     configured: true,
     status: 'healthy',
+    healthState: 'AVAILABLE',
+    quotaStatus: sharedProviderRec?.quotaStatus || 'UNKNOWN',
     cooldownRemainingSeconds: 0,
+    cooldownUntil: null,
   };
 }
 
 export function isGroqFullyCooledDown(): boolean {
   const status = getGroqCooldownStatus();
-  return status.configured && status.status !== 'healthy' && status.cooldownRemainingSeconds > 0;
+  return (
+    status.configured &&
+    status.status !== 'healthy' &&
+    (status.cooldownRemainingSeconds > 0 ||
+      status.healthState === 'BILLING_LIMIT_REACHED' ||
+      status.healthState === 'DAILY_QUOTA_EXHAUSTED' ||
+      status.healthState === 'AUTHENTICATION_FAILED')
+  );
 }
 
 function getCachedModelTokenCeiling(model: string): number | null {
@@ -237,8 +374,10 @@ function setCachedModelTokenCeiling(model: string, maxTokens: number): void {
   });
 }
 
+// One-way short hash — NEVER expose raw API key suffix characters in telemetry, logs, or responses
 function keyFingerprint(apiKey: string): string {
-  return apiKey.slice(-12);
+  const hash = crypto.createHash('sha256').update(String(apiKey || '')).digest('hex').slice(0, 8);
+  return `key#${hash}`;
 }
 
 function cooldownKey(apiKey: string, model: string): string {
@@ -261,8 +400,17 @@ function markKeyInvalid(apiKey: string): void {
 
 function isModelMarkedUnavailable(model: string): boolean {
   if (isDeprecatedModelId(model)) return true;
+  const now = Date.now();
+  const sharedRec = getProviderStateStore().getStateSync('groq', model);
+  if (
+    sharedRec &&
+    sharedRec.healthState === 'MODEL_UNAVAILABLE' &&
+    isRecordBlockingAvailability(sharedRec, now)
+  ) {
+    return true;
+  }
   const until = unavailableModelCooldowns.get(model) || 0;
-  if (until <= Date.now()) {
+  if (until <= now) {
     if (until > 0) unavailableModelCooldowns.delete(model);
     return false;
   }
@@ -271,6 +419,16 @@ function isModelMarkedUnavailable(model: string): boolean {
 
 function markModelUnavailable(model: string): void {
   unavailableModelCooldowns.set(model, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
+  getProviderStateStore().upsertSync({
+    provider: 'groq',
+    modelId: model,
+    healthState: 'MODEL_UNAVAILABLE',
+    cooldownMs: UNAVAILABLE_MODEL_TTL_MS,
+    resetAtMs: null,
+    resetEvidence: 'unknown',
+    failureReason: `Groq model "${model}" is unavailable (HTTP 404/decommissioned).`,
+    failureCategory: 'model_unavailable',
+  });
 }
 
 function extractOrgIdFromError(err: any): string | null {
@@ -336,6 +494,41 @@ function getCooldownInfo(
     }
   }
 
+  // Also respect shared serverless store (e.g. another Vercel instance cooled down this model or exhausted the account)
+  const store = getProviderStateStore();
+  const sharedProvider = store.getStateSync('groq', PROVIDER_SCOPE_MODEL);
+  if (
+    sharedProvider &&
+    isRecordBlockingAvailability(sharedProvider, now) &&
+    (sharedProvider.healthState === 'DAILY_QUOTA_EXHAUSTED' ||
+      sharedProvider.healthState === 'BILLING_LIMIT_REACHED' ||
+      sharedProvider.healthState === 'AUTHENTICATION_FAILED')
+  ) {
+    const sharedRem =
+      sharedProvider.cooldownUntilMs && sharedProvider.cooldownUntilMs > now
+        ? sharedProvider.cooldownUntilMs - now
+        : DEFAULT_DAILY_QUOTA_COOLDOWN_MS;
+    if (sharedRem > rem) {
+      rem = sharedRem;
+      kind = 'daily_quota_exhausted';
+    }
+  }
+  const sharedModel = store.getStateSync('groq', model);
+  if (sharedModel && isRecordBlockingAvailability(sharedModel, now)) {
+    const sharedModelRem =
+      sharedModel.cooldownUntilMs && sharedModel.cooldownUntilMs > now
+        ? sharedModel.cooldownUntilMs - now
+        : DEFAULT_DAILY_QUOTA_COOLDOWN_MS;
+    if (sharedModelRem > rem) {
+      rem = sharedModelRem;
+      kind =
+        sharedModel.healthState === 'DAILY_QUOTA_EXHAUSTED' ||
+        sharedModel.healthState === 'BILLING_LIMIT_REACHED'
+          ? 'daily_quota_exhausted'
+          : 'rate_limited';
+    }
+  }
+
   return { remainingMs: rem, kind };
 }
 
@@ -343,7 +536,12 @@ function getCooldownRemainingMs(apiKey: string, model: string): number {
   return getCooldownInfo(apiKey, model).remainingMs;
 }
 
-function setKeyDailyQuotaCooldown(apiKey: string, waitMs: number, sourceErr?: any): void {
+function setKeyDailyQuotaCooldown(
+  apiKey: string,
+  waitMs: number,
+  sourceErr?: any,
+  explicitEvidence = false
+): void {
   const clamped = Math.min(Math.max(waitMs, 60_000), MAX_COOLDOWN_MS);
   const until = Date.now() + clamped;
   const fp = keyFingerprint(apiKey);
@@ -353,6 +551,17 @@ function setKeyDailyQuotaCooldown(apiKey: string, waitMs: number, sourceErr?: an
     orgByKeyFingerprint.set(fp, orgId);
     orgDailyQuotaCooldowns.set(orgId, Math.max(orgDailyQuotaCooldowns.get(orgId) || 0, until));
   }
+  getProviderStateStore().upsertSync({
+    provider: 'groq',
+    modelId: PROVIDER_SCOPE_MODEL,
+    healthState: 'DAILY_QUOTA_EXHAUSTED',
+    quotaStatus: 'EXHAUSTED',
+    cooldownUntilMs: until,
+    resetAtMs: explicitEvidence ? until : null,
+    resetEvidence: explicitEvidence ? 'provider_header' : 'unknown',
+    failureReason: String(sourceErr?.message || 'Groq daily quota exhausted across organization.'),
+    failureCategory: 'daily_quota_exhausted',
+  });
 }
 
 function setModelKeyCooldown(
@@ -375,6 +584,38 @@ function setModelKeyCooldown(
   if (orgId) {
     orgByKeyFingerprint.set(keyFingerprint(apiKey), orgId);
     orgModelCooldowns.set(`${orgId}::${model}`, { until, kind });
+  }
+
+  // Persist model-level cooldown to the shared cross-instance store only once ALL configured
+  // Groq keys for this model are cooled down (or invalid), preserving strict key1 -> key2 -> key3 failover.
+  const now = Date.now();
+  const configuredKeys = getGroqApiKeys();
+  const allKeysCooledForModel =
+    configuredKeys.length <= 1 ||
+    configuredKeys.every(k => {
+      if (isKeyMarkedInvalid(k)) return true;
+      const entry = modelKeyCooldowns.get(cooldownKey(k, model));
+      if (entry && entry.until > now) return true;
+      const kOrg = orgByKeyFingerprint.get(keyFingerprint(k));
+      if (kOrg) {
+        const orgEntry = orgModelCooldowns.get(`${kOrg}::${model}`);
+        if (orgEntry && orgEntry.until > now) return true;
+      }
+      return false;
+    });
+
+  if (allKeysCooledForModel) {
+    getProviderStateStore().upsertSync({
+      provider: 'groq',
+      modelId: model,
+      healthState: kind === 'daily_quota_exhausted' ? 'DAILY_QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+      quotaStatus: kind === 'daily_quota_exhausted' ? 'EXHAUSTED' : 'UNKNOWN',
+      cooldownUntilMs: until,
+      resetAtMs: explicitHint ? until : null,
+      resetEvidence: explicitHint ? 'provider_header' : 'unknown',
+      failureReason: String(sourceErr?.message || `Groq model ${model} rate limited.`),
+      failureCategory: kind === 'daily_quota_exhausted' ? 'daily_quota_exhausted' : 'rate_limited',
+    });
   }
 }
 
@@ -447,7 +688,19 @@ function readErrHeader(err: any, name: string): string | null {
   return null;
 }
 
+export function isGroqBillingLimitError(err: any): boolean {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    status === 402 ||
+    /billing\s+(?:limit|hard\s+limit|disabled|account)|spend\s+limit|payment\s+required|insufficient\s+credits?|credit\s+balance/i.test(
+      msg
+    )
+  );
+}
+
 export function isGroqDailyQuotaError(err: any, waitHintMs = 0): boolean {
+  if (isGroqBillingLimitError(err)) return false;
   const msg = String(err?.message || '');
   if (
     /\btokens\s+per\s+day\b|\bTPD\b|\brequests\s+per\s+day\b|\bRPD\b|\bdaily\s+(?:limit|quota|token|request)\b|\bper\s+day\b|\bquota\s+(?:exceeded|exhausted)\b/i.test(
@@ -615,6 +868,29 @@ export class GroqProvider implements AIProviderAdapter {
       throw new GroqAuthError('Groq API authentication failed. Please check GROQ_API_KEY.');
     }
 
+    // Fast-fail if shared serverless state shows provider-wide billing or auth block
+    const sharedProvider = getProviderStateStore().getStateSync('groq', PROVIDER_SCOPE_MODEL);
+    if (sharedProvider && isRecordBlockingAvailability(sharedProvider, Date.now())) {
+      const eff = getEffectiveHealthState(sharedProvider, true, Date.now());
+      if (eff === 'BILLING_LIMIT_REACHED') {
+        throw new GroqRateLimitError(
+          sharedProvider.lastFailureReason ||
+            'Groq Cloud billing limit reached. Provider suspended until billing is updated.',
+          undefined,
+          true,
+          false,
+          true,
+          'unknown'
+        );
+      }
+      if (eff === 'AUTHENTICATION_FAILED') {
+        throw new GroqAuthError(
+          sharedProvider.lastFailureReason ||
+            'Groq API authentication failed. Please check GROQ_API_KEY.'
+        );
+      }
+    }
+
     const startTime = Date.now();
     // Bounded invocation budget so serverless handlers return structured JSON well before 60s proxy timeouts
     const totalBudgetMs = Math.min(Math.max(request.timeoutMs || 24000, 6000), 38000);
@@ -744,10 +1020,31 @@ export class GroqProvider implements AIProviderAdapter {
       const callPromise: Promise<any> =
         rawCall && typeof rawCall.withResponse === 'function'
           ? rawCall.withResponse().then((wrapped: any) => {
+              const hdrs = wrapped?.response?.headers;
               recordGroqRateLimitHeaders({
                 model,
                 keyLabel: keyFingerprint(apiKey),
-                headers: wrapped?.response?.headers,
+                headers: hdrs,
+              });
+              const readInt = (n: string): number | null => {
+                const raw = typeof hdrs?.get === 'function' ? hdrs.get(n) : hdrs?.[n];
+                if (raw == null) return null;
+                const v = Number(raw);
+                return Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+              };
+              getProviderStateStore().upsertSync({
+                provider: 'groq',
+                modelId: PROVIDER_SCOPE_MODEL,
+                healthState: 'AVAILABLE',
+                quotaStatus: 'AVAILABLE',
+                isSuccess: true,
+                requestsRemaining: readInt('x-ratelimit-remaining-requests'),
+                requestsLimit: readInt('x-ratelimit-limit-requests'),
+                tokensRemaining:
+                  readInt('x-ratelimit-remaining-tokens-day') ??
+                  readInt('x-ratelimit-remaining-tokens'),
+                tokensLimit:
+                  readInt('x-ratelimit-limit-tokens-day') ?? readInt('x-ratelimit-limit-tokens'),
               });
               return wrapped?.data ?? wrapped;
             })
@@ -779,6 +1076,20 @@ export class GroqProvider implements AIProviderAdapter {
           }
           throw new Error('Groq returned an empty response.');
         }
+        getProviderStateStore().upsertSync({
+          provider: 'groq',
+          modelId: PROVIDER_SCOPE_MODEL,
+          healthState: 'AVAILABLE',
+          quotaStatus: 'AVAILABLE',
+          isSuccess: true,
+        });
+        getProviderStateStore().upsertSync({
+          provider: 'groq',
+          modelId: model,
+          healthState: 'AVAILABLE',
+          quotaStatus: 'AVAILABLE',
+          isSuccess: true,
+        });
         return {
           text,
           provider: 'groq' as const,
@@ -872,16 +1183,34 @@ export class GroqProvider implements AIProviderAdapter {
             allCooledAreDailyQuota ||
             soonestInfo.kind === 'daily_quota_exhausted' ||
             soonestCooldownMs >= 60_000;
-          const retrySec = Math.min(Math.max(Math.ceil(soonestCooldownMs / 1000), 3), 3600);
+          const sharedRec = getProviderStateStore().getStateSync('groq', PROVIDER_SCOPE_MODEL);
+          const hasEvidence =
+            sharedRec?.resetAtMs !== null &&
+            sharedRec?.resetAtMs !== undefined &&
+            sharedRec.resetAtMs > Date.now() &&
+            sharedRec.resetEvidence !== 'unknown';
+          const retrySec = hasEvidence
+            ? Math.min(Math.max(Math.ceil((sharedRec!.resetAtMs! - Date.now()) / 1000), 1), 86400)
+            : !isDailyCooldown
+            ? Math.min(Math.max(Math.ceil(soonestCooldownMs / 1000), 3), 3600)
+            : undefined;
           const waitDisplay =
-            retrySec >= 60 ? `${Math.max(1, Math.ceil(retrySec / 60))}m` : `${retrySec}s`;
+            retrySec !== undefined
+              ? retrySec >= 60
+                ? `${Math.max(1, Math.ceil(retrySec / 60))}m`
+                : `${retrySec}s`
+              : null;
           throw new GroqRateLimitError(
             isDailyCooldown
-              ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Automatic failover or retry after reset.`
-              : `Groq Cloud rate limit active across available models. Please retry in ${retrySec}s.`,
+              ? waitDisplay
+                ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Automatic failover or retry after reset.`
+                : 'Groq Cloud daily token quota reached across available models (reset time unknown). Provider suspended until quota resets.'
+              : `Groq Cloud rate limit active across available models. Please retry in ${retrySec || 6}s.`,
             retrySec,
             true,
-            isDailyCooldown
+            isDailyCooldown,
+            false,
+            hasEvidence ? sharedRec!.resetEvidence : 'unknown'
           );
         }
       }
@@ -1004,8 +1333,8 @@ export class GroqProvider implements AIProviderAdapter {
             }
           }
 
-          // 5. 429 Rate limit: record headers/TPD stats, distinguish daily quota vs temporary TPM, respect Retry-After, and avoid flooding exhausted shared quotas
-          if (isRateLimitOrSizeError(activeErr)) {
+          // 5. 402 / Billing limit or 429 Rate limit: distinguish billing limit, daily quota, and temporary TPM
+          if (isGroqBillingLimitError(activeErr) || isRateLimitOrSizeError(activeErr)) {
             sawRateLimit = true;
             const usageCtxErr = aiUsageContextStorage.getStore();
             recordGroqRateLimitHeaders({
@@ -1021,6 +1350,29 @@ export class GroqProvider implements AIProviderAdapter {
               operation: request.operation || usageCtxErr?.operation,
               is429: true,
             });
+            if (isGroqBillingLimitError(activeErr)) {
+              accountRateLimitedKeys.add(apiKey);
+              dailyQuotaKeys.add(apiKey);
+              getProviderStateStore().upsertSync({
+                provider: 'groq',
+                modelId: PROVIDER_SCOPE_MODEL,
+                healthState: 'BILLING_LIMIT_REACHED',
+                quotaStatus: 'EXHAUSTED',
+                cooldownMs: 30 * 60_000,
+                resetAtMs: null,
+                resetEvidence: 'unknown',
+                failureReason: String(activeErr?.message || 'Groq billing limit reached.'),
+                failureCategory: 'billing_limit_reached',
+              });
+              throw new GroqRateLimitError(
+                'Groq Cloud billing limit reached. Provider suspended until billing is updated.',
+                undefined,
+                true,
+                false,
+                true,
+                'unknown'
+              );
+            }
             const waitHint = parseRetryDelayMs(activeErr);
             const isDaily = isGroqDailyQuotaError(activeErr, waitHint);
             if (isDaily) {
@@ -1029,8 +1381,8 @@ export class GroqProvider implements AIProviderAdapter {
             const effectiveCooldownHint = isDaily
               ? Math.max(waitHint, waitHint > 0 ? 60_000 : DEFAULT_DAILY_QUOTA_COOLDOWN_MS)
               : waitHint;
-            if (effectiveCooldownHint > 0) {
-              minSuggestedWaitMs = Math.min(minSuggestedWaitMs, effectiveCooldownHint);
+            if (waitHint > 0) {
+              minSuggestedWaitMs = Math.min(minSuggestedWaitMs, waitHint);
             }
             setModelKeyCooldown(
               apiKey,
@@ -1046,7 +1398,7 @@ export class GroqProvider implements AIProviderAdapter {
               accountRateLimitedKeys.add(apiKey);
               if (isDaily) {
                 dailyQuotaKeys.add(apiKey);
-                setKeyDailyQuotaCooldown(apiKey, effectiveCooldownHint, activeErr);
+                setKeyDailyQuotaCooldown(apiKey, effectiveCooldownHint, activeErr, waitHint > 0);
               }
               if (orderedKeys.every(k => deadKeys.has(k) || accountRateLimitedKeys.has(k))) {
                 break;
@@ -1266,6 +1618,17 @@ export class GroqProvider implements AIProviderAdapter {
 
     if (deadKeys.size >= orderedKeys.length || (sawAuthError && !sawRateLimit && !sawTimeoutError)) {
       const authMsg = 'Groq API authentication failed. Please check GROQ_API_KEY.';
+      getProviderStateStore().upsertSync({
+        provider: 'groq',
+        modelId: PROVIDER_SCOPE_MODEL,
+        healthState: 'AUTHENTICATION_FAILED',
+        quotaStatus: 'UNKNOWN',
+        cooldownMs: INVALID_KEY_TTL_MS,
+        resetAtMs: null,
+        resetEvidence: 'unknown',
+        failureReason: authMsg,
+        failureCategory: 'auth_failed',
+      });
       logGroqDiagnostic('auth_failed', 'AI_PROVIDER_AUTH_FAILED', authMsg);
       throw new GroqAuthError(authMsg);
     }
@@ -1307,7 +1670,8 @@ export class GroqProvider implements AIProviderAdapter {
         }
       }
 
-      const effectiveWaitMs = Number.isFinite(minSuggestedWaitMs)
+      const hasExplicitWaitEvidence = Number.isFinite(minSuggestedWaitMs) && minSuggestedWaitMs > 0;
+      const effectiveWaitMs = hasExplicitWaitEvidence
         ? Number.isFinite(soonestCooledMs)
           ? Math.min(minSuggestedWaitMs, soonestCooledMs)
           : minSuggestedWaitMs
@@ -1316,21 +1680,50 @@ export class GroqProvider implements AIProviderAdapter {
         (countedPairs > 0 && allActivePairsDaily) ||
         (sawDailyQuota && orderedKeys.every(k => deadKeys.has(k) || dailyQuotaKeys.has(k) || accountRateLimitedKeys.has(k))) ||
         (Number.isFinite(effectiveWaitMs) && effectiveWaitMs >= 60_000);
-      const retryAfterSec =
-        Number.isFinite(effectiveWaitMs) && effectiveWaitMs > 0
-          ? Math.min(Math.max(Math.ceil(effectiveWaitMs / 1000), 3), 3600)
-          : isDailyQuotaReset
-          ? Math.round(DEFAULT_DAILY_QUOTA_COOLDOWN_MS / 1000)
-          : 6;
+
+      // Strictly preserve evidence-backed Retry-After; do NOT invent a fake reset window on daily exhaustion
+      const retryAfterSec = hasExplicitWaitEvidence
+        ? Math.min(Math.max(Math.ceil(minSuggestedWaitMs / 1000), 1), 86400)
+        : !isDailyQuotaReset && Number.isFinite(soonestCooledMs) && soonestCooledMs > 0
+        ? Math.min(Math.max(Math.ceil(soonestCooledMs / 1000), 3), 3600)
+        : !isDailyQuotaReset
+        ? 6
+        : undefined;
+
       const waitDisplay =
-        retryAfterSec >= 60
-          ? `${Math.max(1, Math.ceil(retryAfterSec / 60))}m`
-          : `${retryAfterSec}s`;
+        retryAfterSec !== undefined
+          ? retryAfterSec >= 60
+            ? `${Math.max(1, Math.ceil(retryAfterSec / 60))}m`
+            : `${retryAfterSec}s`
+          : null;
+
       const finalMsg = isDailyQuotaReset
-        ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Automatic failover or retry after reset.`
+        ? waitDisplay
+          ? `Groq Cloud daily token quota reached across available models (resets in ~${waitDisplay}). Automatic failover or retry after reset.`
+          : 'Groq Cloud daily token quota reached across available models (reset time unknown). Provider suspended until quota resets.'
         : backupAlreadyAttempted
-        ? `Groq Cloud rate limit reached across primary and secondary models. Please retry in ${retryAfterSec}s.`
-        : `Groq Cloud rate limit reached. Please retry in ${retryAfterSec}s.`;
+        ? `Groq Cloud rate limit reached across primary and secondary models. Please retry in ${retryAfterSec || 6}s.`
+        : `Groq Cloud rate limit reached. Please retry in ${retryAfterSec || 6}s.`;
+
+      // Persist provider-wide exhaustion/cooldown to shared serverless state
+      const cooldownDurationMs = isDailyQuotaReset
+        ? Math.max(
+            hasExplicitWaitEvidence ? minSuggestedWaitMs : DEFAULT_DAILY_QUOTA_COOLDOWN_MS,
+            60_000
+          )
+        : Math.max((retryAfterSec || 6) * 1000, 3000);
+      const nowMs = Date.now();
+      getProviderStateStore().upsertSync({
+        provider: 'groq',
+        modelId: PROVIDER_SCOPE_MODEL,
+        healthState: isDailyQuotaReset ? 'DAILY_QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+        quotaStatus: isDailyQuotaReset ? 'EXHAUSTED' : 'UNKNOWN',
+        cooldownUntilMs: nowMs + cooldownDurationMs,
+        resetAtMs: hasExplicitWaitEvidence ? nowMs + minSuggestedWaitMs : null,
+        resetEvidence: hasExplicitWaitEvidence ? 'provider_header' : 'unknown',
+        failureReason: finalMsg,
+        failureCategory: isDailyQuotaReset ? 'daily_quota_exhausted' : 'rate_limited',
+      });
 
       logGroqDiagnostic(
         isDailyQuotaReset ? 'daily_quota_exhausted' : 'rate_limited',
@@ -1342,7 +1735,9 @@ export class GroqProvider implements AIProviderAdapter {
         finalMsg,
         retryAfterSec,
         backupAlreadyAttempted,
-        isDailyQuotaReset
+        isDailyQuotaReset,
+        false,
+        hasExplicitWaitEvidence ? 'provider_header' : 'unknown'
       );
     }
 

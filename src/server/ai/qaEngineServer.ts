@@ -1084,7 +1084,9 @@ function shouldShortCircuitRemainingItems(err: any, failure: RemediationProvider
   const cat = failure.primaryCategory;
   return (
     cat === 'daily_quota_exhausted' ||
+    cat === 'billing_limit_reached' ||
     cat === 'auth_failed' ||
+    cat === 'configuration_error' ||
     cat === 'model_unavailable' ||
     cat === 'rate_limited'
   );
@@ -1631,6 +1633,7 @@ export async function remediateCourseQualityWithAI(params: {
   model?: string;
   targetItemIds?: string[];
   deadlineMs?: number;
+  abortSignal?: AbortSignal;
 }): Promise<{
   updatedProject: CourseProject;
   changesSummary: string[];
@@ -1638,7 +1641,7 @@ export async function remediateCourseQualityWithAI(params: {
 }> {
   const startTime = Date.now();
   const usageCtx = aiUsageContextStorage.getStore();
-  const externalSignal = usageCtx?.abortSignal;
+  const externalSignal = params.abortSignal || usageCtx?.abortSignal;
   const deadlineMs = Math.min(Math.max(params.deadlineMs || 44_000, 8_000), 48_000);
   const deadline = startTime + deadlineMs;
 

@@ -3,7 +3,9 @@ import {
   GEMINI_DEFAULT_MODEL,
   PRIMARY_GROQ_MODEL,
   SECONDARY_GROQ_MODEL,
+  aiRouter,
   checkKeysConfigured,
+  getThirdProviderConfig,
   getBackupModelForProvider,
   getDefaultModelForProvider,
   getRegisteredModels,
@@ -89,6 +91,7 @@ export function sanitizeErrorMessage(err: any, fallback = 'Request processing fa
     .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
     .replace(/AQ\.[A-Za-z0-9_-]{12,}/g, '[redacted-key]')
     .replace(/sb_[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted-key]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(/\s+at\s+[^\n]+/g, '')
     .replace(/\n+/g, ' ')
@@ -103,7 +106,14 @@ function resolveErrorStatus(err: any): number {
   const code = String(err?.code || '').trim().toUpperCase();
   if (code === 'AI_INVALID_MODEL_CONFIG') return 400;
   if (code === 'AI_SERVER_TIMEOUT') return 504;
-  if (code === 'AI_MODEL_UNAVAILABLE' || code === 'AI_PROVIDER_AUTH_FAILED') return 502;
+  if (code === 'AI_BILLING_LIMIT_REACHED' || code === 'AI_DAILY_QUOTA_EXHAUSTED') return 429;
+  if (
+    code === 'AI_MODEL_UNAVAILABLE' ||
+    code === 'AI_PROVIDER_AUTH_FAILED' ||
+    code === 'AI_PROVIDER_CONFIG_ERROR'
+  ) {
+    return 502;
+  }
   const msg = String(err?.message || '').toLowerCase();
   if (msg.includes('exceeds the 4.5 mb') || msg.includes('payload too large')) return 413;
   if (msg.includes('missing') || msg.includes('invalid request') || msg.includes('unsupported file')) return 400;
@@ -141,6 +151,17 @@ function sendAiError(
     });
   }
 
+  if (code === 'AI_PROVIDER_CONFIG_ERROR') {
+    return res.status(502).json({
+      success: false,
+      code: 'AI_PROVIDER_CONFIG_ERROR',
+      retryable: false,
+      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted ?? true),
+      error: sanitizeErrorMessage(err, 'AI provider configuration is invalid or incomplete.'),
+      ...extra,
+    });
+  }
+
   if (err?.name === 'GroqModelUnavailableError' || code === 'AI_MODEL_UNAVAILABLE') {
     return res.status(502).json({
       success: false,
@@ -157,7 +178,7 @@ function sendAiError(
       success: false,
       code: 'AI_PROVIDER_AUTH_FAILED',
       retryable: false,
-      error: sanitizeErrorMessage(err, 'AI provider authentication failed. Please check configured Groq API keys.'),
+      error: sanitizeErrorMessage(err, 'AI provider authentication failed. Please check configured server API keys.'),
       ...extra,
     });
   }
@@ -165,7 +186,7 @@ function sendAiError(
   if (err?.name === 'AIUnavailableError' || code === 'AI_BOTH_PROVIDERS_UNAVAILABLE') {
     const retryAfter =
       typeof err?.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
-        ? Math.min(Math.round(err.retryAfterSeconds), 3600)
+        ? Math.min(Math.round(err.retryAfterSeconds), 86400)
         : undefined;
     if (retryAfter) {
       res.setHeader('Retry-After', String(retryAfter));
@@ -173,7 +194,7 @@ function sendAiError(
     return res.status(status).json({
       success: false,
       code: 'AI_BOTH_PROVIDERS_UNAVAILABLE',
-      retryable: Boolean(err?.retryable ?? true),
+      retryable: Boolean(err?.retryable ?? false),
       backupAlreadyAttempted: true,
       ...(retryAfter ? { providerRetryAfterSeconds: retryAfter } : {}),
       ...(err?.primaryProvider || err?.backupProvider
@@ -193,7 +214,7 @@ function sendAiError(
             },
           }
         : {}),
-      error: sanitizeErrorMessage(err, 'Both primary and backup AI providers are unavailable.'),
+      error: sanitizeErrorMessage(err, 'All configured AI providers are currently unavailable. Existing course content was preserved.'),
       ...extra,
     });
   }
@@ -209,6 +230,20 @@ function sendAiError(
     });
   }
 
+  if (code === 'AI_BILLING_LIMIT_REACHED') {
+    return res.status(429).json({
+      success: false,
+      code: 'AI_BILLING_LIMIT_REACHED',
+      retryable: false,
+      backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted ?? true),
+      error: sanitizeErrorMessage(
+        err,
+        'AI provider billing or credit limit has been reached. Existing course content was preserved.'
+      ),
+      ...extra,
+    });
+  }
+
   const retryAfterRaw = Number(err?.retryAfterSeconds);
   if (
     status === 429 ||
@@ -217,18 +252,18 @@ function sendAiError(
     code === 'AI_DAILY_QUOTA_EXHAUSTED'
   ) {
     const isDailyQuota = code === 'AI_DAILY_QUOTA_EXHAUSTED';
-    const providerRetryAfterSeconds =
-      Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
-        ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 3600)
-        : isDailyQuota
-        ? 600
-        : 6;
-    res.setHeader('Retry-After', String(providerRetryAfterSeconds));
+    const hasVerifiedRetryAfter = Number.isFinite(retryAfterRaw) && retryAfterRaw > 0;
+    const providerRetryAfterSeconds = hasVerifiedRetryAfter
+      ? Math.min(Math.max(Math.round(retryAfterRaw), 2), 86400)
+      : undefined;
+    if (providerRetryAfterSeconds) {
+      res.setHeader('Retry-After', String(providerRetryAfterSeconds));
+    }
     return res.status(429).json({
       success: false,
       code: isDailyQuota ? 'AI_DAILY_QUOTA_EXHAUSTED' : 'AI_PROVIDER_RATE_LIMIT',
       retryable: !isDailyQuota,
-      providerRetryAfterSeconds,
+      ...(providerRetryAfterSeconds ? { providerRetryAfterSeconds } : {}),
       backupAlreadyAttempted: Boolean(err?.backupAlreadyAttempted ?? isDailyQuota),
       error: sanitizeErrorMessage(err, fallbackMessage),
       ...extra,
@@ -981,6 +1016,7 @@ export function createApiRouter(options?: {
     } catch {
       geminiModel = GEMINI_DEFAULT_MODEL;
     }
+    const thirdCfg = getThirdProviderConfig();
     const geminiConfigured = Boolean(keys.gemini);
     const models = [
       ...(geminiConfigured ? getRegisteredModels('gemini') : []),
@@ -992,7 +1028,9 @@ export function createApiRouter(options?: {
           ? [{ id: 'gemini', name: 'Google Gemini Flash (Primary)', isConfigured: true, keyCount: 1 }]
           : []),
         { id: 'groq', name: 'Groq Cloud (Secondary & Lightweight)', isConfigured: keys.groq, keyCount: keys.groqKeyCount },
-        ...(keys.openai ? [{ id: 'openai', name: 'OpenAI-Compatible (Fallback)', isConfigured: true, keyCount: 1 }] : []),
+        ...(keys.openai
+          ? [{ id: 'openai', name: `${thirdCfg.displayName} (Optional Fallback)`, isConfigured: true, keyCount: 1 }]
+          : []),
       ],
       models,
       keysConfigured: keys,
@@ -1050,18 +1088,41 @@ export function createApiRouter(options?: {
     routeDeadlineMs: options?.aiRouteDeadlineMs,
   });
 
-  router.get('/v2/ai/usage-stats', requireTenantAuth, (req: AuthenticatedRequest, res) => {
+  router.get('/v2/ai/provider-status', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
+    const activeConcurrency = concurrencyManager.getSnapshot(
+      req.tenantAuth?.companyId,
+      req.tenantAuth?.userId
+    );
+    const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+    const orchestration = await aiRouter.getOrchestrationStatus(
+      activeConcurrency.companyActive,
+      forceRefresh
+    );
+    return res.json({
+      success: true,
+      orchestration,
+      activeConcurrency,
+    });
+  });
+
+  router.get('/v2/ai/usage-stats', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
     const warnPct = Number(req.query?.warningPercent);
     const elevPct = Number(req.query?.elevatedPercent);
     const critPct = Number(req.query?.criticalPercent);
+    const activeConcurrency = concurrencyManager.getSnapshot(
+      req.tenantAuth?.companyId,
+      req.tenantAuth?.userId
+    );
+    const providerOrchestration = await aiRouter.getOrchestrationStatus(
+      activeConcurrency.companyActive,
+      req.query?.refresh === '1' || req.query?.refresh === 'true'
+    );
     const report = getAiUsageStats(req.tenantAuth?.companyId, {
       ...(Number.isFinite(warnPct) && warnPct > 0 ? { warningPercent: warnPct } : {}),
       ...(Number.isFinite(elevPct) && elevPct > 0 ? { elevatedPercent: elevPct } : {}),
       ...(Number.isFinite(critPct) && critPct > 0 ? { criticalPercent: critPct } : {}),
-      activeConcurrency: concurrencyManager.getSnapshot(
-        req.tenantAuth?.companyId,
-        req.tenantAuth?.userId
-      ),
+      activeConcurrency,
+      providerOrchestration,
     });
     return res.json({ success: true, ...report });
   });

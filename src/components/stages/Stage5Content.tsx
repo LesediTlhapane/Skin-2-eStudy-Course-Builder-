@@ -426,6 +426,9 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         attempt.res.status === 429 &&
         attempt.data?.retryable !== false &&
         attempt.data?.code !== 'AI_DAILY_QUOTA_EXHAUSTED' &&
+        attempt.data?.code !== 'AI_BILLING_LIMIT_REACHED' &&
+        attempt.data?.code !== 'AI_BOTH_PROVIDERS_UNAVAILABLE' &&
+        attempt.data?.code !== 'AI_PROVIDER_CONFIG_ERROR' &&
         attempt.data?.code !== 'AI_CONCURRENCY_LIMIT'
       ) {
         const waitSec = Number(attempt.data?.providerRetryAfterSeconds || 0);

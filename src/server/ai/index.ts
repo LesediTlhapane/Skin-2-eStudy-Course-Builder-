@@ -1,4 +1,12 @@
-export { aiRouter } from './aiRouter.js';
+export { aiRouter, createAIRouter } from './aiRouter.js';
+export { getThirdProviderConfig } from './backupProvider.js';
+export {
+  MemoryProviderStateStore,
+  SupabaseProviderStateStore,
+  getProviderStateStore,
+  resetProviderStateStoreForTest,
+  setProviderStateStoreForTest,
+} from './providerStateStore.js';
 export {
   GEMINI_DEFAULT_MODEL,
   PRIMARY_GROQ_MODEL,

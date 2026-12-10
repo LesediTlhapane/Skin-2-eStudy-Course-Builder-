@@ -1345,7 +1345,7 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                     disabled={refreshingStats}
                     onClick={() => {
                       setRefreshingStats(true);
-                      void fetchAiUsageStats()
+                      void fetchAiUsageStats({ refresh: true })
                         .then(s => {
                           if (s) setLiveStats(s);
                         })
@@ -1357,6 +1357,50 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                     <span>Refresh</span>
                   </button>
                 </div>
+
+                {/* Contextual AI Provider Orchestration Banner */}
+                {liveStats?.providerOrchestration && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+                      liveStats.providerOrchestration.allProvidersUnavailable
+                        ? 'bg-red-50 border-red-300 text-red-950'
+                        : liveStats.providerOrchestration.failoverActive
+                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold">
+                        {liveStats.providerOrchestration.allProvidersUnavailable
+                          ? 'All AI Providers Currently Unavailable'
+                          : liveStats.providerOrchestration.failoverActive
+                          ? 'Automatic Failover Active'
+                          : 'AI Provider Orchestration Healthy'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] font-semibold">
+                        <span>
+                          Active AI Operations:{' '}
+                          {liveStats.activeConcurrency
+                            ? `${liveStats.activeConcurrency.userActive} you / ${liveStats.activeConcurrency.companyActive} workspace`
+                            : liveStats.providerOrchestration.activeOperationsCount}
+                        </span>
+                        <span className="opacity-70">·</span>
+                        <span>
+                          State Store:{' '}
+                          {liveStats.providerOrchestration.stateStoreMode === 'supabase'
+                            ? 'Shared (Supabase)'
+                            : 'Local Memory'}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-[11px] leading-snug">
+                      {liveStats.providerOrchestration.statusBanner}
+                    </p>
+                    <div className="text-[10px] opacity-85">
+                      Failover Status: {liveStats.providerOrchestration.failoverSummary}
+                    </div>
+                  </div>
+                )}
 
                 {liveStats && liveStats.thresholds.alerts.length > 0 && (
                   <div className="space-y-1.5">
@@ -1426,14 +1470,16 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       </div>
                       <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
                         <div className="text-[10px] text-slate-500 flex items-center justify-between">
-                          <span>Cache / 499 Saved</span>
-                          <span className="font-semibold text-emerald-700">Measured</span>
+                          <span>Active AI Operations</span>
+                          <span className="font-semibold text-emerald-700">Live</span>
                         </div>
                         <div className="text-base font-bold text-primary tabular-nums mt-0.5">
-                          {liveStats.idempotencyCacheHitsToday} hits
+                          {liveStats.activeConcurrency
+                            ? `${liveStats.activeConcurrency.userActive} / ${liveStats.activeConcurrency.maxPerUser}`
+                            : `${liveStats.providerOrchestration?.activeOperationsCount ?? 0}`}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          {liveStats.responseCacheHitsToday || 0} content cache · {liveStats.disconnectRecoveries499Today} 499s
+                          {liveStats.idempotencyCacheHitsToday} cache hits · {liveStats.disconnectRecoveries499Today} 499s
                         </div>
                       </div>
                       <div className="p-3 bg-surface border border-slate-200 border-t-2 border-t-accent rounded-lg">
@@ -1444,13 +1490,13 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                               ? 'Header-Reported'
                               : liveStats.dataProvenance.tpdPercent === 'estimated'
                               ? 'Estimated'
-                              : 'Pending'}
+                              : 'Unknown'}
                           </span>
                         </div>
                         <div className="text-base font-bold text-primary tabular-nums mt-0.5">
                           {liveStats.thresholds.utilizationPercent !== null
                             ? `${liveStats.thresholds.utilizationPercent}%`
-                            : 'N/A'}
+                            : 'Unknown'}
                         </div>
                         <div className="text-[10px] text-slate-500">
                           Alerts: {liveStats.thresholds.warningPercent}% /{' '}
@@ -1460,55 +1506,198 @@ export const CompanySettingsModal: React.FC<CompanySettingsModalProps> = ({
                       </div>
                     </div>
 
-                    {/* Live Provider Health & Cooldown Status */}
-                    {Array.isArray(liveStats.providerCooldowns) && liveStats.providerCooldowns.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <h4 className="text-xs font-bold text-primary">
-                            Provider Health &amp; Cooldown Status
-                          </h4>
-                          <span className="text-[10px] text-slate-500">
-                            Automatic failover active between configured providers
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                          {liveStats.providerCooldowns.map(cd => (
-                            <div
-                              key={cd.provider}
-                              className="px-3 py-2 border border-slate-200 rounded-lg bg-white flex items-center justify-between gap-2"
-                            >
-                              <div>
-                                <div className="font-semibold text-primary capitalize">
-                                  {cd.provider === 'gemini'
-                                    ? 'Google Gemini Flash (Primary)'
-                                    : 'Groq Cloud (Secondary)'}
-                                </div>
-                                {cd.message && (
-                                  <div className="text-[10px] text-slate-500 truncate max-w-[240px]">
-                                    {cd.message}
+                    {/* Live AI Provider Health, Quota, Cooldown & Reset Monitor */}
+                    {(() => {
+                      const providersList =
+                        liveStats.providerOrchestration?.providers &&
+                        liveStats.providerOrchestration.providers.length > 0
+                          ? liveStats.providerOrchestration.providers
+                          : liveStats.providerCooldowns || [];
+                      if (providersList.length === 0) return null;
+
+                      const formatTimestamp = (iso?: string | null): string => {
+                        if (!iso) return 'None yet';
+                        const d = new Date(iso);
+                        if (Number.isNaN(d.getTime())) return 'Unknown';
+                        return d.toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        });
+                      };
+
+                      const formatResetTime = (
+                        resetAt?: string | null,
+                        evidence?: string
+                      ): string => {
+                        if (!resetAt || evidence === 'unknown') return 'Unknown';
+                        const d = new Date(resetAt);
+                        if (Number.isNaN(d.getTime())) return 'Unknown';
+                        return d.toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                      };
+
+                      const healthBadgeClass = (state?: string, status?: string): string => {
+                        if (state === 'AVAILABLE' || status === 'healthy') {
+                          return 'bg-emerald-50 text-emerald-800 border border-emerald-200';
+                        }
+                        if (status === 'unconfigured') {
+                          return 'bg-slate-100 text-slate-600 border border-slate-200';
+                        }
+                        if (
+                          state === 'BILLING_LIMIT_REACHED' ||
+                          state === 'AUTHENTICATION_FAILED' ||
+                          state === 'CONFIGURATION_ERROR'
+                        ) {
+                          return 'bg-red-50 text-red-900 border border-red-300';
+                        }
+                        return 'bg-amber-50 text-amber-900 border border-amber-300';
+                      };
+
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold text-primary">
+                              AI Provider Status, Quota &amp; Circuit Breakers
+                            </h4>
+                            <span className="text-[10px] text-slate-500">
+                              Reset times shown only when reported by the provider (otherwise &ldquo;Unknown&rdquo;)
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2.5 text-xs">
+                            {providersList.map(cd => {
+                              const label =
+                                cd.displayName ||
+                                (cd.provider === 'gemini'
+                                  ? 'Google Gemini Flash (Primary)'
+                                  : cd.provider === 'groq'
+                                  ? 'Groq Cloud (Secondary)'
+                                  : 'Optional Third Provider');
+                              const stateLabel =
+                                cd.status === 'unconfigured'
+                                  ? 'NOT CONFIGURED'
+                                  : cd.healthState ||
+                                    (cd.status === 'healthy'
+                                      ? 'AVAILABLE'
+                                      : cd.status.toUpperCase());
+                              const quotaLabel =
+                                cd.quotaStatus === 'AVAILABLE'
+                                  ? 'Available'
+                                  : cd.quotaStatus === 'EXHAUSTED'
+                                  ? 'Exhausted'
+                                  : 'Unknown';
+                              const resetDisplay = formatResetTime(cd.resetAt, cd.resetEvidence);
+
+                              return (
+                                <div
+                                  key={cd.provider}
+                                  className="p-3 border border-slate-200 rounded-lg bg-white space-y-2"
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div>
+                                      <div className="font-semibold text-primary">{label}</div>
+                                      <div className="text-[10px] text-slate-500">
+                                        Active Model:{' '}
+                                        <span className="font-mono text-slate-700">
+                                          {cd.activeModel || 'Not configured'}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase whitespace-nowrap ${healthBadgeClass(
+                                        cd.healthState,
+                                        cd.status
+                                      )}`}
+                                    >
+                                      {stateLabel.replace(/_/g, ' ')}
+                                    </span>
                                   </div>
-                                )}
-                              </div>
-                              <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase whitespace-nowrap ${
-                                  cd.status === 'healthy'
-                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                    : cd.status === 'unconfigured'
-                                    ? 'bg-slate-100 text-slate-600 border border-slate-200'
-                                    : 'bg-amber-50 text-amber-900 border border-amber-300'
-                                }`}
-                              >
-                                {cd.status === 'healthy'
-                                  ? 'Healthy'
-                                  : cd.status === 'unconfigured'
-                                  ? 'Not Configured'
-                                  : `${cd.status.replace(/_/g, ' ')} (${cd.cooldownRemainingSeconds}s)`}
-                              </span>
-                            </div>
-                          ))}
+
+                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 border-t border-slate-100 text-[11px]">
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Quota Status</div>
+                                      <div
+                                        className={`font-semibold ${
+                                          quotaLabel === 'Exhausted'
+                                            ? 'text-red-700'
+                                            : quotaLabel === 'Available'
+                                            ? 'text-emerald-700'
+                                            : 'text-slate-700'
+                                        }`}
+                                      >
+                                        {quotaLabel}
+                                        {cd.tokensRemaining != null && cd.tokensLimit != null && (
+                                          <span className="font-normal text-[10px] text-slate-500 ml-1">
+                                            ({cd.tokensRemaining.toLocaleString()}/{cd.tokensLimit.toLocaleString()} tok)
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Cooldown</div>
+                                      <div className="font-semibold text-slate-700 tabular-nums">
+                                        {cd.cooldownRemainingSeconds > 0
+                                          ? cd.cooldownRemainingSeconds >= 60
+                                            ? `${Math.ceil(cd.cooldownRemainingSeconds / 60)}m (${cd.cooldownRemainingSeconds}s)`
+                                            : `${cd.cooldownRemainingSeconds}s`
+                                          : 'None'}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Reset Time</div>
+                                      <div className="font-semibold text-slate-700">
+                                        {resetDisplay}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Last Success</div>
+                                      <div className="font-semibold text-slate-700 tabular-nums">
+                                        {formatTimestamp(cd.lastSuccessAt)}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {(cd.lastFailureAt || cd.lastFailureReason || cd.message) && (
+                                    <div className="text-[10px] text-slate-600 bg-slate-50 border border-slate-100 rounded px-2 py-1.5">
+                                      {cd.lastFailureAt && (
+                                        <span className="font-semibold text-slate-700 mr-1.5">
+                                          Last Failure ({formatTimestamp(cd.lastFailureAt)}):
+                                        </span>
+                                      )}
+                                      <span>{cd.lastFailureReason || cd.message}</span>
+                                    </div>
+                                  )}
+
+                                  {Array.isArray(cd.models) && cd.models.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                      {cd.models.map(m => (
+                                        <span
+                                          key={m.model}
+                                          className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                            m.healthState === 'AVAILABLE'
+                                              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                                          }`}
+                                        >
+                                          {m.model}: {m.healthState.replace(/_/g, ' ')}
+                                          {m.cooldownRemainingSeconds > 0
+                                            ? ` (${m.cooldownRemainingSeconds}s)`
+                                            : ''}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {/* Per-Provider Usage Breakdown */}
                     {liveStats.byProvider && Object.keys(liveStats.byProvider).length > 0 && (

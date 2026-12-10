@@ -1,4 +1,10 @@
-import type { AiUsageStatsReport, AssessmentItem, CourseProject, SourceDocument } from '../types';
+import type {
+  AiProviderOrchestrationStatus,
+  AiUsageStatsReport,
+  AssessmentItem,
+  CourseProject,
+  SourceDocument,
+} from '../types';
 
 let authGetters: {
   getAccessToken: () => string | null;
@@ -61,8 +67,10 @@ export type AiFailureCategory =
   | 'concurrency_limit'
   | 'app_rate_limit'
   | 'invalid_model_config'
+  | 'configuration_error'
   | 'model_unavailable'
   | 'ai_provider_auth'
+  | 'billing_limit_reached'
   | 'both_providers_unavailable'
   | 'provider_capacity'
   | 'timeout'
@@ -165,8 +173,10 @@ export function classifyAiFailure(
   if (code === 'AUTH_SERVICE_UNAVAILABLE') return 'auth_service_unavailable';
   if (code === 'AI_CONCURRENCY_LIMIT') return 'concurrency_limit';
   if (code === 'AI_INVALID_MODEL_CONFIG') return 'invalid_model_config';
+  if (code === 'AI_PROVIDER_CONFIG_ERROR') return 'configuration_error';
   if (code === 'AI_MODEL_UNAVAILABLE') return 'model_unavailable';
   if (code === 'AI_PROVIDER_AUTH_FAILED') return 'ai_provider_auth';
+  if (code === 'AI_BILLING_LIMIT_REACHED') return 'billing_limit_reached';
   if (code === 'AI_BOTH_PROVIDERS_UNAVAILABLE') return 'both_providers_unavailable';
   if (code === 'AI_SERVER_TIMEOUT') return 'timeout';
   if (code === 'APP_RATE_LIMIT') return 'app_rate_limit';
@@ -218,7 +228,12 @@ export function formatAiErrorMessage(
   if (category === 'invalid_model_config') {
     return rawError
       ? `Invalid AI model configuration: ${rawError}${partialSuffix}`
-      : `Invalid AI model configuration. Select a supported model (openai/gpt-oss-120b or openai/gpt-oss-20b) before retrying.${partialSuffix}`;
+      : `Invalid AI model configuration. Select a supported model before retrying.${partialSuffix}`;
+  }
+  if (category === 'configuration_error') {
+    return rawError
+      ? `AI provider configuration error: ${rawError}${partialSuffix}`
+      : `AI provider configuration is invalid or incomplete. Check server environment variables.${partialSuffix}`;
   }
   if (category === 'model_unavailable') {
     return rawError
@@ -231,17 +246,22 @@ export function formatAiErrorMessage(
       `AI provider authentication failed. Verify configured server API keys.${partialSuffix}`
     );
   }
+  if (category === 'billing_limit_reached') {
+    return rawError
+      ? `AI provider billing or credit limit reached: ${rawError}${partialSuffix}`
+      : `AI provider billing or credit limit has been reached. Update provider billing or enable a healthy backup provider.${partialSuffix}`;
+  }
   if (category === 'both_providers_unavailable') {
     const waitSec = Number(data?.providerRetryAfterSeconds);
     const waitNote =
       Number.isFinite(waitSec) && waitSec > 0
         ? waitSec >= 60
-          ? ` Retry available in ~${Math.ceil(waitSec / 60)}m.`
-          : ` Retry available in ~${Math.ceil(waitSec)}s.`
-        : ' You can retry failed items once a provider is available.';
+          ? ` Next verified retry window in ~${Math.ceil(waitSec / 60)}m.`
+          : ` Next verified retry window in ~${Math.ceil(waitSec)}s.`
+        : ' Reset time is currently unknown — deterministic editing, validation, and export remain available, and you can retry failed items once a provider recovers.';
     return rawError
       ? `Primary and backup AI providers are currently unavailable: ${rawError}${waitNote}${partialSuffix}`
-      : `Both primary and backup AI providers are currently unavailable.${waitNote}${partialSuffix}`;
+      : `Primary and backup AI providers are currently unavailable.${waitNote}${partialSuffix}`;
   }
   if (category === 'concurrency_limit') {
     return (
@@ -415,13 +435,16 @@ export async function apiFetchWithAiBackup<T = any>(
     const serverAlreadyExhaustedBackup =
       Boolean(firstData?.backupAlreadyAttempted) ||
       Boolean(firstData?.remediationReport) ||
-      responseCode === 'AI_BOTH_PROVIDERS_UNAVAILABLE';
+      responseCode === 'AI_BOTH_PROVIDERS_UNAVAILABLE' ||
+      responseCode === 'AI_BILLING_LIMIT_REACHED' ||
+      responseCode === 'AI_PROVIDER_CONFIG_ERROR';
     const retryWaitTooLong =
       firstRes?.status === 429 && Number(firstData?.providerRetryAfterSeconds || 0) > 15;
     const isDailyQuotaExhausted =
       (firstRes?.status === 429 || firstRes?.status === 503) &&
       (responseCode === 'AI_DAILY_QUOTA_EXHAUSTED' ||
-        /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota)\b/i.test(
+        responseCode === 'AI_BILLING_LIMIT_REACHED' ||
+        /\b(?:tokens\s+per\s+day|TPD|daily\s+(?:token\s+)?quota|billing\s+limit|credit\s+balance)\b/i.test(
           String(firstData?.error || '')
         ));
 
@@ -681,17 +704,34 @@ export async function fetchAiUsageStats(thresholds?: {
   warningPercent?: number;
   elevatedPercent?: number;
   criticalPercent?: number;
+  refresh?: boolean;
 }): Promise<AiUsageStatsReport | null> {
   try {
     const params = new URLSearchParams();
     if (thresholds?.warningPercent) params.set('warningPercent', String(thresholds.warningPercent));
     if (thresholds?.elevatedPercent) params.set('elevatedPercent', String(thresholds.elevatedPercent));
     if (thresholds?.criticalPercent) params.set('criticalPercent', String(thresholds.criticalPercent));
+    if (thresholds?.refresh) params.set('refresh', '1');
     const qs = params.toString();
     const res = await apiFetch(`/api/v2/ai/usage-stats${qs ? `?${qs}` : ''}`);
     if (!res.ok) return null;
     const data = await parseApiJson<any>(res);
     return data?.success ? (data as AiUsageStatsReport) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAiProviderStatus(
+  refresh = false
+): Promise<AiProviderOrchestrationStatus | null> {
+  try {
+    const res = await apiFetch(`/api/v2/ai/provider-status${refresh ? '?refresh=1' : ''}`);
+    if (!res.ok) return null;
+    const data = await parseApiJson<any>(res);
+    return data?.success && data?.orchestration
+      ? (data.orchestration as AiProviderOrchestrationStatus)
+      : null;
   } catch {
     return null;
   }

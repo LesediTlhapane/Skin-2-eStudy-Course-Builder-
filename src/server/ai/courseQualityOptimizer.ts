@@ -104,7 +104,7 @@ function isSafeOptimizerText(candidate: string | undefined, minChars = 20): bool
 function buildProviderFailure(err: any, fallbackProvider: AIProvider = 'gemini'): RemediationProviderFailure {
   const info = classifyProviderError(err);
   const prov: AIProvider =
-    err?.provider === 'gemini' || err?.provider === 'groq'
+    err?.provider === 'gemini' || err?.provider === 'groq' || err?.provider === 'openai'
       ? err.provider
       : fallbackProvider;
   return {
@@ -123,7 +123,9 @@ function shouldShortCircuitAi(err: any, failure: RemediationProviderFailure): bo
   if (err instanceof AIUnavailableError || failure.bothProvidersUnavailable) return true;
   return (
     failure.primaryCategory === 'daily_quota_exhausted' ||
+    failure.primaryCategory === 'billing_limit_reached' ||
     failure.primaryCategory === 'auth_failed' ||
+    failure.primaryCategory === 'configuration_error' ||
     failure.primaryCategory === 'model_unavailable' ||
     failure.primaryCategory === 'rate_limited'
   );
