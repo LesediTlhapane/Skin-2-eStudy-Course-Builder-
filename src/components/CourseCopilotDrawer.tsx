@@ -35,6 +35,10 @@ import {
   type ApplyProposalResult,
 } from '../utils/copilotApply';
 import { runStructuralAndConsistencyAudit } from '../utils/courseValidation';
+import {
+  applyRegeneratedStage5ItemToProject,
+  getRemainingBlockersForStage5Target,
+} from '../utils/stage5QuickFixes';
 
 interface CourseCopilotDrawerProps {
   isOpen: boolean;
@@ -154,6 +158,26 @@ function findStage5Target(
     }
   }
   return null;
+}
+
+function findStage4AssessmentTarget(
+  project: CourseProject,
+  prop: CopilotProposedChange
+): { assessmentId: string; title: string } | null {
+  if (prop.targetType !== 'assessment_item') return null;
+  const items = project.assessments?.items || [];
+  const tid = (prop.targetId || '').trim().toLowerCase();
+  const titleNorm = prop.title.trim().toLowerCase();
+  const issueId = String(prop.patchPayload?.issueId || '');
+  const idFromIssue = issueId.match(/(?:ass|assessment)[-_](.+)$/i)?.[1]?.toLowerCase();
+
+  const hit = items.find(
+    a =>
+      (tid && (a.id.toLowerCase() === tid || a.title.toLowerCase() === tid)) ||
+      (idFromIssue && a.id.toLowerCase() === idFromIssue) ||
+      (a.title.length >= 5 && titleNorm.includes(a.title.toLowerCase()))
+  );
+  return hit ? { assessmentId: hit.id, title: hit.title } : null;
 }
 
 function detectStageHintInText(text: string): { stage: WorkflowStage; moduleNumber?: number; label: string } | null {
@@ -525,8 +549,10 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
     msgId: string,
     prop: CopilotProposedChange
   ) => {
-    const target = findStage5Target(project, prop);
-    if (!target) return;
+    const stage5Target = findStage5Target(project, prop);
+    const stage4Target = !stage5Target ? findStage4AssessmentTarget(project, prop) : null;
+    if (!stage5Target && !stage4Target) return;
+
     setRegenProposalId(prop.id);
     setProposalFeedback(prev => {
       const next = { ...prev };
@@ -534,6 +560,67 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       return next;
     });
     try {
+      if (stage4Target) {
+        const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
+          '/api/v2/assessments/repair-item',
+          {
+            project: compactProjectForApi(project),
+            assessmentId: stage4Target.assessmentId,
+            instruction: `${prop.title}. ${prop.rationale}\nTarget guidance: ${prop.afterPreview}`,
+            forceRegenerate: true,
+            provider: selectedProvider,
+            model: selectedModel,
+          }
+        );
+        if (!res.ok || !data?.success || !data?.item) {
+          throw new Error(
+            formatAiErrorMessage(res, data, usedBackupModel, 'Assessment item repair failed.')
+          );
+        }
+        const nextProject: CourseProject = {
+          ...project,
+          assessments: {
+            ...project.assessments,
+            items: (project.assessments?.items || []).map(it =>
+              it.id === stage4Target.assessmentId ? { ...it, ...data.item, id: it.id } : it
+            ),
+            approval: { approved: false },
+          },
+        };
+        onApplyProjectUpdate?.(nextProject, `Repaired assessment "${stage4Target.title}" via Copilot`);
+        const postAudit = runStructuralAndConsistencyAudit(nextProject);
+        const issueId = String(prop.patchPayload?.issueId || '');
+        const remainingForItem = postAudit.blockingErrors.filter(
+          b =>
+            (issueId && b.id === issueId) ||
+            b.id.endsWith(`-${stage4Target.assessmentId}`)
+        );
+        if (remainingForItem.length === 0) {
+          updateProposalStatus(msgId, prop.id, 'accepted');
+          setProposalFeedback(prev => ({
+            ...prev,
+            [prop.id]: {
+              ok: true,
+              message: `Repaired assessment "${stage4Target.title}" with ${
+                usedBackupModel ? 'backup AI model' : 'AI'
+              } and cleared the critical blocker.`,
+            },
+          }));
+        } else {
+          setProposalFeedback(prev => ({
+            ...prev,
+            [prop.id]: {
+              ok: false,
+              message: `Assessment was updated, but still needs attention: ${remainingForItem
+                .map(b => b.description)
+                .join(' | ')} Click "Regenerate with AI" again or edit directly in Stage 4.`,
+            },
+          }));
+        }
+        return;
+      }
+
+      const target = stage5Target!;
       const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
         '/api/v2/content/regenerate',
         {
@@ -542,6 +629,8 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           moduleId: target.moduleId,
           targetId: target.targetId,
           instruction: `${prop.title}. ${prop.rationale}\nTarget guidance: ${prop.afterPreview}`,
+          forceRegenerate: true,
+          ensureBlockerClearance: true,
           provider: selectedProvider,
           model: selectedModel,
         }
@@ -551,6 +640,14 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           formatAiErrorMessage(res, data, usedBackupModel, 'Section regeneration failed.')
         );
       }
+
+      const nextProject = applyRegeneratedStage5ItemToProject(project, {
+        targetType: target.targetType,
+        moduleId: target.moduleId,
+        targetId: target.targetId,
+        updatedItem: data.updatedItem,
+      });
+
       onApplyRegeneratedSection({
         targetType: target.targetType,
         moduleId: target.moduleId,
@@ -558,16 +655,43 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
         updatedItem: data.updatedItem,
         title: prop.title,
       });
-      updateProposalStatus(msgId, prop.id, 'accepted');
-      setProposalFeedback(prev => ({
-        ...prev,
-        [prop.id]: {
-          ok: true,
-          message: `Regenerated ${target.targetType.replace('_', ' ')} in Stage 5 · Module ${target.moduleNumber} with ${
-            usedBackupModel ? 'backup AI model' : 'AI'
-          }.`,
-        },
-      }));
+
+      const remainingForTarget = getRemainingBlockersForStage5Target(nextProject, {
+        targetType: target.targetType,
+        moduleId: target.moduleId,
+        targetId: target.targetId,
+      });
+      const targetedIssueId = String(prop.patchPayload?.issueId || '');
+      const targetedIssueStillPresent = targetedIssueId
+        ? runStructuralAndConsistencyAudit(nextProject).blockingErrors.some(
+            b => b.id === targetedIssueId
+          )
+        : false;
+
+      if (remainingForTarget.length === 0 && !targetedIssueStillPresent) {
+        updateProposalStatus(msgId, prop.id, 'accepted');
+        setProposalFeedback(prev => ({
+          ...prev,
+          [prop.id]: {
+            ok: true,
+            message: `Regenerated ${target.targetType.replace('_', ' ')} in Stage 5 · Module ${target.moduleNumber} with ${
+              usedBackupModel ? 'backup AI model' : 'AI'
+            } and cleared critical blocker(s).`,
+          },
+        }));
+      } else {
+        const remainingReasons =
+          remainingForTarget.length > 0
+            ? remainingForTarget.map(b => b.description).join(' | ')
+            : 'The underlying critical check is still flagged.';
+        setProposalFeedback(prev => ({
+          ...prev,
+          [prop.id]: {
+            ok: false,
+            message: `Regenerated content was saved, but still needs attention: ${remainingReasons} Click "Regenerate with AI" again or edit directly in Stage 5.`,
+          },
+        }));
+      }
     } catch (err: any) {
       setProposalFeedback(prev => ({
         ...prev,
@@ -754,6 +878,8 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
                   {msg.proposedChanges.map(prop => {
                     const loc = resolveProposalTargetLocation(project, prop);
                     const stage5Target = findStage5Target(project, prop);
+                    const stage4Target = !stage5Target ? findStage4AssessmentTarget(project, prop) : null;
+                    const canRegenerate = Boolean(stage5Target || (stage4Target && onApplyProjectUpdate));
                     const fb = proposalFeedback[prop.id];
                     const isRegenBusy = regenProposalId === prop.id;
                     const isActionOnlyCard = Boolean(prop.patchPayload?._actionOnly);
@@ -850,7 +976,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
                               </button>
                             )}
 
-                          {stage5Target && prop.status !== 'rejected' && (
+                          {canRegenerate && prop.status !== 'rejected' && (
                             <button
                               type="button"
                               disabled={isRegenBusy}

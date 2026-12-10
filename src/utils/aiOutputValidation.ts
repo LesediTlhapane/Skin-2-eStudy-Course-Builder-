@@ -680,8 +680,16 @@ export function normalizeScenarioContent(
   const decisionPrompt = cleanStr(raw?.decisionPrompt);
   const modelDebrief = cleanStr(raw?.modelDebrief);
   const commonMistakes = cleanStringArray(raw?.commonMistakes);
+  const validMistakes = commonMistakes.filter(m => m.length >= 5);
+  const situationWords = situation.split(/\s+/).filter(Boolean).length;
+  const decisionPromptWords = decisionPrompt.split(/\s+/).filter(Boolean).length;
+  const modelDebriefWords = modelDebrief.split(/\s+/).filter(Boolean).length;
   const needsAuthoring =
-    Boolean(raw?.needsAuthoring) || !situation || !decisionPrompt || !modelDebrief;
+    Boolean(raw?.needsAuthoring) ||
+    situationWords < 10 ||
+    decisionPromptWords < 5 ||
+    modelDebriefWords < 10 ||
+    validMistakes.length === 0;
   return {
     id: cleanStr(raw?.id, fallbackId),
     title: cleanStr(raw?.title),
@@ -699,8 +707,10 @@ export function normalizeScenarioContent(
     modelDebrief,
     ...(commonMistakes.length > 0 ? { commonMistakes } : {}),
     keyTakeaway: cleanStr(raw?.keyTakeaway),
-    ...(needsAuthoring ? { needsAuthoring: true } : { needsAuthoring: false }),
-    ...(cleanStr(raw?.needsAuthoringReason) ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) } : {}),
+    needsAuthoring,
+    ...(needsAuthoring && cleanStr(raw?.needsAuthoringReason)
+      ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) }
+      : {}),
   };
 }
 
@@ -725,8 +735,10 @@ export function normalizeCaseStudyContent(
     ...(dataPoints.length > 0 ? { dataPoints } : {}),
     analysisQuestions,
     facilitatorNotes,
-    ...(needsAuthoring ? { needsAuthoring: true } : { needsAuthoring: false }),
-    ...(cleanStr(raw?.needsAuthoringReason) ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) } : {}),
+    needsAuthoring,
+    ...(needsAuthoring && cleanStr(raw?.needsAuthoringReason)
+      ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) }
+      : {}),
   };
 }
 
@@ -741,7 +753,11 @@ export function normalizeLessonContentOutput(
   const keyTerminology = Array.isArray(raw?.keyTerminology)
     ? raw.keyTerminology
         .filter((k: any) => k && cleanStr(k.term) && cleanStr(k.definition))
-        .map((k: any) => ({ term: cleanStr(k.term), definition: cleanStr(k.definition) }))
+        .map((k: any) => ({
+          term: cleanStr(k.term),
+          definition: cleanStr(k.definition),
+          needsAuthoring: false,
+        }))
     : [];
 
   const sourceClaims: ContentClaimReference[] = Array.isArray(raw?.sourceClaims)
@@ -762,6 +778,11 @@ export function normalizeLessonContentOutput(
       ? Math.round(durationRaw)
       : Number(lessonPlan.durationMinutes) || 35;
 
+  const needsAuthoring =
+    typeof raw?.needsAuthoring === 'boolean'
+      ? raw.needsAuthoring
+      : cleanStr(raw?.explanation).split(/\s+/).filter(Boolean).length < 350;
+
   return {
     id: cleanStr(raw?.id, `les-content-${modulePlan.order}-${lessonIndex + 1}`),
     lessonPlanId: cleanStr(raw?.lessonPlanId, lessonPlan.id),
@@ -775,11 +796,8 @@ export function normalizeLessonContentOutput(
     guidedActivity: cleanStr(raw?.guidedActivity),
     sourceClaims,
     ...(cleanStr(raw?.sourceSpecContext) ? { sourceSpecContext: cleanStr(raw?.sourceSpecContext) } : {}),
-    needsAuthoring:
-      typeof raw?.needsAuthoring === 'boolean'
-        ? raw.needsAuthoring
-        : cleanStr(raw?.explanation).split(/\s+/).filter(Boolean).length < 350,
-    ...(cleanStr(raw?.needsAuthoringReason)
+    needsAuthoring,
+    ...(needsAuthoring && cleanStr(raw?.needsAuthoringReason)
       ? { needsAuthoringReason: cleanStr(raw?.needsAuthoringReason) }
       : {}),
     editStatus: 'ai_draft',

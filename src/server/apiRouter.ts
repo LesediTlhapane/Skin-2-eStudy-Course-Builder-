@@ -2044,7 +2044,16 @@ export function createApiRouter(options?: {
     requireAiConcurrencySlot,
     async (req: AuthenticatedRequest, res) => {
       try {
-        const { project, targetType, moduleId, targetId, instruction, provider, model } = req.body || {};
+        const {
+          project,
+          targetType,
+          moduleId,
+          targetId,
+          instruction,
+          provider,
+          model,
+          ensureBlockerClearance,
+        } = req.body || {};
         if (!project || !targetType || !moduleId) {
           return res.status(400).json({ success: false, error: 'Missing project, targetType, or moduleId.' });
         }
@@ -2076,6 +2085,7 @@ export function createApiRouter(options?: {
                 moduleId,
                 targetId,
                 instruction,
+                ensureBlockerClearance: Boolean(ensureBlockerClearance),
                 provider,
                 model,
               })

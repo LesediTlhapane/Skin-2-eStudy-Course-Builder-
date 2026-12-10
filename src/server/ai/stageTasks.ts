@@ -42,6 +42,10 @@ import {
 } from '../../utils/aiOutputValidation.js';
 import { generateUniqueId } from '../../utils/id.js';
 import { runStructuralAndConsistencyAudit } from '../../utils/courseValidation.js';
+import {
+  applyRegeneratedStage5ItemToProject,
+  getRemainingBlockersForStage5Target,
+} from '../../utils/stage5QuickFixes.js';
 import { repairSingleAssessmentItemDeterministic } from '../../utils/stage4Helpers.js';
 import {
   computeStemSimilarity,
@@ -1784,17 +1788,74 @@ Return JSON:
 /* ============================================================================
  * 9. STAGE 5: SELECTIVE REGENERATION
  * ============================================================================ */
+function cleanKeyTerminologyEntries(
+  entries: GeneratedLessonContent['keyTerminology']
+): GeneratedLessonContent['keyTerminology'] {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const genericDefRx =
+    /^(?:domain term introduced|core concept defined|accurate,?\s*actionable|accurate domain definition|key concept|glossary term|to be (?:defined|confirmed|authored)|placeholder|definition pending)/i;
+  const normalized = entries
+    .map(kt => ({
+      term: String(kt?.term || '').trim(),
+      definition: String(kt?.definition || '').trim(),
+      needsAuthoring: false,
+    }))
+    .filter(kt => kt.term.length > 0 && kt.definition.length > 0);
+  const valid = normalized.filter(kt => {
+    const normTerm = kt.term.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+    const normDef = kt.definition.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+    const words = kt.definition.split(/\s+/).filter(Boolean).length;
+    return words >= 4 && normDef !== normTerm && !genericDefRx.test(kt.definition);
+  });
+  return valid.length > 0 ? valid : normalized;
+}
+
+function coerceScenarioAliases(raw: any): any {
+  if (!raw || typeof raw !== 'object') return raw;
+  const rawMistakes =
+    raw.commonMistakes ?? raw.commonPitfalls ?? raw.pitfalls ?? raw.mistakes;
+  const commonMistakes = Array.isArray(rawMistakes)
+    ? rawMistakes
+    : typeof rawMistakes === 'string'
+    ? rawMistakes
+        .split(/\n|;\s*/)
+        .map(s => s.replace(/^[-*•\d.)\s]+/, '').trim())
+        .filter(Boolean)
+    : [];
+  return {
+    ...raw,
+    situation: raw.situation || raw.context || raw.workplaceSituation || '',
+    decisionPrompt: raw.decisionPrompt || raw.prompt || raw.question || '',
+    modelDebrief: raw.modelDebrief || raw.debrief || raw.facilitatorDebrief || raw.modelAnswer || '',
+    commonMistakes,
+  };
+}
+
+function coerceCaseStudyAliases(raw: any): any {
+  if (!raw || typeof raw !== 'object') return raw;
+  return {
+    ...raw,
+    background: raw.background || raw.context || raw.overview || raw.narrative || '',
+    facilitatorNotes: raw.facilitatorNotes || raw.modelAnalysis || raw.debriefNotes || '',
+  };
+}
+
 export async function regenerateComponentWithAI(params: {
   project: CourseProject;
   targetType: 'lesson' | 'scenario' | 'case_study' | 'knowledge_check' | 'module';
   moduleId: string;
   targetId?: string;
   instruction?: string;
+  ensureBlockerClearance?: boolean;
   timeoutMs?: number;
   deadlineAt?: number;
   provider?: AIProvider;
   model?: string;
-}): Promise<{ updatedItem: any }> {
+}): Promise<{
+  updatedItem: any;
+  clearedBlockers?: boolean;
+  remainingItemBlockers?: string[];
+}> {
   const modPlan = params.project.curriculum.modules.find(m => m.id === params.moduleId);
   const modContent = params.project.content.modules.find(m => m.moduleId === params.moduleId);
   if (!modPlan || !modContent) {
@@ -1834,90 +1895,195 @@ export async function regenerateComponentWithAI(params: {
         ? 4200
         : 1200;
 
-  const { parsed: rawUpdated } = await executeWithBannedOutputGuard<any>({
-    label: `regenerate ${params.targetType}`,
-    checkToBeConfirmedInLearnerCopy: true,
-    maxRetries: params.deadlineAt ? 1 : 2,
-    deadlineAt: params.deadlineAt,
-    runAttempt: async correctionNote => {
-      const budgetRemaining = params.deadlineAt ? params.deadlineAt - Date.now() : 32000;
-      const res = await aiRouter.execute({
-        operation: 'content.regenerate',
-        provider: params.provider,
-        model: params.model,
-        responseFormat: 'json',
-        maxTokens: targetMaxTokens,
-        timeoutMs: Math.min(params.timeoutMs ?? 32000, Math.max(8000, budgetRemaining - 2000)),
-        systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
-Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules. NEVER leave placeholder strings or "To Be Confirmed" / "Not Applicable." inside learner-facing text.
+  const effectiveTargetId = currentItem?.id || params.targetId || '';
+  const initialItemBlockers =
+    params.targetType !== 'module' && effectiveTargetId
+      ? getRemainingBlockersForStage5Target(params.project, {
+          targetType: params.targetType,
+          moduleId: params.moduleId,
+          targetId: effectiveTargetId,
+        })
+      : [];
+
+  const blockerBriefing =
+    initialItemBlockers.length > 0
+      ? `\nCRITICAL BLOCKERS CURRENTLY FAILING ON THIS ITEM (YOUR OUTPUT MUST RESOLVE ALL OF THESE):\n${initialItemBlockers
+          .map(
+            (b, i) =>
+              `${i + 1}. [${b.rule}] ${b.description}${
+                b.recommendedFix ? ` Required fix: ${b.recommendedFix}` : ''
+              }`
+          )
+          .join('\n')}\n`
+      : '';
+
+  const normalizeCandidate = (rawUpdated: any): any => {
+    if (params.targetType === 'knowledge_check') {
+      return normalizeKnowledgeCheckItem(
+        { ...rawUpdated, id: currentItem?.id || params.targetId || rawUpdated?.id },
+        params.targetId || `kc-${modPlan.order}-1`,
+        currentItem?.outcomeCode || 'MLO-1'
+      );
+    }
+    if (params.targetType === 'scenario') {
+      const coerced = coerceScenarioAliases(rawUpdated);
+      return normalizeScenarioContent(
+        {
+          ...coerced,
+          id: currentItem?.id || params.targetId || rawUpdated?.id,
+          needsAuthoring: false,
+        },
+        params.targetId || `sc-${modPlan.order}-1`
+      );
+    }
+    if (params.targetType === 'case_study') {
+      const coerced = coerceCaseStudyAliases(rawUpdated);
+      return normalizeCaseStudyContent(
+        {
+          ...coerced,
+          id: currentItem?.id || params.targetId || rawUpdated?.id,
+          needsAuthoring: false,
+        },
+        params.targetId || `cs-${modPlan.order}-1`
+      );
+    }
+    if (params.targetType === 'lesson') {
+      const modOutcomes = (params.project.outcomes?.moduleOutcomes || []).filter(
+        o => o.moduleId === modPlan.id
+      );
+      const lessonPlanMatch =
+        modPlan.lessons.find(l => l.id === currentItem?.lessonPlanId) || {
+          id: currentItem?.lessonPlanId || currentItem?.id || 'les-1',
+          title: currentItem?.title || rawUpdated?.title || 'Lesson',
+          durationMinutes: Number(currentItem?.durationMinutes) || 35,
+        };
+      const lessonIndex = Math.max(
+        0,
+        modContent.lessons.findIndex(l => l.id === (currentItem?.id || params.targetId))
+      );
+      const normalizedLesson = normalizeLessonContentOutput(
+        {
+          ...rawUpdated,
+          id: currentItem?.id || params.targetId || rawUpdated?.id,
+          lessonPlanId: currentItem?.lessonPlanId || rawUpdated?.lessonPlanId,
+          needsAuthoring: false,
+        },
+        modPlan,
+        lessonPlanMatch,
+        lessonIndex,
+        modOutcomes.map(o => o.id)
+      );
+      return {
+        ...normalizedLesson,
+        keyTerminology: cleanKeyTerminologyEntries(normalizedLesson.keyTerminology),
+        needsAuthoring: false,
+      };
+    }
+    return rawUpdated;
+  };
+
+  const evaluateCandidateBlockers = (candidate: any) => {
+    if (params.targetType === 'module' || !effectiveTargetId) return [];
+    const simulated = applyRegeneratedStage5ItemToProject(params.project, {
+      targetType: params.targetType,
+      moduleId: params.moduleId,
+      targetId: effectiveTargetId,
+      updatedItem: candidate,
+    });
+    return getRemainingBlockersForStage5Target(simulated, {
+      targetType: params.targetType,
+      moduleId: params.moduleId,
+      targetId: effectiveTargetId,
+    });
+  };
+
+  const runSingleGeneration = async (extraCorrectionNote?: string) => {
+    const { parsed: rawUpdated } = await executeWithBannedOutputGuard<any>({
+      label: `regenerate ${params.targetType}`,
+      checkToBeConfirmedInLearnerCopy: true,
+      maxRetries: params.deadlineAt ? 1 : 2,
+      deadlineAt: params.deadlineAt,
+      runAttempt: async correctionNote => {
+        const combinedCorrection = [extraCorrectionNote, correctionNote].filter(Boolean).join('\n\n');
+        const budgetRemaining = params.deadlineAt ? params.deadlineAt - Date.now() : 32000;
+        const res = await aiRouter.execute({
+          operation: 'content.regenerate',
+          provider: params.provider,
+          model: params.model,
+          responseFormat: 'json',
+          maxTokens: targetMaxTokens,
+          timeoutMs: Math.min(params.timeoutMs ?? 32000, Math.max(8000, budgetRemaining - 2000)),
+          systemInstruction: `You are regenerating ONLY a single ${params.targetType} inside "${params.project.brief.title}" (${params.project.brief.industryDomain}).
+Preserve exact IDs and approved curriculum alignment. Do NOT modify course metadata or unrelated modules. NEVER leave placeholder strings, template stubs, or "To Be Confirmed" / "Not Applicable." inside learner-facing text.
 - If regenerating a knowledge_check, provide 4 distinct plausible workplace options without "All/None of the above", a valid 0-based correctIndex, and diagnostic explanation showing why each distractor fails.
-- If regenerating a lesson, write structured authoritative teaching prose (>= 500 words with ### subheadings covering Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, and What Fails in Practice), include at least 2 distinct workedExamples (including a before-vs-after or counter-example), a timed guidedActivity, a distinct 48-hour practicalApplication, and zero generic AI clichés. NEVER repeat the same procedure across explanation, workedExamples, practicalApplication, and guidedActivity.
-- If regenerating a case_study, write a rich background narrative paragraph (>= 50 words), named stakeholders, factual or explicitly labelled hypothetical data points, 3 analysisQuestions, and thorough facilitatorNotes.
-- If regenerating a scenario, provide realistic role, objective, constraints, situation, challenge, decisionPrompt, decisionOptions, recommendedAction, modelDebrief, commonMistakes, and keyTakeaway.
+- If regenerating a lesson, write structured authoritative teaching prose (>= 450 words, strictly > 350 words minimum, with ### subheadings covering Why This Matters, Core Framework & Mechanics, Step-by-Step Protocol, and What Fails in Practice), include at least 2 distinct workedExamples (including a before-vs-after or counter-example), complete domain-accurate keyTerminology definitions (>= 8 words each, never generic filler), a timed guidedActivity, and a distinct 48-hour practicalApplication. NEVER repeat the same wording (> 60% overlap) across explanation, workedExamples, practicalApplication, and guidedActivity.
+- If regenerating a case_study, write a rich background narrative paragraph (>= 50 words, strictly >= 20 words minimum), named stakeholders, factual or explicitly labelled hypothetical data points, 3 analysisQuestions, and thorough facilitatorNotes.
+- If regenerating a scenario, provide realistic role, objective, constraints, situation (>= 25 words), challenge, decisionPrompt (>= 10 words), decisionOptions, recommendedAction, modelDebrief (>= 25 words), commonMistakes (array of at least 2 concrete practitioner mistakes, each >= 8 words), and keyTakeaway.
 - Use ONLY frameworks supplied in brief/sources or verifiable standards (e.g. NIST AI RMF, UNESCO Recommendation on AI Ethics, OECD AI Principles, ARB Code, POPIA); label any bespoke teaching sequence "Course Working Model (not an industry standard)".
 - Mark any unverified example percentages, ZAR amounts, time savings, or ROI figures "Invented for illustration — not real data".
 ${buildDomainTechnicalAccuracyBlock(params.project.brief)}
 ${buildCompliancePackPromptBlock(params.project.brief)}
 ${COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK}
 Return ONLY valid JSON matching the exact schema of the target object.`,
-        prompt: `${correctionNote ? `${correctionNote}\n\n` : ''}Course Brief: ${params.project.brief.title} | Audience: ${params.project.brief.targetAudience} | Level: ${params.project.brief.experienceLevel}
+          prompt: `${combinedCorrection ? `${combinedCorrection}\n\n` : ''}Course Brief: ${params.project.brief.title} | Audience: ${params.project.brief.targetAudience} | Level: ${params.project.brief.experienceLevel}
 Module ${modPlan.order}: ${modPlan.title}
-Developer Revision Request: ${params.instruction || 'Elevate depth, verifiable frameworks, practical realism, worked examples, and alignment to module outcomes to 10/10 executive workshop standard.'}
-
+Developer Revision Request: ${params.instruction || 'Elevate depth, verifiable frameworks, practical realism, worked examples, and alignment to module outcomes to 10/10 executive workshop standard.'}${blockerBriefing}
 Current ${params.targetType} JSON to improve (preserve "id"):
 ${JSON.stringify(promptItem, null, 2)}
 
 Return the improved JSON object ONLY.`,
-      });
-      return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
-    },
-  });
-
-  let updatedItem = rawUpdated;
-  if (params.targetType === 'knowledge_check') {
-    updatedItem = normalizeKnowledgeCheckItem(
-      { ...rawUpdated, id: currentItem?.id || params.targetId || rawUpdated?.id },
-      params.targetId || `kc-${modPlan.order}-1`,
-      currentItem?.outcomeCode || 'MLO-1'
-    );
-  } else if (params.targetType === 'scenario') {
-    updatedItem = normalizeScenarioContent(
-      { ...rawUpdated, id: currentItem?.id || params.targetId || rawUpdated?.id },
-      params.targetId || `sc-${modPlan.order}-1`
-    );
-  } else if (params.targetType === 'case_study') {
-    updatedItem = normalizeCaseStudyContent(
-      { ...rawUpdated, id: currentItem?.id || params.targetId || rawUpdated?.id },
-      params.targetId || `cs-${modPlan.order}-1`
-    );
-  } else if (params.targetType === 'lesson') {
-    const modOutcomes = (params.project.outcomes?.moduleOutcomes || []).filter(
-      o => o.moduleId === modPlan.id
-    );
-    const lessonPlanMatch =
-      modPlan.lessons.find(l => l.id === currentItem?.lessonPlanId) || {
-        id: currentItem?.lessonPlanId || currentItem?.id || 'les-1',
-        title: currentItem?.title || rawUpdated?.title || 'Lesson',
-        durationMinutes: Number(currentItem?.durationMinutes) || 35,
-      };
-    const lessonIndex = Math.max(
-      0,
-      modContent.lessons.findIndex(l => l.id === (currentItem?.id || params.targetId))
-    );
-    updatedItem = normalizeLessonContentOutput(
-      {
-        ...rawUpdated,
-        id: currentItem?.id || params.targetId || rawUpdated?.id,
-        lessonPlanId: currentItem?.lessonPlanId || rawUpdated?.lessonPlanId,
-        needsAuthoring: false,
+        });
+        return { rawText: res.text, parsed: extractAndParseJSON<any>(res.text) };
       },
-      modPlan,
-      lessonPlanMatch,
-      lessonIndex,
-      modOutcomes.map(o => o.id)
-    );
+    });
+    return normalizeCandidate(rawUpdated);
+  };
+
+  let bestItem = await runSingleGeneration();
+  let bestBlockers = evaluateCandidateBlockers(bestItem);
+
+  if (
+    params.ensureBlockerClearance &&
+    bestBlockers.length > 0 &&
+    params.targetType !== 'module' &&
+    (!params.deadlineAt || params.deadlineAt - Date.now() >= 10000)
+  ) {
+    const correctionFeedback = `PREVIOUS REGENERATION STILL FAILED CRITICAL BLOCKER VALIDATION. YOU MUST FIX EVERY ISSUE BELOW:\n${bestBlockers
+      .map(
+        (b, i) =>
+          `${i + 1}. ${b.rule}: ${b.description}${
+            b.recommendedFix ? ` -> ${b.recommendedFix}` : ''
+          }`
+      )
+      .join('\n')}\nEnsure your new JSON strictly clears every rule above (e.g. lessons MUST have >= 420 words in "explanation", distinct non-overlapping sections, and >= 6-word definitions in keyTerminology; scenarios MUST include situation >= 15 words, decisionPrompt >= 8 words, modelDebrief >= 15 words, and commonMistakes with >= 2 detailed entries; case studies MUST have background >= 40 words).`;
+    try {
+      const retryItem = await runSingleGeneration(correctionFeedback);
+      const retryBlockers = evaluateCandidateBlockers(retryItem);
+      const currentWords =
+        params.targetType === 'lesson'
+          ? String(bestItem?.explanation || '').split(/\s+/).filter(Boolean).length
+          : 0;
+      const retryWords =
+        params.targetType === 'lesson'
+          ? String(retryItem?.explanation || '').split(/\s+/).filter(Boolean).length
+          : 0;
+      if (
+        retryBlockers.length < bestBlockers.length ||
+        (retryBlockers.length === bestBlockers.length && retryWords > currentWords)
+      ) {
+        bestItem = retryItem;
+        bestBlockers = retryBlockers;
+      }
+    } catch {
+      // Preserve bestItem from attempt 1 if retry encounters a transient provider error
+    }
   }
-  return { updatedItem };
+
+  return {
+    updatedItem: bestItem,
+    clearedBlockers: bestBlockers.length === 0,
+    remainingItemBlockers: bestBlockers.map(b => `${b.rule}: ${b.description}`),
+  };
 }
 
 /* ============================================================================

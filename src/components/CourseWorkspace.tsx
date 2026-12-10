@@ -41,6 +41,7 @@ import {
   type ApplyProposalResult,
 } from '../utils/copilotApply';
 import { computeCourseDataSignature } from '../utils/courseValidation';
+import { applyRegeneratedStage5ItemToProject } from '../utils/stage5QuickFixes';
 import { toExportBrandOptions } from '../utils/exportBranding';
 import { getRolePermissions } from '../utils/rbac';
 import {
@@ -354,46 +355,13 @@ export const CourseWorkspace: React.FC<CourseWorkspaceProps> = ({
     title: string;
   }) => {
     onUpdateProject(
-      prev => ({
-        ...prev,
-        content: {
-          ...prev.content,
-          modules: prev.content.modules.map(m => {
-            if (m.moduleId !== params.moduleId) return m;
-            if (params.targetType === 'lesson') {
-              return {
-                ...m,
-                lessons: m.lessons.map(l =>
-                  l.id === params.targetId ? { ...l, ...params.updatedItem, editStatus: 'ai_draft' } : l
-                ),
-              };
-            }
-            if (params.targetType === 'scenario') {
-              return {
-                ...m,
-                scenarios: m.scenarios.map(s =>
-                  s.id === params.targetId ? { ...s, ...params.updatedItem } : s
-                ),
-              };
-            }
-            if (params.targetType === 'case_study') {
-              return {
-                ...m,
-                workplaceCaseStudies: m.workplaceCaseStudies.map(c =>
-                  c.id === params.targetId ? { ...c, ...params.updatedItem } : c
-                ),
-              };
-            }
-            return {
-              ...m,
-              knowledgeChecks: m.knowledgeChecks.map(k =>
-                k.id === params.targetId ? { ...k, ...params.updatedItem } : k
-              ),
-            };
-          }),
-          approval: { approved: false },
-        },
-      }),
+      prev =>
+        applyRegeneratedStage5ItemToProject(prev, {
+          targetType: params.targetType,
+          moduleId: params.moduleId,
+          targetId: params.targetId,
+          updatedItem: params.updatedItem,
+        }),
       { trigger: 'ai_generation', summary: `Regenerated ${params.targetType} via Copilot: ${params.title}` }
     );
   };

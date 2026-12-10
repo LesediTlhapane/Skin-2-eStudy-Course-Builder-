@@ -5,18 +5,23 @@ import type {
   QAIssueItem,
 } from '../types.js';
 import { computeFullAlignmentReport } from './alignmentHelpers.js';
-import { runStructuralAndConsistencyAudit } from './courseValidation.js';
+import {
+  computeUpstreamStageSignatures,
+  runStructuralAndConsistencyAudit,
+} from './courseValidation.js';
 import { relinkOrphanedContentModules } from './stage5Helpers.js';
 import { parseEstimatedHours } from './validationChecks.js';
 
+export type Stage5RegenTargetType = 'lesson' | 'scenario' | 'case_study' | 'knowledge_check';
+
 export interface Stage5IssueAction {
-  kind: 'quick_fix' | 'regenerate' | 'expand_stubs' | 'draft_intro' | 'navigate';
+  kind: 'quick_fix' | 'regenerate' | 'expand_stubs' | 'draft_intro' | 'generate_missing' | 'navigate';
   label: string;
   isSafeBatchFix: boolean;
   moduleNumber?: number;
   moduleId?: string;
   lessonId?: string;
-  targetType?: 'lesson' | 'scenario' | 'case_study' | 'knowledge_check';
+  targetType?: Stage5RegenTargetType;
   targetId?: string;
   instruction?: string;
 }
@@ -26,6 +31,185 @@ const GIVEAWAY_OPTION_REGEX =
 
 const LEGAL_DISCLAIMER_NOTE =
   'Note: Provided for educational purposes only — does not constitute formal legal advice (SME to verify).';
+
+const STAGE5_COURSE_WIDE_BLOCKER_PREFIXES = [
+  'blk-incomplete-content',
+  'blk-missing-mod-',
+  'blk-empty-mod-lessons-',
+  'blk-nqf-level-contradiction-stage-',
+  'blk-accreditation-contradiction-stage-',
+  'blk-unverified-accreditation-claim',
+  'blk-unsupported-regulated',
+];
+
+function isStage5CourseWideBlocker(issueId: string): boolean {
+  return STAGE5_COURSE_WIDE_BLOCKER_PREFIXES.some(
+    prefix => issueId === prefix || issueId.startsWith(prefix)
+  );
+}
+
+/**
+ * Applies a regenerated Stage 5 item cleanly to the project and clears all stale
+ * `needsAuthoring` / `needsAuthoringReason` flags on the item, its key terminology,
+ * and the matching Stage 2 planned lesson.
+ */
+export function applyRegeneratedStage5ItemToProject(
+  project: CourseProject,
+  params: {
+    targetType: Stage5RegenTargetType;
+    moduleId: string;
+    targetId: string;
+    updatedItem: any;
+  }
+): CourseProject {
+  const sigs = computeUpstreamStageSignatures(project);
+  let clearedLessonPlanId: string | undefined;
+
+  const nextModules = (project.content?.modules || []).map(m => {
+    if (m.moduleId !== params.moduleId) return m;
+    if (params.targetType === 'lesson') {
+      return {
+        ...m,
+        lessons: (m.lessons || []).map(l => {
+          if (l.id !== params.targetId) return l;
+          clearedLessonPlanId = l.lessonPlanId || params.updatedItem?.lessonPlanId;
+          const merged: GeneratedLessonContent = {
+            ...l,
+            ...params.updatedItem,
+            id: l.id,
+            lessonPlanId: l.lessonPlanId || params.updatedItem?.lessonPlanId,
+            keyTerminology: Array.isArray(params.updatedItem?.keyTerminology)
+              ? params.updatedItem.keyTerminology.map((kt: any) => ({
+                  term: String(kt?.term || '').trim(),
+                  definition: String(kt?.definition || '').trim(),
+                  needsAuthoring: false,
+                }))
+              : (l.keyTerminology || []).map(kt => ({ ...kt, needsAuthoring: false })),
+            needsAuthoring: false,
+            editStatus: 'ai_draft',
+          };
+          delete merged.needsAuthoringReason;
+          return merged;
+        }),
+      };
+    }
+    if (params.targetType === 'scenario') {
+      return {
+        ...m,
+        scenarios: (m.scenarios || []).map(s => {
+          if (s.id !== params.targetId) return s;
+          const merged = {
+            ...s,
+            ...params.updatedItem,
+            id: s.id,
+            needsAuthoring: false,
+          };
+          delete merged.needsAuthoringReason;
+          return merged;
+        }),
+      };
+    }
+    if (params.targetType === 'case_study') {
+      return {
+        ...m,
+        workplaceCaseStudies: (m.workplaceCaseStudies || []).map(c => {
+          if (c.id !== params.targetId) return c;
+          const merged = {
+            ...c,
+            ...params.updatedItem,
+            id: c.id,
+            needsAuthoring: false,
+          };
+          delete merged.needsAuthoringReason;
+          return merged;
+        }),
+      };
+    }
+    return {
+      ...m,
+      knowledgeChecks: (m.knowledgeChecks || []).map(k =>
+        k.id === params.targetId ? { ...k, ...params.updatedItem, id: k.id } : k
+      ),
+    };
+  });
+
+  const nextCurriculumModules =
+    params.targetType === 'lesson'
+      ? (project.curriculum?.modules || []).map(pm => {
+          if (pm.id !== params.moduleId) return pm;
+          return {
+            ...pm,
+            lessons: (pm.lessons || []).map(pl => {
+              const matches =
+                pl.id === clearedLessonPlanId ||
+                pl.id === params.targetId;
+              if (!matches || !pl.needsAuthoring) return pl;
+              const cleaned = { ...pl, needsAuthoring: false };
+              delete cleaned.needsAuthoringReason;
+              return cleaned;
+            }),
+          };
+        })
+      : project.curriculum?.modules || [];
+
+  return {
+    ...project,
+    curriculum:
+      params.targetType === 'lesson'
+        ? {
+            ...project.curriculum,
+            modules: nextCurriculumModules,
+          }
+        : project.curriculum,
+    content: {
+      ...project.content,
+      upstreamCurriculumSignature: sigs.curriculumSignature,
+      upstreamOutcomesSignature: sigs.outcomesSignature,
+      modules: nextModules,
+      approval: { approved: false },
+    },
+  };
+}
+
+/**
+ * Returns the remaining live critical blockers specifically attached to a regenerated
+ * Stage 5 target item so callers (server retry loop & UI) can verify blocker clearance.
+ */
+export function getRemainingBlockersForStage5Target(
+  project: CourseProject,
+  params: {
+    targetType: Stage5RegenTargetType;
+    moduleId: string;
+    targetId: string;
+  }
+): QAIssueItem[] {
+  const audit = runStructuralAndConsistencyAudit(project);
+  const mod = (project.content?.modules || []).find(m => m.moduleId === params.moduleId);
+  const modNum = mod?.moduleNumber;
+
+  return audit.blockingErrors.filter(issue => {
+    if (params.targetType === 'lesson') {
+      if (issue.lessonId === params.targetId) return true;
+      if (issue.id.endsWith(`-${params.targetId}`)) return true;
+      return false;
+    }
+    if (params.targetType === 'scenario') {
+      if (issue.id === `blk-incomplete-scenario-${modNum}-${params.targetId}`) return true;
+      if (issue.id === `blk-placeholder-content-sc-${modNum}-${params.targetId}`) return true;
+      return issue.id.includes(`-sc-`) && issue.id.endsWith(`-${params.targetId}`);
+    }
+    if (params.targetType === 'case_study') {
+      if (issue.id === `blk-incomplete-case-study-${modNum}-${params.targetId}`) return true;
+      if (issue.id === `blk-placeholder-content-cs-${modNum}-${params.targetId}`) return true;
+      return issue.id.includes(`-cs-`) && issue.id.endsWith(`-${params.targetId}`);
+    }
+    if (params.targetType === 'knowledge_check') {
+      if (issue.id === `blk-mcq-key-kc-${modNum}-${params.targetId}`) return true;
+      return issue.id.includes(`-kc-`) && issue.id.endsWith(`-${params.targetId}`);
+    }
+    return false;
+  });
+}
 
 export function getStage5AuditIssues(project: CourseProject): QAIssueItem[] {
   const audit = runStructuralAndConsistencyAudit(project);
@@ -116,9 +300,12 @@ function findTargetIdsFromIssue(
   }
 
   if (!lessonId) {
-    const lessonIdSuffixMatch = issue.id.match(
-      /^(?:blk-short-lesson|blk-duplicate-lesson-sections|blk-generic-term|warn-ped-thin-lesson|warn-ped-outcome-echo|warn-generic-filler)-\d+-(.+)$/
-    );
+    const placeholderLessonMatch = issue.id.match(/^blk-placeholder-content-m\d+-(.+)$/);
+    const lessonIdSuffixMatch =
+      placeholderLessonMatch ||
+      issue.id.match(
+        /^(?:blk-short-lesson|blk-duplicate-lesson-sections|blk-generic-term|warn-ped-thin-lesson|warn-ped-outcome-echo|warn-generic-filler)-\d+-(.+)$/
+      );
     if (lessonIdSuffixMatch) {
       const candidateId = lessonIdSuffixMatch[1];
       for (const m of mod ? [mod] : modules) {
@@ -130,6 +317,15 @@ function findTargetIdsFromIssue(
         }
       }
     }
+  }
+
+  // Never falsely bind course-wide / module-wide blockers to Module 1 Lesson 1
+  if (isStage5CourseWideBlocker(issue.id) || issue.id === 'blk-placeholders') {
+    return {
+      moduleId: mod?.moduleId,
+      moduleNumber: mod?.moduleNumber,
+      lessonId,
+    };
   }
 
   if (!lessonId && mod?.lessons?.[0]) {
@@ -180,7 +376,53 @@ export function classifyStage5IssueAction(
 ): Stage5IssueAction {
   const loc = findTargetIdsFromIssue(issue, project);
 
+  if (
+    issue.id === 'blk-incomplete-content' ||
+    issue.id.startsWith('blk-missing-mod-') ||
+    issue.id.startsWith('blk-empty-mod-lessons-')
+  ) {
+    return {
+      kind: 'generate_missing',
+      label: 'Generate Missing Content',
+      isSafeBatchFix: false,
+      moduleNumber: loc.moduleNumber,
+      moduleId: loc.moduleId,
+    };
+  }
+
+  if (
+    issue.id === 'blk-nqf-level-contradiction-stage-5' ||
+    issue.id === 'blk-accreditation-contradiction-stage-5' ||
+    issue.id === 'blk-unverified-accreditation-claim'
+  ) {
+    return {
+      kind: 'quick_fix',
+      label: 'Quick Fix',
+      isSafeBatchFix: true,
+      moduleNumber: loc.moduleNumber,
+      moduleId: loc.moduleId,
+    };
+  }
+
+  if (issue.id === 'blk-unsupported-regulated') {
+    return {
+      kind: 'quick_fix',
+      label: 'Mark for SME Review',
+      isSafeBatchFix: false,
+      moduleNumber: loc.moduleNumber,
+      moduleId: loc.moduleId,
+    };
+  }
+
   if (isStage5StubIssue(issue, project)) {
+    const targetType: Stage5RegenTargetType | undefined = loc.scenarioId
+      ? 'scenario'
+      : loc.caseStudyId
+      ? 'case_study'
+      : loc.lessonId
+      ? 'lesson'
+      : undefined;
+    const targetId = loc.scenarioId || loc.caseStudyId || loc.lessonId;
     return {
       kind: 'expand_stubs',
       label: 'Expand Stub with AI',
@@ -188,6 +430,9 @@ export function classifyStage5IssueAction(
       moduleNumber: loc.moduleNumber,
       moduleId: loc.moduleId,
       lessonId: loc.lessonId,
+      targetType,
+      targetId,
+      instruction: issue.recommendedFix || issue.description,
     };
   }
 
@@ -806,6 +1051,127 @@ export function applyStage5QuickFix(
       applied: changed > 0,
       detail: 'Populated missing module learning objectives and positive lesson durations for LMS readiness.',
     };
+  }
+
+  // 15. Stage 5 NQF level contradiction -> reconcile mismatched NQF levels to Stage 1 declared NQF Level
+  if (issue.id === 'blk-nqf-level-contradiction-stage-5') {
+    const rawNqf = String(clone.brief?.saCompliance?.nqfLevel || '').trim();
+    const nqfMatch = rawNqf.match(/\b(\d{1,2})\b/);
+    const targetNqf = nqfMatch ? Number(nqfMatch[1]) : undefined;
+    if (targetNqf && targetNqf >= 1 && targetNqf <= 10) {
+      let replaced = 0;
+      const reconcileText = (txt?: string): string => {
+        if (!txt) return '';
+        return txt.replace(/\bNQF\s*(?:Level|Lvl\.?)\s*(\d{1,2})\b/gi, (match, num) => {
+          if (Number(num) !== targetNqf) {
+            replaced++;
+            return `NQF Level ${targetNqf}`;
+          }
+          return match;
+        });
+      };
+      if (clone.content?.courseIntroduction) {
+        clone.content.courseIntroduction.outcomesOverview = reconcileText(
+          clone.content.courseIntroduction.outcomesOverview
+        );
+        clone.content.courseIntroduction.structureRoadmap = reconcileText(
+          clone.content.courseIntroduction.structureRoadmap
+        );
+      }
+      for (const cm of contentMods) {
+        cm.introduction = reconcileText(cm.introduction);
+        for (const l of cm.lessons || []) {
+          l.explanation = reconcileText(l.explanation);
+        }
+      }
+      if (replaced > 0) {
+        return {
+          nextProject: clone,
+          applied: true,
+          detail: `Reconciled ${replaced} Stage 5 NQF level reference(s) to NQF Level ${targetNqf}.`,
+        };
+      }
+    }
+  }
+
+  // 16. Stage 5 unverified accreditation / credit-bearing claims -> replace with non-accredited alignment-ready wording
+  if (
+    issue.id === 'blk-accreditation-contradiction-stage-5' ||
+    issue.id === 'blk-unverified-accreditation-claim'
+  ) {
+    const claimRx =
+      /\b(?:formally accredited|saqa[- ]accredited|qcto[- ]accredited|seta[- ]accredited|carries\s+\d+\s+(?:nqf|saqa|cpd)\s+credits|registered qualification)\b/gi;
+    let replaced = 0;
+    const sanitizeText = (txt?: string): string => {
+      if (!txt) return '';
+      return txt.replace(claimRx, () => {
+        replaced++;
+        return 'alignment-ready (non-accredited)';
+      });
+    };
+    if (clone.content?.courseIntroduction) {
+      clone.content.courseIntroduction.whyThisMatters = sanitizeText(
+        clone.content.courseIntroduction.whyThisMatters
+      );
+      clone.content.courseIntroduction.intendedLearners = sanitizeText(
+        clone.content.courseIntroduction.intendedLearners
+      );
+      clone.content.courseIntroduction.prerequisitesSummary = sanitizeText(
+        clone.content.courseIntroduction.prerequisitesSummary
+      );
+      clone.content.courseIntroduction.outcomesOverview = sanitizeText(
+        clone.content.courseIntroduction.outcomesOverview
+      );
+      clone.content.courseIntroduction.structureRoadmap = sanitizeText(
+        clone.content.courseIntroduction.structureRoadmap
+      );
+      clone.content.courseIntroduction.assessmentOverview = sanitizeText(
+        clone.content.courseIntroduction.assessmentOverview
+      );
+    }
+    for (const cm of contentMods) {
+      cm.introduction = sanitizeText(cm.introduction);
+      cm.summary = sanitizeText(cm.summary);
+      for (const l of cm.lessons || []) {
+        l.explanation = sanitizeText(l.explanation);
+        l.practicalApplication = sanitizeText(l.practicalApplication);
+        l.guidedActivity = sanitizeText(l.guidedActivity);
+      }
+    }
+    if (replaced > 0) {
+      return {
+        nextProject: clone,
+        applied: true,
+        detail: `Replaced ${replaced} unverified accreditation/credit claim(s) in Stage 5 with non-accredited alignment-ready wording.`,
+      };
+    }
+  }
+
+  // 17. Unsupported claims in regulated subjects -> move UNSUPPORTED claims to NEEDS REVIEW for SME verification
+  if (issue.id === 'blk-unsupported-regulated') {
+    let flagged = 0;
+    for (const cm of contentMods) {
+      for (const l of cm.lessons || []) {
+        for (const cl of l.sourceClaims || []) {
+          if (cl.status === 'UNSUPPORTED') {
+            cl.status = 'NEEDS REVIEW';
+            if (cl.sourceTitle && !/sme to verify/i.test(cl.sourceTitle)) {
+              cl.sourceTitle = `${cl.sourceTitle} (SME to verify)`;
+            } else if (!cl.sourceTitle) {
+              cl.sourceTitle = 'SME to verify';
+            }
+            flagged++;
+          }
+        }
+      }
+    }
+    if (flagged > 0) {
+      return {
+        nextProject: clone,
+        applied: true,
+        detail: `Moved ${flagged} unsupported claim(s) to NEEDS REVIEW (SME to verify) so Stage 5 is unblocked while preserving audit visibility.`,
+      };
+    }
   }
 
   return {

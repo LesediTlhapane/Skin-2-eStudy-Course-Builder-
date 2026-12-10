@@ -49,8 +49,10 @@ import {
 import { scrollPageToPosition } from '../PageScrollRail';
 import {
   applyAllSafeStage5QuickFixes,
+  applyRegeneratedStage5ItemToProject,
   applyStage5QuickFix,
   classifyStage5IssueAction,
+  getRemainingBlockersForStage5Target,
   getStage5AuditIssues,
   type Stage5IssueAction,
 } from '../../utils/stage5QuickFixes';
@@ -747,6 +749,8 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
           moduleId: targetModPlan.id,
           targetId,
           instruction: instructionText,
+          forceRegenerate: true,
+          ensureBlockerClearance: true,
           provider: selectedProvider,
           model: selectedModel,
         }
@@ -762,54 +766,26 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
         );
       }
       const updated = data.updatedItem;
+      const previewNextProject = applyRegeneratedStage5ItemToProject(project, {
+        targetType,
+        moduleId: targetModPlan.id,
+        targetId,
+        updatedItem: updated,
+      });
+      const remainingBlockers = getRemainingBlockersForStage5Target(previewNextProject, {
+        targetType,
+        moduleId: targetModPlan.id,
+        targetId,
+      });
+
       onUpdateProject(
-        prev => {
-          const sigs = computeUpstreamStageSignatures(prev);
-          return {
-            ...prev,
-            content: {
-              ...prev.content,
-              upstreamCurriculumSignature: sigs.curriculumSignature,
-              upstreamOutcomesSignature: sigs.outcomesSignature,
-              modules: prev.content.modules.map(m => {
-                if (m.moduleId !== targetModPlan.id) return m;
-                if (targetType === 'lesson') {
-                  return {
-                    ...m,
-                    lessons: m.lessons.map(l =>
-                      l.id === targetId
-                        ? { ...l, ...updated, needsAuthoring: false, editStatus: 'ai_draft' }
-                        : l
-                    ),
-                  };
-                }
-                if (targetType === 'scenario') {
-                  return {
-                    ...m,
-                    scenarios: m.scenarios.map(s =>
-                      s.id === targetId ? { ...s, ...updated, needsAuthoring: false } : s
-                    ),
-                  };
-                }
-                if (targetType === 'case_study') {
-                  return {
-                    ...m,
-                    workplaceCaseStudies: m.workplaceCaseStudies.map(c =>
-                      c.id === targetId ? { ...c, ...updated, needsAuthoring: false } : c
-                    ),
-                  };
-                }
-                return {
-                  ...m,
-                  knowledgeChecks: m.knowledgeChecks.map(k =>
-                    k.id === targetId ? { ...k, ...updated } : k
-                  ),
-                };
-              }),
-              approval: { approved: false },
-            },
-          };
-        },
+        prev =>
+          applyRegeneratedStage5ItemToProject(prev, {
+            targetType,
+            moduleId: targetModPlan.id,
+            targetId,
+            updatedItem: updated,
+          }),
         {
           trigger: 'ai_generation',
           summary: `Regenerated ${targetType} in Module ${targetModPlan.order}`,
@@ -818,11 +794,24 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       if (!overrideInstruction) {
         setRegenPrompt('');
       }
-      setRegenSuccessMsg(
-        `Regenerated ${targetType.replace('_', ' ')} in Module ${targetModPlan.order}${
-          usedBackupModel ? ' (via backup AI model)' : ''
-        }.`
-      );
+      if (remainingBlockers.length === 0) {
+        setRegenSuccessMsg(
+          `Regenerated ${targetType.replace('_', ' ')} in Module ${targetModPlan.order}${
+            usedBackupModel ? ' (via backup AI model)' : ''
+          } and cleared critical blocker(s).`
+        );
+      } else {
+        setRegenSuccessMsg(
+          `Updated ${targetType.replace('_', ' ')} in Module ${targetModPlan.order}${
+            usedBackupModel ? ' (via backup AI model)' : ''
+          }.`
+        );
+        setErrorMsg(
+          `Content was updated, but ${remainingBlockers.length} critical check(s) still need attention: ${remainingBlockers
+            .map(b => b.description)
+            .join(' | ')} Click "Regenerate with AI" again or edit the section directly below.`
+        );
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Selective regeneration failed. Existing content was preserved.');
     } finally {
@@ -941,6 +930,10 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       handleQuickFixStage5Issue(issue);
       return;
     }
+    if (action.kind === 'generate_missing') {
+      void handleGenerateMissingModules();
+      return;
+    }
     if (action.kind === 'draft_intro') {
       void handleDraftCourseIntro();
       return;
@@ -949,8 +942,20 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
       const matchingStubs = stage5Stubs.filter(
         s => !action.moduleId || s.moduleId === action.moduleId
       );
-      void handleExpandStage5Stubs(matchingStubs.length > 0 ? matchingStubs : stage5Stubs);
-      return;
+      if (matchingStubs.length > 0 || stage5Stubs.length > 0) {
+        void handleExpandStage5Stubs(matchingStubs.length > 0 ? matchingStubs : stage5Stubs);
+        return;
+      }
+      if (action.targetType && action.targetId && action.moduleId) {
+        navigateToStage5Location(action.moduleNumber, action.lessonId);
+        void handleSelectiveRegen(
+          action.targetType,
+          action.targetId,
+          action.moduleId,
+          action.instruction
+        );
+        return;
+      }
     }
     if (action.kind === 'regenerate' && action.targetType && action.targetId && action.moduleId) {
       navigateToStage5Location(action.moduleNumber, action.lessonId);
@@ -967,19 +972,80 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
 
   const updateActiveModule = (patch: Partial<GeneratedModuleContent>) => {
     if (!activePlan) return;
+    const normalizedPatch: Partial<GeneratedModuleContent> = { ...patch };
+    if (Array.isArray(normalizedPatch.workplaceCaseStudies)) {
+      normalizedPatch.workplaceCaseStudies = normalizedPatch.workplaceCaseStudies.map(cs => {
+        const bgWords = String(cs.background || '').trim().split(/\s+/).filter(Boolean).length;
+        if (cs.needsAuthoring && bgWords >= 20) {
+          const cleaned = { ...cs, needsAuthoring: false };
+          delete cleaned.needsAuthoringReason;
+          return cleaned;
+        }
+        return cs;
+      });
+    }
+    if (Array.isArray(normalizedPatch.scenarios)) {
+      normalizedPatch.scenarios = normalizedPatch.scenarios.map(sc => {
+        const sitWords = String(sc.situation || '').trim().split(/\s+/).filter(Boolean).length;
+        const promptWords = String(sc.decisionPrompt || '').trim().split(/\s+/).filter(Boolean).length;
+        const debriefWords = String(sc.modelDebrief || '').trim().split(/\s+/).filter(Boolean).length;
+        const validMistakes = (sc.commonMistakes || []).filter(m => String(m || '').trim().length >= 5);
+        if (
+          sc.needsAuthoring &&
+          sitWords >= 10 &&
+          promptWords >= 5 &&
+          debriefWords >= 10 &&
+          validMistakes.length > 0
+        ) {
+          const cleaned = { ...sc, needsAuthoring: false };
+          delete cleaned.needsAuthoringReason;
+          return cleaned;
+        }
+        return sc;
+      });
+    }
+
     onUpdateProject(prev => {
       const sigs = computeUpstreamStageSignatures(prev);
+      const clearedPlanLessonIds = new Set<string>();
+      const nextModules = prev.content.modules.map(m => {
+        if (m.moduleId !== activePlan.id) return m;
+        const nextMod = { ...m, ...normalizedPatch, editStatus: 'human_edited' as const };
+        for (const l of nextMod.lessons || []) {
+          if (!l.needsAuthoring && l.lessonPlanId) {
+            clearedPlanLessonIds.add(l.lessonPlanId);
+          }
+        }
+        return nextMod;
+      });
+
+      const nextCurriculum =
+        clearedPlanLessonIds.size > 0
+          ? {
+              ...prev.curriculum,
+              modules: (prev.curriculum?.modules || []).map(pm => {
+                if (pm.id !== activePlan.id) return pm;
+                return {
+                  ...pm,
+                  lessons: (pm.lessons || []).map(pl => {
+                    if (!pl.needsAuthoring || !clearedPlanLessonIds.has(pl.id)) return pl;
+                    const cleaned = { ...pl, needsAuthoring: false };
+                    delete cleaned.needsAuthoringReason;
+                    return cleaned;
+                  }),
+                };
+              }),
+            }
+          : prev.curriculum;
+
       return {
         ...prev,
+        curriculum: nextCurriculum,
         content: {
           ...prev.content,
           upstreamCurriculumSignature: sigs.curriculumSignature,
           upstreamOutcomesSignature: sigs.outcomesSignature,
-          modules: prev.content.modules.map(m =>
-            m.moduleId === activePlan.id
-              ? { ...m, ...patch, editStatus: 'human_edited' }
-              : m
-          ),
+          modules: nextModules,
           approval: { approved: false },
         },
       };
@@ -989,9 +1055,25 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
   const updateLesson = (lessonId: string, patch: Partial<GeneratedLessonContent>) => {
     if (!activeGenerated) return;
     updateActiveModule({
-      lessons: activeGenerated.lessons.map(l =>
-        l.id === lessonId ? { ...l, ...patch, editStatus: 'human_edited' } : l
-      ),
+      lessons: activeGenerated.lessons.map(l => {
+        if (l.id !== lessonId) return l;
+        const merged: GeneratedLessonContent = { ...l, ...patch, editStatus: 'human_edited' };
+        if (Array.isArray(merged.keyTerminology)) {
+          merged.keyTerminology = merged.keyTerminology.map(kt => {
+            const defWords = String(kt.definition || '').trim().split(/\s+/).filter(Boolean).length;
+            if (kt.needsAuthoring && defWords >= 4) {
+              return { ...kt, needsAuthoring: false };
+            }
+            return kt;
+          });
+        }
+        const expWords = String(merged.explanation || '').trim().split(/\s+/).filter(Boolean).length;
+        if (merged.needsAuthoring && expWords >= 350) {
+          merged.needsAuthoring = false;
+          delete merged.needsAuthoringReason;
+        }
+        return merged;
+      }),
     });
   };
 
@@ -1388,7 +1470,8 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                       action.targetId &&
                       regenBusyKey === `${action.targetType}-${action.targetId}`) ||
                     (action.kind === 'expand_stubs' && isExpandingStubs) ||
-                    (action.kind === 'draft_intro' && isDraftingIntro);
+                    (action.kind === 'draft_intro' && isDraftingIntro) ||
+                    (action.kind === 'generate_missing' && Boolean(generatingStatus));
 
                   return (
                     <div
@@ -1423,7 +1506,7 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                               ? 'Quick Fix · 0 Tokens'
                               : action.kind === 'navigate'
                               ? 'Manual Review'
-                              : 'Targeted AI (20B)'}
+                              : 'Targeted AI'}
                           </span>
                           <span className="font-bold">{issue.rule}</span>
                           {issue.affectedSection && (
@@ -1456,7 +1539,10 @@ export const Stage5Content: React.FC<Stage5ContentProps> = ({
                             className={`px-3 py-1.5 rounded text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
                               action.kind === 'quick_fix'
                                 ? 'bg-primary hover:bg-primary-dark text-primary-contrast'
-                                : action.kind === 'regenerate' || action.kind === 'expand_stubs' || action.kind === 'draft_intro'
+                                : action.kind === 'regenerate' ||
+                                  action.kind === 'expand_stubs' ||
+                                  action.kind === 'draft_intro' ||
+                                  action.kind === 'generate_missing'
                                 ? 'bg-accent hover:bg-accent-dark text-accent-contrast'
                                 : 'bg-white border border-slate-300 text-primary hover:border-accent'
                             }`}
