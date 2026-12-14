@@ -1,4 +1,4 @@
-export { aiRouter, createAIRouter } from './aiRouter.js';
+export { aiRouter, createAIRouter, extractAndParseJSON } from './aiRouter.js';
 export { getThirdProviderConfig } from './backupProvider.js';
 export {
   MemoryProviderStateStore,
@@ -40,6 +40,7 @@ export {
   summarizeLessonForContext,
   summarizeModuleForContext,
   processCopilotChatWithAI,
+  parseCopilotChatResult,
   draftCourseFromCopilotPromptWithAI,
   extractTemplateFromDocumentWithAI,
   generateOrRefineTemplateWithCopilotAI,

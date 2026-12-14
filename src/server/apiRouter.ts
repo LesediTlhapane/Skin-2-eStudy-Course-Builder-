@@ -30,6 +30,7 @@ import {
   regenerateComponentWithAI,
   expandTemplateStubsWithAI,
   processCopilotChatWithAI,
+  parseCopilotChatResult,
   draftCourseFromCopilotPromptWithAI,
   extractTemplateFromDocumentWithAI,
   generateOrRefineTemplateWithCopilotAI,
@@ -49,11 +50,18 @@ import {
   aiUsageContextStorage,
   getSupabaseAdminClient,
   isSupabaseServerConfigured,
+  isValidUuid,
+  recordAiUsage,
 } from './supabaseAdmin.js';
-import { attachTenantRoutes, type TenantRouterDependencies } from './tenantRoutes.js';
+import {
+  attachTenantRoutes,
+  defaultTenantService,
+  type TenantRouterDependencies,
+} from './tenantRoutes.js';
 import { runIdempotentAiOperation } from './ai/idempotencyCache.js';
 import {
   getAiUsageStats,
+  recordAiCallFailure,
   recordAiDiagnosticEvent,
 } from './ai/usageTelemetry.js';
 import {
@@ -64,6 +72,17 @@ import { resolveGeminiModel } from './ai/modelRegistry.js';
 import { repairSingleAssessmentItemDeterministic } from '../utils/stage4Helpers.js';
 import { computeStemSimilarity, detectAnswerKeyContradiction } from '../utils/alignmentHelpers.js';
 import { runStructuralAndConsistencyAudit } from '../utils/courseValidation.js';
+import {
+  AiJobQueueError,
+  AiJobQueueService,
+  AiJobQueuedError,
+  createAiJobRequestFingerprint,
+  getAiExecutionMode,
+  withAiJobCapture,
+  type N8nQueueOperation,
+} from './ai/jobQueue.js';
+import { recordAiCallSuccess } from './ai/usageTelemetry.js';
+import { extractAndParseJSON } from './ai/index.js';
 
 interface AiAuthenticatedRequest extends AuthenticatedRequest {
   aiRequestId?: string;
@@ -967,6 +986,7 @@ export function createApiRouter(options?: {
   };
   qaRouteDeadlineMs?: number;
   aiRouteDeadlineMs?: number;
+  aiJobQueue?: AiJobQueueService;
 }): express.Router {
   const router = express.Router();
 
@@ -1087,6 +1107,358 @@ export function createApiRouter(options?: {
     manager: concurrencyManager,
     routeDeadlineMs: options?.aiRouteDeadlineMs,
   });
+  const aiJobQueue = options?.aiJobQueue || new AiJobQueueService();
+
+  router.get('/v2/ai/execution-mode', requireTenantAuth, (_req, res) => {
+    try {
+      return res.json({ success: true, executionMode: getAiExecutionMode() });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        code: err?.code || 'AI_EXECUTION_MODE_INVALID',
+        error: sanitizeErrorMessage(err, 'AI execution mode is misconfigured.'),
+      });
+    }
+  });
+
+  router.post(
+    '/v2/ai/jobs',
+    requireTenantAuth,
+    requireEditorRole,
+    requireAiConcurrencySlot,
+    async (req: AiAuthenticatedRequest, res) => {
+      try {
+        if (getAiExecutionMode() !== 'n8n') {
+          return res.status(409).json({
+            success: false,
+            code: 'AI_JOB_QUEUE_DISABLED',
+            error: 'Asynchronous AI jobs are disabled while AI_EXECUTION_MODE is legacy.',
+          });
+        }
+
+        const body = req.body || {};
+        const operation = String(body.operation || '') as N8nQueueOperation;
+        if (operation !== 'brief.analyse' && operation !== 'copilot.chat') {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_OPERATION_NOT_ALLOWED',
+            error: 'This AI operation is not enabled for asynchronous processing.',
+          });
+        }
+        const input = body.input && typeof body.input === 'object' ? body.input : null;
+        if (!input) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_INVALID_REQUEST',
+            error: 'Missing AI task input.',
+          });
+        }
+        if (
+          input.provider !== undefined &&
+          input.provider !== 'groq' &&
+          input.provider !== 'gemini'
+        ) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_PROVIDER_NOT_SUPPORTED',
+            error: 'The n8n worker supports Groq and Gemini jobs only.',
+          });
+        }
+        if (input.model !== undefined && (typeof input.model !== 'string' || input.model.length > 200)) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_INVALID_MODEL',
+            error: 'Invalid AI model selection.',
+          });
+        }
+
+        if (operation === 'brief.analyse' && (!input.brief || typeof input.brief !== 'object')) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_INVALID_REQUEST',
+            error: 'Missing course brief.',
+          });
+        }
+        if (
+          operation === 'copilot.chat' &&
+          (!input.project ||
+            typeof input.project !== 'object' ||
+            !String(input.userMessage || '').trim() ||
+            String(input.userMessage).length > 8000)
+        ) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_INVALID_REQUEST',
+            error: 'Missing project or valid user message.',
+          });
+        }
+
+        const courseParam = String(
+          body.courseId || (operation === 'copilot.chat' ? input.project?.id : '')
+        ).trim();
+        if (courseParam.length > 200) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_INVALID_COURSE',
+            error: 'Invalid course identifier.',
+          });
+        }
+        if (
+          input.project?.companyId &&
+          String(input.project.companyId) !== String(req.tenantAuth?.companyId)
+        ) {
+          return res.status(404).json({
+            success: false,
+            code: 'AI_JOB_COURSE_NOT_FOUND',
+            error: 'The requested course is not available in the active company.',
+          });
+        }
+
+        const companyId = String(req.tenantAuth?.companyId || '');
+        const userId = String(req.tenantAuth?.userId || '');
+        const courseId = await aiJobQueue.resolveCourseId(companyId, courseParam || null);
+        const activeStage = Number(input.project?.currentStage);
+        const stage =
+          operation === 'brief.analyse'
+            ? 'Stage 1'
+            : Number.isInteger(activeStage) && activeStage >= 1 && activeStage <= 7
+            ? `Stage ${activeStage}`
+            : 'Copilot';
+        const headerKey = String(
+          req.headers['x-idempotency-key'] || req.headers['idempotency-key'] || ''
+        ).trim();
+        if (!headerKey || headerKey.length > 200) {
+          return res.status(400).json({
+            success: false,
+            code: 'AI_JOB_IDEMPOTENCY_KEY_REQUIRED',
+            error: 'A valid X-Idempotency-Key header is required for queued AI submissions.',
+          });
+        }
+        const idempotencyKey = headerKey;
+
+        const outcome = await withAiJobCapture(
+          {
+            companyId,
+            userId,
+            courseId,
+            stage,
+            operation,
+            idempotencyKey,
+            requestFingerprint: createAiJobRequestFingerprint({
+              operation,
+              input,
+              courseId,
+            }),
+            queue: aiJobQueue,
+          },
+          () =>
+            runWithAiTelemetry(req, operation, async () => {
+              try {
+                let taskResult: unknown;
+                if (operation === 'brief.analyse') {
+                  taskResult = await analyseCourseBriefWithAI({
+                    brief: input.brief,
+                    sources: Array.isArray(input.sources) ? input.sources : [],
+                    provider: input.provider,
+                    model: input.model,
+                  });
+                } else {
+                  taskResult = await processCopilotChatWithAI({
+                    project: input.project,
+                    messages: Array.isArray(input.messages) ? input.messages : [],
+                    userMessage: String(input.userMessage).slice(0, 8000),
+                    selectedTextContext: input.selectedTextContext,
+                    activeModuleId: input.activeModuleId,
+                    auditFindings: input.auditFindings,
+                    provider: input.provider,
+                    model: input.model,
+                  });
+                }
+                return { kind: 'completed' as const, result: taskResult };
+              } catch (err) {
+                if (err instanceof AiJobQueuedError) {
+                  return {
+                    kind: 'queued' as const,
+                    jobId: err.jobId,
+                    status: err.status,
+                  };
+                }
+                throw err;
+              }
+            })
+        );
+
+        if (outcome.kind === 'queued') {
+          return res.status(202).json({
+            success: true,
+            jobId: outcome.jobId,
+            status: outcome.status,
+          });
+        }
+        return res.json({
+          success: true,
+          status: 'completed',
+          executionMode: 'legacy_fallback',
+          result: outcome.result,
+        });
+      } catch (err: any) {
+        if (err instanceof AiJobQueueError) {
+          return res.status(err.status).json({
+            success: false,
+            code: err.code,
+            error: sanitizeErrorMessage(err),
+          });
+        }
+        return sendAiError(res, err, 'Could not submit AI job.');
+      }
+    }
+  );
+
+  router.get(
+    '/v2/ai/jobs/:jobId',
+    requireTenantAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const jobId = String(req.params.jobId || '');
+        if (!isValidUuid(jobId)) {
+          return res.status(404).json({
+            success: false,
+            code: 'AI_JOB_NOT_FOUND',
+            error: 'AI job not found.',
+          });
+        }
+        const row = await aiJobQueue.findOwned({
+          id: jobId,
+          companyId: String(req.tenantAuth?.companyId || ''),
+          userId: String(req.tenantAuth?.userId || ''),
+        });
+        if (!row) {
+          return res.status(404).json({
+            success: false,
+            code: 'AI_JOB_NOT_FOUND',
+            error: 'AI job not found.',
+          });
+        }
+        if (!['queued', 'processing', 'completed', 'failed'].includes(row.status)) {
+          return res.status(500).json({
+            success: false,
+            code: 'AI_JOB_STATUS_INVALID',
+            error: 'The AI job has an unrecognized status.',
+          });
+        }
+
+        if (row.status === 'failed') {
+          if (aiJobQueue.markTelemetryRecorded(row.id)) {
+            const failedProvider = row.provider || row.provider_override || 'n8n';
+            const failedModel =
+              row.model ||
+              (failedProvider === 'gemini' ? row.gemini_model : row.groq_model) ||
+              'unknown';
+            recordAiCallFailure({
+              companyId: row.company_id,
+              provider: failedProvider,
+              model: failedModel,
+              operation: row.operation,
+            });
+          }
+          return res.json({
+            success: true,
+            jobId: row.id,
+            status: row.status,
+            error: AiJobQueueService.safeErrorMessage(row.error_message),
+            attempts: row.attempts,
+            maxAttempts: row.max_attempts,
+          });
+        }
+        if (row.status !== 'completed') {
+          return res.json({ success: true, jobId: row.id, status: row.status });
+        }
+        if (!row.result_text) {
+          return res.status(502).json({
+            success: false,
+            code: 'AI_JOB_RESULT_MISSING',
+            error: 'The AI worker marked this job complete without returning a result.',
+          });
+        }
+
+        let parsedResult: unknown;
+        if (row.operation === 'brief.analyse') {
+          parsedResult = extractAndParseJSON(row.result_text);
+        } else if (row.operation === 'copilot.chat') {
+          const stageNumber = Number(String(row.stage || '').match(/\d+/)?.[0]);
+          parsedResult = parseCopilotChatResult(
+            row.result_text,
+            (stageNumber >= 1 && stageNumber <= 7 ? stageNumber : 1) as 1 | 2 | 3 | 4 | 5 | 6 | 7
+          );
+        } else {
+          return res.status(500).json({
+            success: false,
+            code: 'AI_JOB_OPERATION_INVALID',
+            error: 'The completed AI job uses an unsupported operation.',
+          });
+        }
+
+        if (row.provider && row.model && aiJobQueue.markTelemetryRecorded(row.id)) {
+          const usage = row.usage || {};
+          const inputTokens = Number(usage.input_tokens ?? usage.inputTokens);
+          const outputTokens = Number(usage.output_tokens ?? usage.outputTokens);
+          recordAiCallSuccess({
+            companyId: row.company_id,
+            userId: row.user_id,
+            provider: row.provider,
+            model: row.model,
+            operation: row.operation,
+            inputTokens: Number.isFinite(inputTokens) ? inputTokens : 0,
+            outputTokens: Number.isFinite(outputTokens) ? outputTokens : 0,
+            tokenSource:
+              Number.isFinite(inputTokens) || Number.isFinite(outputTokens)
+                ? 'provider_reported'
+                : 'estimated',
+          });
+          void recordAiUsage({
+            companyId: row.company_id,
+            userId: row.user_id,
+            provider: row.provider,
+            model: row.model,
+            operation: row.operation,
+            inputTokens: Number.isFinite(inputTokens) ? inputTokens : 0,
+            outputTokens: Number.isFinite(outputTokens) ? outputTokens : 0,
+          });
+        }
+
+        return res.json({
+          success: true,
+          jobId: row.id,
+          status: row.status,
+          result_text: row.result_text,
+          result: parsedResult,
+          provider: row.provider,
+          model: row.model,
+          usage: row.usage || {},
+        });
+      } catch (err: any) {
+        if (err instanceof AiJobQueueError) {
+          return res.status(err.status).json({
+            success: false,
+            code: err.code,
+            error: sanitizeErrorMessage(err),
+          });
+        }
+        if (String(err?.message || '').includes('JSON')) {
+          return res.status(502).json({
+            success: false,
+            code: 'AI_JOB_RESULT_INVALID',
+            error: 'The AI worker returned a result that could not be parsed.',
+          });
+        }
+        return res.status(503).json({
+          success: false,
+          code: 'AI_JOB_STATUS_UNAVAILABLE',
+          error: sanitizeErrorMessage(err, 'Could not retrieve AI job status.'),
+        });
+      }
+    }
+  );
 
   router.get('/v2/ai/provider-status', requireTenantAuth, async (req: AuthenticatedRequest, res) => {
     const activeConcurrency = concurrencyManager.getSnapshot(
@@ -1420,6 +1792,13 @@ export function createApiRouter(options?: {
         const { brief, sources, provider, model } = req.body || {};
         if (!brief || typeof brief !== 'object') {
           return res.status(400).json({ success: false, error: 'Missing course brief.' });
+        }
+        if (getAiExecutionMode() === 'n8n' && provider !== 'openai') {
+          return res.status(409).json({
+            success: false,
+            code: 'AI_JOB_ENDPOINT_REQUIRED',
+            error: 'This operation is queued in n8n mode. Submit it through /v2/ai/jobs.',
+          });
         }
         const idemp = await runIdempotentAiOperation({
           companyId: req.tenantAuth?.companyId,
@@ -2573,6 +2952,13 @@ export function createApiRouter(options?: {
         } = req.body || {};
         if (!project || typeof project !== 'object' || !userMessage || !String(userMessage).trim()) {
           return res.status(400).json({ success: false, error: 'Missing project or userMessage.' });
+        }
+        if (getAiExecutionMode() === 'n8n' && provider !== 'openai') {
+          return res.status(409).json({
+            success: false,
+            code: 'AI_JOB_ENDPOINT_REQUIRED',
+            error: 'This operation is queued in n8n mode. Submit it through /v2/ai/jobs.',
+          });
         }
         const result = await runWithAiTelemetry(req, 'copilot.chat', () =>
           processCopilotChatWithAI({

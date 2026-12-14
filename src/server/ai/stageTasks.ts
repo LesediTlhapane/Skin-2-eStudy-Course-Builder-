@@ -16,6 +16,7 @@ import type {
   SourceConflict,
   SourceDocument,
   TemplateImportExpansionStub,
+  WorkflowStage,
 } from '../../types.js';
 import { aiRouter, extractAndParseJSON } from './aiRouter.js';
 import { COMPLIANCE_ANTI_FABRICATION_PROMPT_BLOCK } from '../../utils/complianceGovernance.js';
@@ -2848,7 +2849,11 @@ Return JSON:
 }`,
   });
 
-  const parsed = extractAndParseJSON<any>(res.text);
+  return parseCopilotChatResult(res.text, activeStage);
+}
+
+export function parseCopilotChatResult(rawText: string, activeStage: WorkflowStage) {
+  const parsed = extractAndParseJSON<any>(rawText);
   const stageFallbackByType: Record<string, 1 | 2 | 3 | 4 | 5 | 6 | 7> = {
     brief_note: 1,
     curriculum_module: 2,

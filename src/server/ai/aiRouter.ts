@@ -28,6 +28,7 @@ import {
   validateModelSelection,
 } from './modelRegistry.js';
 import { aiUsageContextStorage, recordAiUsage } from '../supabaseAdmin.js';
+import { enqueueCapturedAiRequest } from './jobQueue.js';
 import { getProviderStateStore } from './providerStateStore.js';
 import {
   getPreferredProviderForTask,
@@ -727,6 +728,8 @@ export class AIRouter {
       provider,
       model,
     };
+
+    await enqueueCapturedAiRequest(effectiveRequest);
 
     try {
       let response = await adapter.execute(effectiveRequest);

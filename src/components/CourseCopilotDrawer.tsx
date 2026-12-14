@@ -26,6 +26,8 @@ import {
   compactProjectForApi,
   compactProjectForStage5Targeted,
   formatAiErrorMessage,
+  getAiExecutionMode,
+  submitAiJobAndWait,
 } from '../utils/apiClient';
 import {
   buildLocalBlockerActionProposals,
@@ -229,6 +231,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
   ]);
   const [input, setInput] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [isQueuedRequest, setIsQueuedRequest] = useState(false);
   const [autoApplyMinorEdits, setAutoApplyMinorEdits] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [proposalFeedback, setProposalFeedback] = useState<
@@ -351,39 +354,61 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
         blockerFocusModId ||
         workingProject.content.modules[0]?.moduleId;
       const copilotOpKey = `copilot.chat:${workingProject.id}`;
-      const { res, data, usedBackupModel, failureCategory } = await apiFetchWithAiBackup<any>(
-        '/api/v2/copilot/chat',
-        {
-          project: compactProjectForApi(workingProject, {
-            focusModuleId,
-            includeLessonText: false,
-          }),
-          messages: nextHistory.slice(-5).map(m => ({ role: m.role, content: m.content })),
-          userMessage: text,
-          selectedTextContext: activeSelectionCtx || undefined,
-          activeModuleId: focusModuleId,
-          auditFindings: clientAuditFindings,
-          provider: selectedProvider,
-          model: selectedModel,
-        },
-        { operationKey: copilotOpKey }
-      );
-      if (failureCategory === 'cancelled') {
-        setMessages(prev => [
-          ...prev,
+      const requestInput = {
+        project: compactProjectForApi(workingProject, {
+          focusModuleId,
+          includeLessonText: false,
+        }),
+        messages: nextHistory.slice(-5).map(m => ({ role: m.role, content: m.content })),
+        userMessage: text,
+        selectedTextContext: activeSelectionCtx || undefined,
+        activeModuleId: focusModuleId,
+        auditFindings: clientAuditFindings,
+        provider: selectedProvider,
+        model: selectedModel,
+      };
+      const executionMode = await getAiExecutionMode();
+      let data: any;
+      let usedBackupModel = false;
+      if (executionMode === 'n8n' && selectedProvider !== 'openai') {
+        const queued = await submitAiJobAndWait<any>(
           {
-            id: `cancel-${Date.now()}`,
-            role: 'assistant',
-            content: 'Request cancelled. You can send a new prompt or retry whenever ready.',
-            timestamp: new Date().toISOString(),
+            operation: 'copilot.chat',
+            input: requestInput,
+            courseId: workingProject.id,
           },
-        ]);
-        return;
-      }
-      if (!res.ok || !data?.success) {
-        throw new Error(
-          formatAiErrorMessage(res, data, usedBackupModel, 'Copilot request failed.')
+          {
+            operationKey: copilotOpKey,
+            onPending: () => setIsQueuedRequest(true),
+          }
         );
+        data = { success: true, ...queued.result };
+      } else {
+        const { res, data: responseData, usedBackupModel: backup, failureCategory } =
+          await apiFetchWithAiBackup<any>(
+            '/api/v2/copilot/chat',
+            requestInput,
+            { operationKey: copilotOpKey }
+          );
+        if (failureCategory === 'cancelled') {
+          setMessages(prev => [
+            ...prev,
+            {
+              id: `cancel-${Date.now()}`,
+              role: 'assistant',
+              content: 'Request cancelled. You can send a new prompt or retry whenever ready.',
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+          return;
+        }
+        data = responseData;
+        usedBackupModel = backup;
+        if (!res.ok || !data?.success) {
+          throw new Error(
+            formatAiErrorMessage(res, data, usedBackupModel, 'Copilot request failed.')
+          );
+        }
       }
 
       const incomingProposals: CopilotProposedChange[] = Array.isArray(data.proposedChanges)
@@ -430,6 +455,18 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       setLastFailedRequest(null);
       setMessages(prev => [...prev, assistantMsg]);
     } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setMessages(prev => [
+          ...prev,
+          {
+            id: `cancel-${Date.now()}`,
+            role: 'assistant',
+            content: 'Request cancelled. You can send a new prompt or retry whenever ready.',
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
       setLastFailedRequest({ text, ctx: activeSelectionCtx });
       const fallbackActionProposals =
         isBlockerRequest && realFullAudit.blockingErrors.length > 0
@@ -452,6 +489,7 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
       ]);
     } finally {
       setIsSending(false);
+      setIsQueuedRequest(false);
     }
   };
 
@@ -1018,15 +1056,21 @@ export const CourseCopilotDrawer: React.FC<CourseCopilotDrawerProps> = ({
           <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
             <div className="flex items-center gap-2">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-ink" />
-              <span>Thinking...</span>
+              <span>
+                {isQueuedRequest
+                  ? 'Waiting for AI worker (the queued job continues if you close this panel)...'
+                  : 'Thinking...'}
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={() => cancelActiveAiOperation(`copilot.chat:${project.id}`)}
-              className="px-2 py-0.5 rounded border border-slate-300 hover:border-red-300 text-slate-600 hover:text-red-700 text-[11px] font-semibold cursor-pointer"
-            >
-              Cancel
-            </button>
+            {!isQueuedRequest && (
+              <button
+                type="button"
+                onClick={() => cancelActiveAiOperation(`copilot.chat:${project.id}`)}
+                className="px-2 py-0.5 rounded border border-slate-300 hover:border-red-300 text-slate-600 hover:text-red-700 text-[11px] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+            )}
           </div>
         )}
       </div>

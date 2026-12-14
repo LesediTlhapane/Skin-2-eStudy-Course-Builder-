@@ -45,6 +45,231 @@ export async function apiFetch(
   });
 }
 
+export async function getAiExecutionMode(
+  fetchImpl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = apiFetch
+): Promise<'legacy' | 'n8n'> {
+  const response = await fetchImpl('/api/v2/ai/execution-mode');
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.success) {
+    throw new Error(data?.error || 'Could not determine the AI execution mode.');
+  }
+  if (data.executionMode !== 'legacy' && data.executionMode !== 'n8n') {
+    throw new Error('The server returned an invalid AI execution mode.');
+  }
+  return data.executionMode;
+}
+
+function waitForAiJobPoll(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException('Request cancelled.', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(signal?.reason || new DOMException('Request cancelled.', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function createAiJobIdempotencyKey(): string {
+  const secureCrypto = globalThis.crypto;
+  if (!secureCrypto?.getRandomValues) {
+    throw new Error('Secure randomness is unavailable; the AI job was not submitted.');
+  }
+  if (typeof secureCrypto.randomUUID === 'function') {
+    return `ai-${secureCrypto.randomUUID()}`;
+  }
+  const bytes = secureCrypto.getRandomValues(new Uint8Array(32));
+  const randomPart = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+  return `ai-${randomPart}`;
+}
+
+async function fetchAiJobJson(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  signal?: AbortSignal,
+  fetcher: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = apiFetch
+): Promise<{ response: Response; data: any }> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+  const timeout = setTimeout(() => controller.abort(new Error('AI job request timed out.')), 20_000);
+  try {
+    const response = await fetcher(input, { ...init, signal: controller.signal });
+    const data = await response.json().catch(() => ({}));
+    return { response, data };
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function submitAiJobAndWait<T = any>(
+  params: {
+    operation: 'brief.analyse' | 'copilot.chat';
+    input: Record<string, any>;
+    courseId?: string | null;
+  },
+  options?: {
+    fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+    signal?: AbortSignal;
+    pollIntervalMs?: number;
+    maxWaitMs?: number;
+    idempotencyKey?: string;
+    operationKey?: string;
+    onPending?: () => void;
+  }
+): Promise<{ result: T; jobId?: string; provider?: string; model?: string }> {
+  const fetcher = options?.fetchImpl || apiFetch;
+  const operationKey = options?.operationKey?.trim() || '';
+  if (operationKey && activeFrontendAiOps.has(operationKey)) {
+    throw new Error('This AI operation is already in progress. Please wait before retrying.');
+  }
+  const internalController = new AbortController();
+  const onExternalAbort = () => internalController.abort(options?.signal?.reason);
+  if (options?.signal?.aborted) onExternalAbort();
+  else options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (operationKey) {
+    activeFrontendAiOps.set(operationKey, {
+      key: operationKey,
+      controller: internalController,
+      startedAt: Date.now(),
+    });
+    notifyActiveAiOpListeners();
+  }
+  const signal = internalController.signal;
+  try {
+    const body = JSON.stringify({
+      operation: params.operation,
+      input: params.input,
+      ...(params.courseId ? { courseId: params.courseId } : {}),
+    });
+    const idempotencyKey =
+      options?.idempotencyKey ||
+      createAiJobIdempotencyKey();
+
+    let created: { response: Response; data: any } | null = null;
+    let createNetworkError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        created = await fetchAiJobJson(
+          '/api/v2/ai/jobs',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Idempotency-Key': idempotencyKey,
+            },
+            body,
+          },
+          signal,
+          fetcher
+        );
+        if (created.response.ok || created.response.status < 500) break;
+      } catch (error) {
+        createNetworkError = error;
+        if (signal.aborted) throw error;
+        if (attempt === 0) await waitForAiJobPoll(500, signal);
+      }
+    }
+    if (!created) {
+      throw new Error(
+        createNetworkError instanceof Error
+          ? createNetworkError.message
+          : 'Could not submit the AI job.'
+      );
+    }
+    if (!created.response.ok || !created.data?.success) {
+      throw new Error(created.data?.error || 'Could not submit the AI job.');
+    }
+    if (created.data.status === 'completed' && created.data.result !== undefined) {
+      return {
+        result: created.data.result,
+        provider: created.data.provider,
+        model: created.data.model,
+      };
+    }
+
+    const jobId = String(created.data.jobId || '');
+    if (
+      !jobId ||
+      !['queued', 'processing', 'completed', 'failed'].includes(created.data.status)
+    ) {
+      throw new Error('The server returned an invalid AI job response.');
+    }
+
+    const startedAt = Date.now();
+    const maxWaitMs = options?.maxWaitMs ?? 8 * 60_000;
+    const pollIntervalMs = options?.pollIntervalMs ?? 2000;
+    let consecutiveNetworkErrors = 0;
+    options?.onPending?.();
+    while (Date.now() - startedAt < maxWaitMs) {
+      await waitForAiJobPoll(pollIntervalMs, signal);
+      try {
+        const { response, data } = await fetchAiJobJson(
+          `/api/v2/ai/jobs/${encodeURIComponent(jobId)}`,
+          { method: 'GET' },
+          signal,
+          fetcher
+        );
+        if (!response.ok || !data?.success) {
+          if (
+            (response.status === 429 || response.status >= 500) &&
+            consecutiveNetworkErrors < 3
+          ) {
+            consecutiveNetworkErrors += 1;
+            await waitForAiJobPoll(parseRetryAfterWaitMs(response, data), signal);
+            continue;
+          }
+          throw new Error(data?.error || 'Could not retrieve AI job status.');
+        }
+        consecutiveNetworkErrors = 0;
+        if (data.status === 'completed') {
+          if (data.result === undefined) {
+            throw new Error('The completed AI job did not include a usable result.');
+          }
+          return { result: data.result, jobId, provider: data.provider, model: data.model };
+        }
+        if (data.status === 'failed') {
+          throw new Error(data.error || 'The AI worker could not complete this job.');
+        }
+        if (data.status !== 'queued' && data.status !== 'processing') {
+          throw new Error('The server returned an unrecognized AI job status.');
+        }
+      } catch (error: any) {
+        if (signal.aborted) throw error;
+        const transient =
+          error instanceof TypeError ||
+          error?.name === 'AbortError' ||
+          /fetch failed|timed out|network/i.test(String(error?.message || ''));
+        if (transient && consecutiveNetworkErrors < 3) {
+          consecutiveNetworkErrors += 1;
+          continue;
+        }
+        throw error;
+      }
+    }
+    const pendingError = new Error(
+      `AI job ${jobId} is still pending. Do not resubmit it; its result can be checked again later.`
+    ) as Error & { jobId: string };
+    pendingError.jobId = jobId;
+    throw pendingError;
+  } finally {
+    options?.signal?.removeEventListener('abort', onExternalAbort);
+    if (operationKey) {
+      activeFrontendAiOps.delete(operationKey);
+      notifyActiveAiOpListeners();
+    }
+  }
+}
+
 function parseRetryAfterWaitMs(res: Response | null, data?: any): number {
   const bodyRetry = Number(data?.providerRetryAfterSeconds);
   if (Number.isFinite(bodyRetry) && bodyRetry > 0) {

@@ -20,6 +20,8 @@ import {
   apiFetchWithAiBackup,
   compactSourcesForApi,
   formatAiErrorMessage,
+  getAiExecutionMode,
+  submitAiJobAndWait,
 } from '../../utils/apiClient';
 import {
   formatFieldStatusLabel,
@@ -77,6 +79,7 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
   onApproveAndContinue,
 }) => {
   const [isAnalysing, setIsAnalysing] = useState(false);
+  const [isQueuedAnalysis, setIsQueuedAnalysis] = useState(false);
   const [isCopilotDrafting, setIsCopilotDrafting] = useState(false);
   const [isDocxDownloading, setIsDocxDownloading] = useState(false);
   const [isDocxUploading, setIsDocxUploading] = useState(false);
@@ -512,19 +515,44 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
     setErrorMsg(null);
     setBackupNotice(null);
     try {
-      const { res, data, usedBackupModel } = await apiFetchWithAiBackup<any>(
-        '/api/v2/brief/analyse',
-        {
-          brief,
-          sources: compactSourcesForApi(project.sources),
-          provider: selectedProvider,
-          model: selectedModel,
-        }
-      );
-      if (!res.ok || !data.success) {
-        throw new Error(
-          formatAiErrorMessage(res, data, usedBackupModel, 'Failed to analyse brief.')
+      const executionMode = await getAiExecutionMode();
+      let data: any;
+      let usedBackupModel = false;
+      if (executionMode === 'n8n' && selectedProvider !== 'openai') {
+        const queued = await submitAiJobAndWait<{ [key: string]: any }>(
+          {
+            operation: 'brief.analyse',
+            input: {
+              brief,
+              sources: compactSourcesForApi(project.sources),
+              provider: selectedProvider,
+              model: selectedModel,
+            },
+            courseId: project.id,
+          },
+          {
+            operationKey: `brief.analyse:${project.id}`,
+            onPending: () => setIsQueuedAnalysis(true),
+          }
         );
+        data = { success: true, analysis: queued.result };
+      } else {
+        const { res, data: responseData, usedBackupModel: backup } = await apiFetchWithAiBackup<any>(
+          '/api/v2/brief/analyse',
+          {
+            brief,
+            sources: compactSourcesForApi(project.sources),
+            provider: selectedProvider,
+            model: selectedModel,
+          }
+        );
+        data = responseData;
+        usedBackupModel = backup;
+        if (!res.ok || !data.success) {
+          throw new Error(
+            formatAiErrorMessage(res, data, usedBackupModel, 'Failed to analyse brief.')
+          );
+        }
       }
       if (usedBackupModel) {
         setBackupNotice('Primary AI request hit temporary capacity — backup AI model completed brief analysis.');
@@ -553,6 +581,7 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
     } finally {
       analyseInFlightRef.current = false;
       setIsAnalysing(false);
+      setIsQueuedAnalysis(false);
     }
   };
 
@@ -1305,7 +1334,11 @@ export const Stage1Brief: React.FC<Stage1BriefProps> = ({
             className="px-4 py-2.5 rounded-lg border border-primary/30 bg-accent-tint/50 hover:bg-accent-tint text-primary text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
             {isAnalysing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4 text-accent-ink" />}
-            <span>Analyse Brief for Gaps & Contradictions</span>
+            <span>
+              {isQueuedAnalysis
+                ? 'Waiting for AI worker...'
+                : 'Analyse Brief for Gaps & Contradictions'}
+            </span>
           </button>
 
           <button
